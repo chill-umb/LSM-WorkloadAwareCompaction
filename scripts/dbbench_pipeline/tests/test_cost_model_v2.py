@@ -351,6 +351,23 @@ class HostLogSchema3Test(unittest.TestCase):
             end["levels"][0][host_log.HIDDEN] = 61
         self.assertIn("hidden steps 61 >", problems(hidden))
 
+    def test_schema_4_is_schema_3_plus_new_fields(self):
+        # Schema 4 (2026-11-29) adds file facts, a stamp's live files and
+        # "scans" records after an H sample; the checks are schema 3's.
+        records = json.loads(json.dumps(self.records))
+        records[0].update(schema=4, scan_stride=16)
+        out = []
+        for r in records:
+            out.append(r)
+            if r["type"] == "h":
+                out.append({"type": "scans", "t_us": r["t_us"], "op": r["op"],
+                            "stride": 16, "dropped": 0,
+                            "s": [[1, 9, 4, 2]]})
+        self.assertEqual([], host_log.check(out))
+        out[0]["schema"] = 5
+        self.assertIn("host log schema 5 is not one of [1, 2, 3, 4]",
+                      " | ".join(host_log.check(out)))
+
 
 if __name__ == "__main__":
     unittest.main()

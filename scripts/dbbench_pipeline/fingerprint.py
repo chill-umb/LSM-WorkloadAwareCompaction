@@ -7,7 +7,9 @@ tests/test_fingerprint.py checks the pair (CLAUDE.md gotcha). Moved here from
 the retired 06_select_baseline_slo.py on 2026-10-02, unchanged; PREREGISTRATION
 D-29's generator options and D-27's preloaded tree added on 2026-10-16, each
 segment present only when used. options.ttl (ttl<N>, absent = RocksDB's
-default) added on 2026-11-22.
+default) added on 2026-11-22. A controller arm's sampled-scan stride
+(scanstride<N>, inside the plugin segment: natives never sample) added on
+2026-11-29.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ def parse_fingerprint_options(fingerprint: str) -> dict[str, object]:
         r"cache(\d+):bloom(\d+):bg(\d+):threads(\d+):wal([01]):"
         r"dio([01])(?::cap([0-9.x]+))?(?::ltm([0-9.x]+))?(?::ttl(\d+))?"
         r"(?::settle(\d+))?(?::qbar([0-9.]+))?(?::prices([0-9a-f]{64}))?"
-        r"(?::plugin([0-9a-f]{64}):pcfg([0-9a-f]{64}))?:"
+        r"(?::plugin([0-9a-f]{64}):pcfg([0-9a-f]{64})(?::scanstride(\d+))?)?:"
         r"dynamic([01]):soft(\d+):hard(\d+):"
         r"binary([0-9a-f]{64}):objective([0-9a-f]{64})$"
     )
@@ -51,7 +53,7 @@ def parse_fingerprint_options(fingerprint: str) -> dict[str, object]:
         "max_background_jobs", "threads", "disable_wal", "use_direct_io",
         "static_capacity_scales", "level_target_multipliers", "ttl_seconds",
         "settle_hold_seconds", "reference_rate", "prices_sha256",
-        "plugin_sha256", "plugin_config_sha256",
+        "plugin_sha256", "plugin_config_sha256", "scan_sample_stride",
         "level_compaction_dynamic_level_bytes",
         "soft_pending_compaction_bytes_limit",
         "hard_pending_compaction_bytes_limit",
@@ -69,7 +71,8 @@ def parse_fingerprint_options(fingerprint: str) -> dict[str, object]:
                 "settle_hold_seconds": int, "reference_rate": float,
                 "prices_sha256": str, "plugin_sha256": str,
                 "plugin_config_sha256": str, "tree_keys": int,
-                "tree_seed": int, "tree_sha256": str, "ttl_seconds": int}
+                "tree_seed": int, "tree_sha256": str, "ttl_seconds": int,
+                "scan_sample_stride": int}
     # D-29 §1's generator options; absent is db_bench's released behaviour:
     # coupled draws, no inserts, no phases. W5's phases are written with "_"
     # for ":" and "~" for ";", and read back as db_bench's --mix_phases.

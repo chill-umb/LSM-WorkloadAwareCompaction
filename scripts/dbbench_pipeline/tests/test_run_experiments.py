@@ -27,6 +27,7 @@ for a in "$@"; do
     --help)
       # STUB_OLD=1: a binary before the interim instruments (D-23 §3(a)).
       [[ "${{STUB_OLD:-0}}" == 1 ]] || echo "    -rl_host_log_stride (stub)"
+      [[ "${{STUB_OLD:-0}}" == 1 ]] || echo "    -rl_scan_sample_stride (stub)"
       exit 1 ;;
     --rl_host_log=*) log="${{a#*=}}" ;;
     --db=*) db="${{a#*=}}" ;;
@@ -146,6 +147,20 @@ class RunExperimentsTest(unittest.TestCase):
                              (arm / "command.txt").read_text())
             self.assertIn("instrument_subset=d21",
                           (arm / "metadata.env").read_text())
+
+    def test_a_scan_stride_needs_a_schema_4_binary_and_a_whole_number(self):
+        # Host log schema 4 (2026-11-29): a binary without --rl_scan_sample_stride
+        # cannot sample scans, so 03 refuses a positive stride on it, as it does a
+        # stride that is not a whole number.
+        with tempfile.TemporaryDirectory() as tmp:
+            refused = run03(Path(tmp), STUB_OLD="1", RL_HOST_LOG_STRIDE="0",
+                            RL_SCAN_SAMPLE_STRIDE="16")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("RL_SCAN_SAMPLE_STRIDE=0", refused.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            refused = run03(Path(tmp), RL_SCAN_SAMPLE_STRIDE="1/16")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("RL_SCAN_SAMPLE_STRIDE must be", refused.stderr)
 
     def test_each_run_keeps_its_manifest(self):
         # Owner, 2026-10-16: each run keeps its MANIFEST, copied before the

@@ -11,7 +11,11 @@ foreground-step counters "fg" and the snapshot stride; job_begin and job_end
 carry fg; flush_begin and flush_end records (flush_end with the flush's bytes
 "x" and file count) carry fg; and snap records (op and fg) follow every
 stride operations. A phased workload (PREREGISTRATION D-29 §2, W5) adds a
-phase_start stamp, with the phase that starts, at every switch.
+phase_start stamp, with the phase that starts, at every switch. Schema 4
+(2026-11-29, the live read model's inputs) only adds: file facts on
+flush_end ("out") and job_end ("in", "out", "rin", "rout"), the live files on
+a stamp ("tree"), "scan_stride" in the header and "scans" records (sampled
+scans) after a flush's or a job's H sample; the level rows stay 8 wide.
 """
 
 from __future__ import annotations
@@ -31,7 +35,7 @@ REOPEN_TICKERS = ("rocksdb.read.table.reopen", "rocksdb.read.table.reopen.nanos"
 # Schema 3: kind 7, the hidden steps per level. A memtable's and a reverse
 # step's are not counted per level, so the levels sum to at most the ticker.
 HIDDEN, HIDDEN_TICKER = 7, "rocksdb.number.iter.skip"
-ROW_WIDTH = {1: 4, 2: 7, 3: 8}
+ROW_WIDTH = {1: 4, 2: 7, 3: 8, 4: 8}
 # Records that carry the fg counters (schema 3).
 FG_RECORDS = ("job_begin", "job_end", "flush_begin", "flush_end", "snap")
 
@@ -98,9 +102,9 @@ def phase_bounds(records: list[dict], at: dict[str, int]
 def check(records: list[dict]) -> list[str]:
     """What is wrong with one run's host log; empty when it is consistent:
     header first, the measure_start and drain_end stamps present, the
-    per-level read counters (schema 1 or 2, each row as wide as its schema
-    says) summing to their tickers at drain_end, the last H
-    sample equal to drain_end's live SST bytes, every job that began ended,
+    per-level read counters (each row as wide as its schema says) summing
+    to their tickers at drain_end, the last H sample equal to drain_end's
+    live SST bytes, every job that began ended,
     no job's begin, end or H sample written twice, and operation counts that
     never decrease."""
     problems = []

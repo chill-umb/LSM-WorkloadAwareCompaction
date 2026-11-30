@@ -122,6 +122,17 @@ fi
 host_log_stride=()
 (( RL_HOST_LOG_STRIDE == 0 )) ||
   host_log_stride=(--rl_host_log_stride="$RL_HOST_LOG_STRIDE")
+# Sampled scans (config.sh RL_SCAN_SAMPLE_STRIDE; host log schema 4): a positive stride needs a binary that has
+# --rl_scan_sample_stride. Only controller arms get it (run_arm); natives never sample.
+[[ "$RL_SCAN_SAMPLE_STRIDE" =~ ^[0-9]+$ ]] || {
+  echo "RL_SCAN_SAMPLE_STRIDE must be a whole number of seeks (0 = none)." >&2
+  exit 1
+}
+if (( RL_SCAN_SAMPLE_STRIDE > 0 )) && ! grep -q 'rl_scan_sample_stride' <<<"$db_bench_help"; then
+  echo "$DB_BENCH has no --rl_scan_sample_stride (a binary before host log" \
+       "schema 4); set RL_SCAN_SAMPLE_STRIDE=0 to run it." >&2
+  exit 1
+fi
 # Only the old stack's learned arms start the Python server.
 USES_SERVER=0
 for arm in $EXPERIMENT_ARMS; do
@@ -1470,7 +1481,7 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
   local multipliers settle_step="" multiplier_flag=()
   local MULTIPLIER_FINGERPRINT="" SETTLE_FINGERPRINT=""
   local QBAR_FINGERPRINT="" PRICES_FINGERPRINT="" PLUGIN_FINGERPRINT=""
-  local plugin_flag=() plugin_config_sha="" plugin_placeholders=""
+  local plugin_flag=() plugin_config_sha="" plugin_placeholders="" scan_stride=0
   multipliers="$(arm_multipliers "$arm")"
   if [[ -n "$multipliers" ]]; then
     multiplier_flag=(--level_target_multipliers="$multipliers")
@@ -1505,6 +1516,12 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
     plugin_flag=(--rl_plugin="$PLUGIN_PATH"
                  --rl_plugin_config="$result_dir/plugin_config.json")
     PLUGIN_FINGERPRINT=":plugin${PLUGIN_SHA256}:pcfg${plugin_config_sha}"
+    # Sampled scans travel with the plugin: a native never gets the flag.
+    if (( RL_SCAN_SAMPLE_STRIDE > 0 )); then
+      scan_stride="$RL_SCAN_SAMPLE_STRIDE"
+      plugin_flag+=(--rl_scan_sample_stride="$scan_stride")
+      PLUGIN_FINGERPRINT+=":scanstride${scan_stride}"
+    fi
   fi
   if [[ "$arm" == "oracle" ]]; then
     oracle=1
@@ -1796,6 +1813,7 @@ PY
     [[ -z "$settle_step" ]] ||
       printf 'settle_hold_seconds=%s\n' "$SETTLE_HOLD_SECONDS"
     printf 'rl_host_log_stride=%s\n' "$RL_HOST_LOG_STRIDE"
+    printf 'rl_scan_sample_stride=%s\n' "$scan_stride"
     printf 'instrument_subset=%s\n' "$INSTRUMENT_SUBSET"
     printf 'max_bytes_for_level_base=%s\n' "$MAX_BYTES_FOR_LEVEL_BASE"
     printf 'baseline_level_base_scale=%s\n' "${BASELINE_LEVEL_BASE_SCALE:-1}"

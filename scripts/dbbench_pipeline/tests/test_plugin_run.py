@@ -697,6 +697,29 @@ class ControllerArmsTest(unittest.TestCase):
         self.assertNotEqual(options["hold"]["plugin_config_sha256"],
                             options["rules"]["plugin_config_sha256"])
 
+    def test_scan_sampling_reaches_controller_arms_only(self):
+        """Host log schema 4 (2026-11-29): RL_SCAN_SAMPLE_STRIDE goes to the
+        controller arms' db_bench with the plugin, into their fingerprint
+        (scanstride<N>) and metadata; a native never samples.
+        Off by default: no flag and stride 0 everywhere."""
+        for arm in ("native", "hold", "rules"):
+            self.assertNotIn("rl_scan_sample_stride",
+                             (self.cell / arm / "command.txt").read_text())
+            self.assertEqual(self.metadata(arm)["rl_scan_sample_stride"], "0")
+        with tempfile.TemporaryDirectory() as tmp:
+            ran = run03_plugin(Path(tmp), EXPERIMENT_ARMS="native hold",
+                               PLUGIN_PLACEHOLDERS="1", RL_SCAN_SAMPLE_STRIDE="16")
+            self.assertEqual(ran.returncode, 0, ran.stderr[-3000:])
+            cell = Path(tmp) / "results" / "1M" / "T2"
+            for arm, stride in (("native", None), ("hold", 16)):
+                command = (cell / arm / "command.txt").read_text()
+                meta = dict(line.split("=", 1) for line in
+                            (cell / arm / "metadata.env").read_text().splitlines())
+                options = select.parse_fingerprint_options(meta["experiment_fingerprint"])
+                self.assertEqual(options["scan_sample_stride"], stride, arm)
+                self.assertEqual(meta["rl_scan_sample_stride"], str(stride or 0), arm)
+                self.assertEqual("--rl_scan_sample_stride=16" in command, stride is not None, arm)
+
     def test_a_failed_plugin_check_stops_the_matrix(self):
         with tempfile.TemporaryDirectory() as tmp:
             ran = run03_plugin(Path(tmp), EXPERIMENT_ARMS="rules",

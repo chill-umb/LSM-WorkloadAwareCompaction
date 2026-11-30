@@ -410,6 +410,11 @@ SETTLE_HOLD_SECONDS="${SETTLE_HOLD_SECONDS:-10}"
 # (owner, 2026-10-04: 100 on the exploratory track). 0 writes none, and is
 # what a binary before the interim instruments needs.
 RL_HOST_LOG_STRIDE="${RL_HOST_LOG_STRIDE:-100}"
+# Sampled scans (host log schema 4, 2026-11-29; db_bench --rl_scan_sample_stride): one in RL_SCAN_SAMPLE_STRIDE
+# forward user seeks written to the host log's "scans" records, the live read model's scan input. 03 passes it to
+# controller arms only: natives run without it, since the sampling is a fork addition and its
+# cost belongs to the controller. 0 samples none. The fingerprint carries scanstride<N> when it is passed.
+RL_SCAN_SAMPLE_STRIDE="${RL_SCAN_SAMPLE_STRIDE:-0}"
 # Money prices (OBJ-2), written by "18_calibrate_prices.py compare" from two
 # of 18's sessions (D-22 f). 03 copies the file into every arm and records
 # its hash in the fingerprint; an arm run before it exists is scored without

@@ -120,6 +120,19 @@ class FingerprintTest(unittest.TestCase):
         with self.assertRaises(SystemExit):  # the two travel together
             select.parse_fingerprint_options(
                 fingerprint.replace(":pcfg" + "e" * 64, ""))
+        self.assertIsNone(options["scan_sample_stride"])
+
+    def test_a_controller_arms_scan_stride_travels_with_its_plugin(self):
+        """2026-11-29: scanstride<N> sits inside the plugin segment, so a
+        fingerprint that samples scans without a plugin (a native) is refused."""
+        plugin = ":plugin" + "d" * 64 + ":pcfg" + "e" * 64
+        options = select.parse_fingerprint_options(
+            fingerprint_from_03(PLUGIN_FINGERPRINT=plugin + ":scanstride16"))
+        self.assertEqual((options["plugin_sha256"], options["scan_sample_stride"]),
+                         ("d" * 64, 16))
+        with self.assertRaises(SystemExit):
+            select.parse_fingerprint_options(
+                fingerprint_from_03(PLUGIN_FINGERPRINT=":scanstride16"))
 
     def test_programme1_segments_reach_the_fingerprint_and_parse(self):
         fingerprint = fingerprint_from_03(
