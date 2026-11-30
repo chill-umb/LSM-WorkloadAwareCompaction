@@ -22,7 +22,9 @@ moves only its own network.
   holds), discounted by gamma^period per hold.
 
 Trainer settings (optional): slow_n_step 1, slow_batch 16,
-slow_steps_per_turn 1, slow_min_replay 4.
+slow_steps_per_turn 1, slow_min_replay 4, slow_gamma (the slow levels' discount
+per turn, in (0, 1); absent: gamma, as before; a hold is discounted by
+slow_gamma^period). L0 keeps gamma.
 
 Telemetry lines in --log, beside the turn trainer's: "hold" (one slow level's
 priced hold, with the bill's parts) and "train_level" (one slow level's
@@ -99,6 +101,8 @@ import torch
 
 from learner import debt_bill as DB
 from learner import learned2 as L2
+from learner import live_read_model as LRM
+from learner import read_model as RM
 from learner import level_bill2 as LB2
 from learner import level_bill3 as LB3
 from learner import turn_ledger as TL
@@ -284,6 +288,13 @@ class LevelBillsTrainer(TurnTrainer):
         if min(self.slow_n, self.slow_batch, self.slow_min) < 1 or self.slow_steps < 0:
             self.log.close()
             raise ValueError("slow_n_step, slow_batch, slow_min_replay >= 1; slow_steps_per_turn >= 0")
+        # The slow levels' own discount per turn (slow_gamma; absent: gamma). Their effects arrive over a level's
+        # fill (80-200 turns after a raise), beyond gamma 0.99's ~100 turns.
+        sg = settings.get("slow_gamma")
+        if sg is not None and (isinstance(sg, bool) or not isinstance(sg, (int, float)) or not 0 < sg < 1):
+            self.log.close()
+            raise ValueError(f"slow_gamma is a discount per turn in (0, 1), not {sg!r}")
+        self.slow_gamma = self.gamma if sg is None else float(sg)
         lr = float(settings["lr"])
         self.opts = [torch.optim.Adam(net.parameters(), lr=lr) for net in self.model.nets]
         self.rows = {}                                     # turn -> Row
@@ -331,6 +342,10 @@ class LevelBillsTrainer(TurnTrainer):
         trap3 = settings.get("level_bill3_st_trap")
         probe3 = settings.get("level_bill3_probe", 0)
         pay3 = settings.get("level_bill3_pay", "bill")
+        rm_bundle = settings.get("read_model_bundle")
+        rm_turns = settings.get("read_model_turns")
+        rm_every = settings.get("read_model_every", 4)
+        rm_live = settings.get("read_model_live", 0)
         problem = None
         if type(on3) is not int or on3 not in (0, 1):
             problem = f"level_bill3 is 0 or 1, not {on3!r}"
@@ -357,6 +372,21 @@ class LevelBillsTrainer(TurnTrainer):
         elif trap3 is not None and (isinstance(trap3, bool) or not isinstance(trap3, (int, float))
                                     or not math.isfinite(trap3) or trap3 < 0 or a4 != "st"):
             problem = f"level_bill3_st_trap is a number >= 0 with level_bill3_a4 'st', not {trap3!r}"
+        elif type(rm_live) is not int or rm_live not in (0, 1):
+            problem = f"read_model_live is 0 or 1, not {rm_live!r}"
+        elif (rm_bundle is not None or rm_turns is not None or rm_live == 1) and a4 != "model":
+            problem = "read_model_bundle, read_model_live and read_model_turns are settings of level_bill3_a4 'model'"
+        elif rm_live == 1 and rm_bundle is not None:
+            problem = "read_model_live 1 builds the read model from the run's own host log: drop read_model_bundle"
+        elif rm_live == 1 and "read_model_every" in settings:
+            problem = "read_model_every is a setting of the bundle read model; read_model_live 1 forecasts every turn"
+        elif a4 == "model" and rm_live == 0 and (not isinstance(rm_bundle, str) or not rm_bundle):
+            problem = (f"level_bill3_a4 'model' needs read_model_bundle, the read model's bundle file, or "
+                       f"read_model_live 1, not {rm_bundle!r}")
+        elif a4 == "model" and (type(rm_turns) is not int or rm_turns < 1):
+            problem = f"level_bill3_a4 'model' needs read_model_turns, the run's turns (an integer >= 1), not {rm_turns!r}"
+        elif type(rm_every) is not int or rm_every < 1:
+            problem = f"read_model_every is an integer >= 1, not {rm_every!r}"
         elif not isinstance(pay3, str) or pay3 not in PAY_FORMS:
             problem = f"level_bill3_pay is one of {PAY_FORMS}, not {pay3!r}"
         elif pay3 != "bill" and on3 != 1:
@@ -378,6 +408,18 @@ class LevelBillsTrainer(TurnTrainer):
                                    probe_price=(self.pricer.p.beta_r * self.pricer.p.v2.base["probe"]
                                                 if probe3 == 1 else None))
             self.b3_new = owed3 != "decided" or a3 == 1 or trap3 is not None or probe3 == 1
+            # the read model (level_bill3_a4 "model"): follows the real tree, forecasts a level's size change
+            # (read_model_live 1: built from the run's own host log, live_read_model.py)
+            self.rm_live = rm_live == 1
+            self.rm_cursor = 0                              # host-log records the live read model has been given
+            if a4 != "model":
+                self.rm = None
+            elif self.rm_live:
+                self.rm = LRM.LiveReadModel(rm_turns)
+            else:
+                self.rm = RM.ReadModel.load(rm_bundle, rm_turns, rm_every)
+            self.rm_bundle = rm_bundle
+            self.applied_k = {}                             # turn -> the line's applied_k
             self.b3_levels = learning
             self.b3_pay = pay3
             self.b3_turns = {j: {} for j in learning}      # level -> turn -> parts
@@ -402,6 +444,9 @@ class LevelBillsTrainer(TurnTrainer):
             m, r = record.get("applied_m"), record.get("rung_m")
             self.applied[int(record["t"])] = ([float(v) for v in m] if isinstance(m, list) else None)
             self.rungs[int(record["t"])] = ([float(v) for v in r] if isinstance(r, list) else None)
+            k = record.get("applied_k")
+            self.applied_k[int(record["t"])] = (int(k) if isinstance(k, (int, float)) and not isinstance(k, bool)
+                                                else None)
 
     # ------------------------------------------------------------- design 2
     def line_targets(self, line) -> list:
@@ -450,8 +495,15 @@ class LevelBillsTrainer(TurnTrainer):
         qs = {}
         if self.b3.a4_form == "st":       # the steal / trap read account reads the filter hits and seeks too
             qs = {"q": [float(v) for v in reads["filter_hits"]], "s": [float(v) for v in reads["seeks"]]}
+        if self.rm is not None:           # the read model follows the turn's real flushes and merges
+            qs["model_move"] = self.read_model_turn(prev, line, lo, hi, reads, C)
         Cn = [float(v) for v in line.C]
         out, st = self.b3.add(line.t, self.sizes.sizes, C, cs, paid, moved, fed, mergeout, R, H, Cn=Cn, **qs)
+        if self.rm is not None and self.rm_live and self.rm.tree is not None and self.rm.tree[0] == line.t:
+            x = self.rm.x                 # the live read model built its tree this turn: its health
+            self.emit({"type": "read_model", "t": line.t, "edits": len(x.edits), "rows": self.rm.fitted,
+                       "rms": self.rm.rms, "samples": len(x.samples), "raced": x.raced, "faults": dict(x.faults),
+                       "hidden_per_scan": self.rm.tree[1].hidden(1.0)})
         self.emit({"type": "bill3_tree", "t": line.t, "B": list(self.b3.B), "C": C,
                    "m": self.applied[prev.t], "rung_m": self.rungs[line.t],
                    "cstar": {str(j): v for j, v in cs.items()}, "paid": paid, "moved": moved,
@@ -465,6 +517,48 @@ class LevelBillsTrainer(TurnTrainer):
             if not math.isfinite(rec["tm"]):
                 rec["tm"] = None                 # the move never ends (f = 0): Yeff = 0
             self.emit(rec)
+
+    def read_model_turn(self, prev, line, lo: int, hi: int, reads: dict, C: list):
+        """Feed the turn `line` closes to the read model and return Bill3r's model_move: (j, C_j* before, C_j* now)
+        -> the priced extra hidden steps of each remaining turn, the other levels' targets as in force (C), L0's
+        trigger the line's applied_k. The bundle model gets the turn's flushes and merges (host-log records strictly
+        between lo and hi); the live one (read_model_live 1) every host-log record up to hi, each once."""
+        seeks = [float(v) for v in reads["seeks"]]
+        scans = max(seeks[1:]) if len(seeks) > 1 else 0.0
+        if self.rm_live:
+            self.rm.turn(line.t, self.pricer.recs[self.rm_cursor:hi], line.op0, line.op1, scans)
+            self.rm_cursor = max(self.rm_cursor, hi)
+            x = self.rm.x
+            if x.schema is None or x.schema < LRM.SCHEMA or x.scan_stride <= 0:
+                raise SystemExit(f"read_model_live 1 needs a host log of schema >= {LRM.SCHEMA} with scans sampled "
+                                 f"(--rl_scan_sample_stride > 0); this one has schema {x.schema}, "
+                                 f"scan stride {x.scan_stride}")
+        else:
+            events = []
+            i0 = bisect.bisect_right(self.pricer.job_idx, lo)
+            i1 = bisect.bisect_left(self.pricer.job_idx, hi)
+            for k in range(i0, i1):
+                job, rec = self.pricer.jobs[k], self.pricer.recs[self.pricer.job_idx[k]]
+                if job.kind == "flush":
+                    events.append(("flush", int(job.n_end)))
+                    continue
+                a, b = int(rec["start_level"]), int(rec.get("output_level", int(rec["start_level"]) + 1))
+                if b <= a:
+                    continue                  # intra-L0: the copies stay in L0
+                if a == 0:
+                    events.append(("l0", int(job.n_end), int(rec.get("sn", 1 << 30))))
+                else:
+                    events.append(("push", int(job.n_end), a, float(rec["s"])))
+            self.rm.turn(line.t, events, line.op1, scans)
+        K = self.applied_k.get(prev.t) or self.applied_k.get(line.t)
+        if K is None:
+            raise SystemExit(f"turn {line.t} lacks applied_k: the read model (level_bill3_a4 'model') needs L0's trigger")
+        price = self.pricer.p.beta_r * self.pricer.p.v2.base["step"]
+        targets_now = [float(v) for v in C]
+
+        def model_move(j, c_from, c_to):
+            return [price * float(v) for v in self.rm.move(targets_now, j, c_from, c_to, K)]
+        return model_move
 
     def hold_bill3(self, j: int, a: int, b: int) -> dict | None:
         """Level j's Bill3r parts summed over the turns [a, b); None when a
@@ -585,7 +679,7 @@ class LevelBillsTrainer(TurnTrainer):
 
     def slow_step(self, j: int, eligible: list) -> dict:
         hs, n = self.holds[j], self.slow_n
-        g = self.gamma ** self.periods[j]
+        g = self.slow_gamma ** self.periods[j]
         batch = [eligible[self.rng.randrange(len(eligible))] for _ in range(self.slow_batch)]
         returns = [sum(g ** k * self.hold_reward(j, hs[i + k]) for k in range(n)) for i in batch]
         last = [hs[i + n - 1] for i in batch]
@@ -691,7 +785,7 @@ class LevelBillsTrainer(TurnTrainer):
                            "steps": self.steps, **r})
 
     def finish(self, why: str) -> int:
-        record = {"type": "levels", "periods": self.periods, "slow_n_step": self.slow_n,
+        record = {"type": "levels", "periods": self.periods, "slow_n_step": self.slow_n, "slow_gamma": self.slow_gamma,
                   "holds": [len(h) for h in self.holds], "steps": self.level_steps,
                   "centre": self.centre, "spread": self.lspread}
         if self.b2 is not None:
@@ -707,6 +801,13 @@ class LevelBillsTrainer(TurnTrainer):
                                                              "hold": LB3.ST_HOLD}}
                              if self.b3.a4_form == "st" else {}),
                           **({"bill3_a4": "none"} if self.b3.a4_form == "none" else {}),
+                          **({"bill3_a4": "model", "read_model_bundle": self.rm_bundle, "read_model_turns":
+                              self.rm.run_turns, "read_model_every": self.rm.every}
+                             if self.b3.a4_form == "model" and not self.rm_live else {}),
+                          **({"bill3_a4": "model", "read_model_live": 1, "read_model_turns": self.rm.run_turns,
+                              "read_model_stretches": [self.rm.n_fine, self.rm.n_coarse],
+                              "read_model_fit_iters": [self.rm.iters, self.rm.warm_iters]}
+                             if self.b3.a4_form == "model" and self.rm_live else {}),
                           **({"bill3_st_trap": self.b3.st_trap} if self.b3.st_trap is not None else {}),
                           **({"bill3_owed": self.b3.owed} if self.b3.owed != "decided" else {}),
                           **({"bill3_a3": 1} if self.b3.a3 else {}),

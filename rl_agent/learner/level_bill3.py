@@ -93,6 +93,15 @@ default, so the bill of lb3 - lb5 is unchanged without them:
                 rate = -(rho - 1) q_j p,   q_j = the 8-turn mean of the filter hits at L_j before the move.
               Booked and released as the other move accounts.
 
+The read account's form "model" (trainer setting level_bill3_a4 "model", 2026-11-25): at a turn where C_j* changes, the
+read model (read_model.py: the tree's stale copies per key stretch and level, driven by the run's real flushes and
+merges, forecast with RocksDB's own merge loop) forecasts the hidden scan steps of every remaining turn of the run with
+the new C_j* and with the old one, the other targets as in force; the priced difference per turn is booked whole at
+the move (A4 jumps by its sum) and released turn by turn as the real reads arrive in R. A4 = the sum over the open
+moves of the part still to come. Offline (~/node_ops/diag/2026-11-25-readmodel): forecast made at the move vs
+measured rest-of-run hidden-step change, 22 step runs (T2 L3 x2 at turn 1/70/156/312, T5 L1-L3 x1.41 / x0.71 at turn
+156): same sign 22 of 22, corr 0.91.
+
 The read account's form "none" (trainer setting level_bill3_a4 "none", 2026-11-21): A4 is 0 on every turn, so the
 bill is R + M + dA1 + dA2 (+ dA3 with a3). The hidden scan steps are then paid as they arrive, in R, and nothing is
 booked for them at the decision. Offline (~/node_ops/diag/2026-11-20-closedform/harness): on lb5's W1 read runs the
@@ -123,7 +132,7 @@ ST_HOLD = 128
 ST_B = [0.0]
 for _tau in range(ST_HOLD):
     ST_B.append(ST_B[-1] + 1.0 - math.exp(-_tau / ST_TAU0))
-A4_FORMS = ("copies", "st", "none")
+A4_FORMS = ("copies", "st", "none", "model")
 OWED_FORMS = ("decided", "capped")
 H_TURNS = 8                       # h_i: mean of the last 8 turns
 G_TURNS = 64                      # G: rise over the last 64 turns
@@ -281,6 +290,7 @@ class LevelBill3:
         self.out_floor = bool(out_floor)
         self.a4_form = a4_form
         self.st_moves = []             # steal / trap form: [rate, age] of the open moves
+        self.model_moves = []          # read model form: [extra cost per future turn, age] of the open moves
         self.lv = ledger_levels(j)
         self.prev = None
         self.bal = [0.0] * len(self.lv)
@@ -330,7 +340,7 @@ class LevelBill3:
 
     def add(self, B_prev, C_prev, cs_prev: float, B, C, cs: float, st_prev: dict, st: dict,
             reads: list, paid: list, moved: list, hm: list, h_old: list, dt: int, pre=None,
-            Cn=None, fed=None, mergeout=None) -> dict:
+            Cn=None, fed=None, mergeout=None, model_move=None) -> dict:
         """One turn. B_prev, C_prev, cs_prev: the sizes at the turn's start,
         the targets in force and C_j* of the turn before; B, C, cs: the sizes
         at its end, the targets in force during it, C_j* during it; st_prev,
@@ -342,7 +352,9 @@ class LevelBill3:
         same dt turns earlier; pre (steal / trap form only): the 8-turn means
         (hidden steps, filter hits, seeks) before this turn; Cn (owed "capped" only): the
         normal targets; fed, mergeout (a3 only): the bytes fed into the merges out of
-        each level and their source bytes. Returns the parts."""
+        each level and their source bytes; model_move (read model form only): a function
+        (j, C_j* before, C_j* now) -> the priced extra read cost of each future turn of the
+        run (read_model.py). Returns the parts."""
         if self.prev is None:
             raise RuntimeError("LevelBill3.add before start")
         j, Yt = self.j, self.Y
@@ -434,6 +446,18 @@ class LevelBill3:
             self.st_moves = [[r, age + 1] for r, age in self.st_moves if age + 1 < ST_HOLD]
         elif self.a4_form == "none":   # no read account: the hidden steps are paid as they arrive, in R
             A4 = 0.0
+        elif self.a4_form == "model":  # the read model's forecast, booked at the move, released as it arrives
+            if model_move is None:
+                raise ValueError("the read model form needs model_move")
+            self.model_moves = [[cv, age + 1] for cv, age in self.model_moves if age + 1 < len(cv)]
+            if changed(cs, cs_prev) and cs_prev > 0 and cs > 0:
+                cv = [float(v) for v in model_move(j, cs_prev, cs)]
+                if not all(math.isfinite(v) for v in cv):
+                    raise ValueError(f"the read model's forecast for L{j} is not finite")
+                if cv:
+                    self.model_moves.append([cv, 0])
+                rate = sum(cv)
+            A4 = sum(sum(cv[age:]) for cv, age in self.model_moves)
         dA4 = A4 - self.A4
         self.A4 = A4
         # ---- A3: the merge account (the steal / trap form's twin for writes)
@@ -501,6 +525,8 @@ class LevelBill3:
                           "st_w": sp["w"] if sp is not None else None, "st_Lf": sp["Lf"] if sp is not None else None})
         elif self.a4_form == "none":
             parts["a4"] = "none"
+        elif self.a4_form == "model":
+            parts.update({"a4": "model", "model_booked": rate, "model_open": len(self.model_moves)})
         return parts
 
 
@@ -545,13 +571,15 @@ class Bill3Run:
         for j, bill in self.bills.items():
             bill.start(self.B, self.C, self.cs[j], None if Cn is None else [float(v) for v in Cn])
 
-    def add(self, t, B, C, cstar: dict, paid, moved, fed, mergeout, R, H, q=None, s=None, Cn=None) -> tuple:
+    def add(self, t, B, C, cstar: dict, paid, moved, fed, mergeout, R, H, q=None, s=None, Cn=None,
+            model_move=None) -> tuple:
         """One priced turn t: B the sizes at its end, C the targets in force
         during it, cstar each level's C_j* during it, the merges' flows per
         start level (money, bytes taken out with plain moves, bytes fed,
         merge source bytes), the priced reads R and hidden steps H per level;
         q, s (steal / trap form only): the turn's filter hits and seeks per
-        level. Returns ({j: parts}, the turn's price state)."""
+        level; model_move (read model form only): LevelBill3.add's. Returns
+        ({j: parts}, the turn's price state)."""
         if self.prices is None:
             raise RuntimeError("Bill3Run.add before start")
         pre = None
@@ -588,7 +616,8 @@ class Bill3Run:
             out[j] = bill.add(self.B, self.C, self.cs[j], B, C, cs[j], self.st, st, reads, paid, moved,
                               hm, h_old, dt, pre, None if Cn is None else [float(v) for v in Cn],
                               _finite(fed, "fed") if self.a3 else None,
-                              _finite(mergeout, "mergeout") if self.a3 else None)
+                              _finite(mergeout, "mergeout") if self.a3 else None,
+                              model_move if self.a4_form == "model" else None)
         self.B, self.C, self.cs, self.st = B, C, cs, st
         self.turns += 1
         return out, dict(st, hm=hm, w=self.prices.day.w)

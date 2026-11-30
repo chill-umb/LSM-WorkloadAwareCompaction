@@ -271,6 +271,38 @@ class ClockedRunTest(unittest.TestCase):
             self.assertAlmostEqual(r["y"], want + g ** 2 * boot, places=9)
             self.assertTrue(any(r["type"] == "train_level" for r in log))
 
+    def test_slow_gamma_discounts_the_slow_levels_only(self):
+        """slow_gamma: a slow level's hold is discounted by slow_gamma^period (absent: gamma^period, as before);
+        L0 keeps gamma; the levels record names it; a value outside (0, 1) is refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tr, log = run(tmp, slow_n_step=2, slow_gamma=0.995)
+            self.assertEqual(tr.slow_gamma, 0.995)
+            self.assertEqual(tr.gamma, 0.99)
+            g = 0.995 ** 2                           # L1's period is 2 turns
+            h0, h1 = tr.holds[1][0], tr.holds[1][1]
+            want = tr.hold_reward(1, h0) + g * tr.hold_reward(1, h1)
+            tr.rng.randrange = lambda n: 0           # every draw is the first hold / transition
+            boot = float(tr.level_target(1, tr.tensors([h1.x1]), tr.masks([h1.m1]))[0])
+            r = tr.slow_step(1, tr.slow_eligible(1))
+            self.assertAlmostEqual(r["y"], want + g ** 2 * boot, places=9)
+            # L0: n-step returns at gamma, not slow_gamma.
+            elig = tr.eligible(final=False)
+            i, n = elig[0]
+            ret = sum(0.99 ** k * tr.reward(tr.replay[i + k]) for k in range(n))
+            last = tr.replay[i + n - 1]
+            boot0 = float(tr.level_target(0, tr.tensors([last.x1]), tr.masks([last.m1[0]]))[0])
+            r0 = tr.train_step(elig)
+            self.assertAlmostEqual(r0["y"], ret + 0.99 ** n * boot0, places=9)
+            self.assertEqual([x for x in log if x["type"] == "levels"][0]["slow_gamma"], 0.995)
+        with tempfile.TemporaryDirectory() as tmp:
+            tr, log = run(tmp)
+            self.assertEqual(tr.slow_gamma, tr.gamma)
+            self.assertEqual([x for x in log if x["type"] == "levels"][0]["slow_gamma"], tr.gamma)
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in (0, 1, 1.5, -0.1, True, "0.995"):
+                with self.assertRaisesRegex(ValueError, "slow_gamma", msg=bad):
+                    make(tmp, slow_gamma=bad)
+
     def test_the_refusals(self):
         with tempfile.TemporaryDirectory() as tmp:
             for changes in ({"turn_arch": "factored"}, {"level_reads": 0},

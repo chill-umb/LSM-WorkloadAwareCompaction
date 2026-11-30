@@ -28,6 +28,7 @@ except ImportError:
     torch = None
 
 from learner import level_bill3 as LB3  # noqa: E402
+from learner import live_read_model as LRM  # noqa: E402
 
 if torch is not None:
     from learner import level_bills as LB  # noqa: E402
@@ -762,10 +763,10 @@ def plugin_config3(**changes):
     return lb2t.plugin_config(**cfg)
 
 
-def run3(tmp, cfg=None, lines=None, **changes):
+def run3(tmp, cfg=None, lines=None, host=None, **changes):
     s = base.settings(slow_min_replay=2, slow_batch=4, **changes)
     tr = LB.LevelBillsTrainer(lb2t.args_in(tmp), s, cfg or plugin_config3())
-    base.write(tr.args.host_log, dbt.host_log())
+    base.write(tr.args.host_log, host if host is not None else dbt.host_log())
     recs = [{"type": "turn_start", "arch": "vdn", "acting": ACT, "features": TW.feature_names(ACT)}]
     recs += lines if lines is not None else [turn_line3(t) for t in range(base.TURNS)]
     recs.append({"type": "stop"})
@@ -1229,3 +1230,256 @@ class EveryTurnTrainerTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReadModelAccountTest(unittest.TestCase):
+    """The read account's form "model" (level_bill3_a4 "model", 2026-11-25): a move's forecast is booked whole at the
+    move and released turn by turn; the other accounts are untouched."""
+
+    def rows(self, a4_form, curves):
+        run = LB3.Bill3Run([1, 2, 3], 32, owed="capped", a3=True, a4_form=a4_form)
+        C = [0.0, 100.0, 300.0, 900.0, 2700.0, 8100.0]
+        B = [30.0, 110.0, 290.0, 950.0, 2600.0, 400.0]
+        cs = {1: 100.0, 2: 300.0, 3: 900.0}
+        run.start(B, C, cs, 3.0, Cn=C)
+        rows = {j: [] for j in cs}
+        calls = []
+        for t in range(1, 121):
+            k = (t * 7919) % 101
+            B = [max(0.0, b + ((k % 13) - 6) * (1 + i) * 3.0) for i, b in enumerate(B)]
+            B[5] = max(B[5], 1.0)
+            cs = {j: C[j] * RUNGS[(t // (3 + j) + 2 * j) % 5] for j in cs}
+            Cin = [C[i] * (cs[i] / C[i] if i in cs else 1.0) for i in range(6)]
+            paid = [((k + i) % 5) * 0.3 for i in range(6)]
+            moved = [((k * (i + 2)) % 17) * 2e5 for i in range(6)]
+            R = [((k + 3 * i) % 7) * 0.01 for i in range(6)]
+            H = [((k + i) % 4) * 0.002 * t for i in range(6)]
+
+            def mm(j, a, b, t=t):
+                calls.append((t, j, a, b))
+                return curves(t, j, a, b)
+            out, _ = run.add(t, B, Cin, cs, paid, moved, [v * 1.5 for v in moved], [v * 0.6 for v in moved], R, H,
+                             Cn=C, **({"model_move": mm} if a4_form == "model" else {}))
+            for j, parts in out.items():
+                rows[j].append(parts)
+        return run, rows, calls
+
+    def test_booked_at_the_move_released_as_forecast(self):
+        curve = lambda t, j, a, b: [(b / a - 1.0) * (j + 1) * 0.1 * (0.9 ** k) for k in range(30)]  # noqa: E731
+        run, rows, calls = self.rows("model", curve)
+        _, none, _ = self.rows("none", curve)
+        self.assertTrue(calls)
+        for j, r in rows.items():
+            moves = {t: (a, b) for t, jj, a, b in calls if jj == j}
+            self.assertTrue(moves, j)
+            open_ = []
+            for t, (x, y) in enumerate(zip(r, none[j]), start=1):
+                open_ = [(cv, age + 1) for cv, age in open_ if age + 1 < len(cv)]
+                if t in moves:
+                    open_.append((curve(t, j, *moves[t]), 0))
+                    self.assertAlmostEqual(x["model_booked"], sum(curve(t, j, *moves[t])))
+                else:
+                    self.assertEqual(x["model_booked"], 0.0)
+                A4 = sum(sum(cv[age:]) for cv, age in open_)
+                self.assertAlmostEqual(x["A4"], A4, msg=(j, t))
+                self.assertEqual(x["a4"], "model")
+                for key in ("R", "M", "dA1", "dA2", "dA3", "A1", "A2", "A3", "rb_sum"):
+                    self.assertEqual(x[key], y[key], (j, key))
+                self.assertAlmostEqual(x["bill"], y["bill"] + x["dA4"])
+            lhs = sum(x["bill"] + x["rb_sum"] for x in r)
+            rhs = sum(x["R"] + x["M"] for x in r) + r[-1]["A"] - run.bills[j].A1_start
+            self.assertAlmostEqual(lhs, rhs, delta=1e-9 * max(1.0, sum(abs(x["bill"]) for x in r)), msg=j)
+
+    def test_a_forecast_is_needed_and_must_be_finite(self):
+        with self.assertRaises(ValueError):
+            self.rows("model", lambda t, j, a, b: [float("nan")])
+        b = LB3.LevelBill3(2, a4_form="model")
+        B = [0.0, 100.0, 300.0, 900.0, 0.0, 0.0]
+        C = [0.0, 100.0, 300.0, 900.0, 2700.0, 0.0]
+        st_ = state([False, True, True, False, False, False], 3)
+        b.start(B, C, 300.0)
+        with self.assertRaises(ValueError):
+            b.add(B, C, 300.0, B, C, 600.0, st_, st_, Z6, Z6, Z6, [1.0] * 6, [1.0] * 6, 64)
+
+
+def small_bundle(path, ncell_per_range=(2, 1), N=2500000):
+    """A read-model bundle for the synthetic runs: 2 key ranges, every key drawn once (c = 1), loaded tree spread
+    over L1..L4 about the synthetic targets (L2..L4 above theirs, so the forecasts merge)."""
+    import numpy as _np
+    cpr = list(ncell_per_range)
+    lay = _np.zeros((13, sum(cpr)))
+    for c in range(sum(cpr)):
+        for i, f in ((1, 0.02), (2, 0.08), (3, 0.3), (4, 0.6)):
+            lay[i, c] = f * 1041.0 * N / cpr[0 if c >= 1 else 1]
+    b = {"heat": {"N": N, "pi": [0.8, 0.2], "hist": [0, N], "mean_scan_len": 50.0, "put_ratio": 0.16},
+         "keypos": [1, 0], "cpr": cpr, "layout": lay.tolist(), "rec": 1041.0}
+    Path(path).write_text(json.dumps(b))
+    return str(path)
+
+
+def live_host_log():
+    """dbt.host_log() with host-log schema 4's live inputs, for read_model_live 1: a seed tree at the measure stamp
+    sized as line 0's tree (dbt.START; 2M keys, 1041 bytes per record, four files per level), each flush's L0 file,
+    each job's input and output files (an L0 merge takes L0 and L1 whole and writes four L1 files; a merge out of a
+    deeper level takes one quarter of the key range, in turn, from both levels and writes it at the output level; a
+    move carries the start level's first file down), keys written on every h record (2 puts per operation) and ten
+    sampled scans of 50 keys per turn over the first 10% of the keys."""
+    rec, keys, pr, load = 1041, 2_000_000, 2, 10_000_000
+    quarter = keys // 4
+    num = [1000]
+
+    def new(level, nbytes, s0, s1, q=None):
+        num[0] += 1
+        k0, k1 = (0, keys - 1) if q is None else (q * quarter, (q + 1) * quarter - 1)
+        return [level, num[0], int(nbytes), int(nbytes // rec), int(s0), int(s1), k0, k1]
+
+    tree = {lv: [] for lv in range(NL)}
+    tree[0].append(new(0, dbt.START[0], load - 20000, load))
+    for lv in range(1, NL):
+        if dbt.START[lv] > 0:
+            tree[lv] = [new(lv, dbt.START[lv] / 4, 1, load - 30000 * lv, q) for q in range(4)]
+    seq = load
+    turn_q = {}
+    out = []
+    for r in dbt.host_log():
+        r = dict(r)
+        kind = r["type"]
+        if kind == "header":
+            r.update(schema=4, scan_stride=1, num_levels=NL)
+        elif kind == "stamp" and r["name"] == "measure_start":
+            r["tree"] = [f for lv in sorted(tree) for f in tree[lv]]
+        elif kind == "flush_end":
+            s1 = load + r["op"] * pr
+            f = new(0, dbt.FLUSH, seq + 1, s1)
+            seq = s1
+            tree[0].insert(0, f)
+            r.update(files=1, out=[f])
+        elif kind == "job_end":
+            a, b = r["start_level"], r["output_level"]
+            if r["trivial"]:
+                ins = tree[a][:1]
+                outs = [[b] + f[1:] for f in ins]
+                tree[a] = tree[a][1:]
+                tree[b] += outs
+                r.update(rin=0, rout=0)
+            elif a == 0:
+                ins = tree[0] + tree[1]
+                total = 0.9 * sum(f[2] for f in ins)
+                lo, hi = min(f[4] for f in ins), max(f[5] for f in ins)
+                outs = [new(1, total / 4, lo, hi, q) for q in range(4)]
+                tree[0], tree[1] = [], outs
+                r.update(rin=sum(f[3] for f in ins), rout=sum(f[3] for f in outs))
+            else:
+                turn_q[a] = (turn_q.get(a, -1) + 1) % 4
+                qs = sorted({f[6] // quarter for f in tree[a]}, key=lambda v: (v - turn_q[a]) % 4)
+                q = qs[0] if qs else turn_q[a]
+                ins = [f for lv in (a, b) for f in tree[lv] if f[6] // quarter == q]
+                outs = []
+                if ins:
+                    outs = [new(b, 0.9 * sum(f[2] for f in ins), min(f[4] for f in ins), max(f[5] for f in ins), q)]
+                tree[a] = [f for f in tree[a] if f[6] // quarter != q]
+                tree[b] = [f for f in tree[b] if f[6] // quarter != q] + outs
+                r.update(rin=sum(f[3] for f in ins), rout=sum(f[3] for f in outs))
+            r.update({"in": [[f[0], f[1]] for f in ins], "out": outs})
+        elif kind == "h":
+            r["kw"] = r["op"] * pr
+        out.append(r)
+        if kind == "snap" and r["op"] % base.TURN == 5000:
+            t = r["op"] // base.TURN
+            out.append({"type": "scans", "op": r["op"], "stride": 1, "dropped": 0,
+                        "s": [[(t * 7919 + i * 15013) % (keys // 10), (t * 7919 + i * 15013) % (keys // 10) + 49,
+                               50, 5] for i in range(10)]})
+    return out
+
+
+@unittest.skipIf(torch is None, "needs torch")
+class LiveReadModelTrainerTest(unittest.TestCase):
+    """level_bill3_a4 "model" with read_model_live 1: the read model built from the run's own host log."""
+
+    def test_the_live_model_follows_the_host_log_and_books_its_moves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lines = [dict(turn_line3(t), applied_k=4) for t in range(base.TURNS)]
+            tr, log = run3(tmp, lines=lines, host=live_host_log(), level_bill3=1, level_bill3_a4="model",
+                           read_model_live=1, read_model_turns=base.TURNS + 3)
+            self.assertIsInstance(tr.rm, LRM.LiveReadModel)
+            x = tr.rm.x
+            self.assertEqual((x.schema, x.scan_stride, dict(x.faults)), (4, 1, {}))
+            seen = [r for r in live_host_log() if r["type"] == "flush_end" and r["op"] < tr.rm.op1]
+            self.assertEqual(sum(e.kind == "flush" for e in x.edits), len(seen))   # up to the last priced turn
+            self.assertGreater(tr.rm.fitted, 0)
+            self.assertGreater(tr.rm.t, 0)
+            levels = next(r for r in log if r["type"] == "levels")
+            self.assertEqual((levels["bill3_a4"], levels["read_model_live"], levels["read_model_turns"],
+                              levels["read_model_stretches"]), ("model", 1, base.TURNS + 3, [LRM.N_FINE, LRM.N_COARSE]))
+            self.assertNotIn("read_model_bundle", levels)
+            health = [r for r in log if r["type"] == "read_model"]
+            self.assertTrue(health)
+            self.assertTrue(all(math.isfinite(r["hidden_per_scan"]) and r["hidden_per_scan"] >= 0 for r in health))
+            rows = [r for r in log if r["type"] == "bill3"]
+            self.assertTrue(rows and all(r["a4"] == "model" for r in rows))
+            for j in (1, 2, 3):
+                rs = sorted((r for r in rows if r["level"] == j), key=lambda r: r["t"])
+                lhs = sum(v["bill"] + v["rb_sum"] for v in rs)
+                rhs = sum(v["R"] + v["M"] for v in rs) + rs[-1]["A"] - levels["bill3_A1_start"][str(j)]
+                self.assertAlmostEqual(lhs, rhs, delta=1e-9 * max(1.0, sum(abs(v["bill"]) for v in rs)))
+                for a, b in zip(rs, rs[1:]):              # nothing booked without a move of C_j*
+                    if b["cstar"] == a["cstar"]:
+                        self.assertEqual(b["model_booked"], 0.0, (j, b["t"]))
+            self.assertTrue(any(r["model_booked"] != 0.0 for r in rows))   # the moves do book
+
+    def test_a_host_log_without_live_inputs_stops_the_trainer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lines = [dict(turn_line3(t), applied_k=4) for t in range(base.TURNS)]
+            with self.assertRaises(SystemExit) as stop:
+                run3(tmp, lines=lines, level_bill3=1, level_bill3_a4="model", read_model_live=1,
+                     read_model_turns=base.TURNS + 3)
+            self.assertIn("schema >= 4", str(stop.exception))
+
+    def test_the_settings_are_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bp = small_bundle(Path(tmp) / "bundle.json")
+            for bad in (dict(level_bill3_a4="model", read_model_live=1),
+                        dict(level_bill3_a4="model", read_model_live=1, read_model_turns=10, read_model_bundle=bp),
+                        dict(level_bill3_a4="model", read_model_live=1, read_model_turns=10, read_model_every=4),
+                        dict(level_bill3_a4="none", read_model_live=1, read_model_turns=10),
+                        dict(level_bill3_a4="model", read_model_live=2, read_model_turns=10),
+                        dict(level_bill3_a4="model", read_model_live=True, read_model_turns=10)):
+                with self.assertRaises(ValueError, msg=bad):
+                    run3(tmp, level_bill3=1, **bad)
+
+
+@unittest.skipIf(torch is None, "needs torch")
+class ReadModelTrainerTest(unittest.TestCase):
+    def test_the_model_form_follows_the_run_and_books_its_moves(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bp = small_bundle(Path(tmp) / "bundle.json")
+            lines = [dict(turn_line3(t), applied_k=4) for t in range(base.TURNS)]
+            tr, log = run3(tmp, lines=lines, level_bill3=1, level_bill3_a4="model", read_model_bundle=bp,
+                           read_model_turns=base.TURNS + 3)
+            rows = [r for r in log if r["type"] == "bill3"]
+            self.assertTrue(rows)
+            self.assertTrue(all(r["a4"] == "model" for r in rows))
+            self.assertGreater(tr.rm.t, 0)                   # the model followed the turns
+            levels = next(r for r in log if r["type"] == "levels")
+            self.assertEqual((levels["bill3_a4"], levels["read_model_bundle"], levels["read_model_turns"]),
+                             ("model", bp, base.TURNS + 3))
+            for j in (1, 2, 3):
+                rs = sorted((r for r in rows if r["level"] == j), key=lambda r: r["t"])
+                lhs = sum(x["bill"] + x["rb_sum"] for x in rs)
+                rhs = sum(x["R"] + x["M"] for x in rs) + rs[-1]["A"] - levels["bill3_A1_start"][str(j)]
+                self.assertAlmostEqual(lhs, rhs, delta=1e-9 * max(1.0, sum(abs(x["bill"]) for x in rs)))
+                for a, b in zip(rs, rs[1:]):              # nothing booked without a move of C_j*
+                    if b["cstar"] == a["cstar"]:
+                        self.assertEqual(b["model_booked"], 0.0, (j, b["t"]))
+            self.assertTrue(any(r["model_booked"] != 0.0 for r in rows))   # the moves do book
+
+    def test_the_settings_are_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bp = small_bundle(Path(tmp) / "bundle.json")
+            for bad in (dict(level_bill3_a4="model", read_model_turns=10),
+                        dict(level_bill3_a4="model", read_model_bundle=bp),
+                        dict(level_bill3_a4="model", read_model_bundle=bp, read_model_turns=0),
+                        dict(level_bill3_a4="none", read_model_bundle=bp, read_model_turns=10),
+                        dict(level_bill3_a4="model", read_model_bundle=bp, read_model_turns=10, read_model_every=0)):
+                with self.assertRaises(ValueError, msg=bad):
+                    run3(tmp, level_bill3=1, **bad)
