@@ -607,7 +607,11 @@ class LiveReadModel:
     score and run a merge, it forecasts no change (zeros): a turn-1 move cannot be forecast."""
 
     def __init__(self, run_turns: int, n_fine: int = N_FINE, n_coarse: int = N_COARSE, iters: int = 3000,
-                 warm_iters: int = WARM_ITERS):
+                 warm_iters: int = WARM_ITERS, closed: str | None = None):
+        if closed is not None and closed not in CF3_VARIANTS:
+            raise ValueError(f"closed is None or one of {sorted(CF3_VARIANTS)}, not {closed!r}")
+        self.closed = closed               # None: the simulation forecast; else cf3_forecast's variant
+        self.cf3 = None                    # (turn, cf3_state)
         self.x = LiveInputs()
         self.run_turns = int(run_turns)
         self.n_fine, self.n_coarse = int(n_fine), int(n_coarse)
@@ -698,6 +702,10 @@ class LiveReadModel:
         fp = float(np.mean(self.flush_w[-64:]))
         if puts <= 0 or fp <= 0:
             return np.zeros(n)
+        if self.closed is not None:
+            if self.cf3 is None or self.cf3[0] != self.t:
+                self.cf3 = (self.t, cf3_state(tree, self.n_coarse))
+            return cf3_forecast(self.cf3[1], tree.rec, targets, K, n, puts, fp, scans, variant=self.closed)
         return forecast(tree, targets, K, n, puts, fp, q, scans)
 
     def move(self, targets: list, j: int, c_from: float, c_to: float, K: int) -> np.ndarray:
@@ -777,3 +785,297 @@ def cf_forecast(n: np.ndarray, m: np.ndarray, rec: float, sizes, y1: float, now:
     mem = 1.0 - np.exp(-GRID * (flush_puts / 2.0))                  # the memtable, half full on average
     l0 = (K - 1) / 2.0 * (1.0 - np.exp(-GRID * flush_puts))         # (K - 1) / 2 L0 files on average
     return float(scans) * ((copies + mem[None, :] + l0[None, :] - 1.0) @ m)
+
+
+# ---------------------------------------------------------------------- closed form v3: the push rule
+# Hidden scan steps over the turns ahead without a simulation. A level holds, per key stretch, the keys written since
+# it last pushed that stretch; a stretch pushed every W puts holds the sawtooth mean of that (L1: the staircase of L0
+# merges). Which stretches a level pushes follows RocksDB's least-overlap pick, in this order, until the level is back
+# at its target:
+#   1. holes: a stretch the level below has just pushed has nothing under it, so the level follows the level below's
+#      pushes there (rate h = nu_(j+1));
+#   2. ties: stretches over an empty level below (a partial bottom) go in key order, low keys first;
+#   3. cut-off: a stretch is pushed once it holds (level below there) / rho_j. rho_j is either kappa x
+#      target_(j+1) / target_j ("fixed") or kmed x the level's byte-weighted median ratio below / here ("median");
+#      a cut-off it cannot reach means it is never pushed (it clogs);
+#   4. drain: whatever is still over target leaves the other stretches evenly (the least-overlap pick's tail among
+#      cold files, which coarse stretches cannot show).
+# A level under its target pushes nothing (it fills). A stretch is pushed at most once per arrival: once per L0 merge
+# at L1, at most as often as the level above pushes it below that. Levels are solved top-down, repeatedly
+# (sweeps, optionally damped), each turn ahead on its own: no time stepping.
+CF3_NF = 512
+CF3_FMAX = 0.999
+CF3_NW = 600
+CF3_BIS = 24
+CF3_VARIANTS = {"fixed": dict(cutoff="fixed", k=0.37, sweeps=4, damp=0.0),
+                "median": dict(cutoff="median", k=0.45, sweeps=16, damp=0.7)}
+
+
+def _cf3_U(lo: np.ndarray, hi: np.ndarray, n: np.ndarray) -> np.ndarray:
+    """keys of each coarse stretch with a write in the band [lo, hi] (n [C, G]; lo, hi [..., C])"""
+    w, phi = split(lo, hi)
+    return np.sum(n * (1.0 - (1.0 - phi[..., None]) * np.exp(-GRID * w[..., None])), axis=-1)
+
+
+def _cf3_inv(top: np.ndarray, x: np.ndarray, n: np.ndarray, iters: int = 40) -> np.ndarray:
+    """bottom edge of the band under `top` holding x keys per stretch"""
+    lo = np.full(np.shape(top), -1.0)
+    hi = np.array(top, dtype=np.float64)
+    for _ in range(iters):
+        mid = 0.5 * (lo + hi)
+        more = _cf3_U(mid, top, n) > x
+        lo = np.where(more, mid, lo)
+        hi = np.where(more, hi, mid)
+    return 0.5 * (lo + hi)
+
+
+def _cf3_stair(n: np.ndarray, W: np.ndarray, Wc: float) -> np.ndarray:
+    """mean of U(k Wc), k = 0 .. m-1, m = max(1, W / Wc), the last step weighted by its fraction (W [C, F])"""
+    m = np.maximum(1.0, W / Wc)
+    Kc = np.ceil(m)
+    wl = m - (Kc - 1.0)
+    lam0 = GRID <= 0
+    Km1 = (Kc - 1.0)[..., None]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        geo = np.where(lam0, Km1, -np.expm1(-GRID * Wc * Km1) / np.where(lam0, 1.0, -np.expm1(-GRID * Wc)))
+    per = ((Km1 - geo) + wl[..., None] * (1.0 - np.exp(-GRID * Km1 * Wc))) / m[..., None]
+    return np.sum(n[:, None, :] * per, axis=-1)
+
+
+def _cf3_sawtooth(n: np.ndarray, W: np.ndarray) -> np.ndarray:
+    """mean keys held by a stretch pushed every W puts (W [C, F])"""
+    lw = GRID[None, None, :] * W[..., None]
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        term = np.where(lw > 1e-12, -np.expm1(-lw) / np.where(lw > 1e-12, lw, 1.0), 1.0 - 0.5 * lw)
+    return np.sum(n[:, None, :] * (1.0 - term), axis=2)
+
+
+def _cf3_tables(n: np.ndarray, Wc: float) -> dict:
+    """per stretch: the period W at which a band reaches a share f of its keys (f grid), and the cycle content at
+    each period W on a log grid (sawtooth "b" for L2+, staircase "s" for L1)"""
+    nC = n.sum(axis=1)
+    f = np.linspace(0.0, CF3_FMAX, CF3_NF)
+    wg = np.concatenate([[0.0], np.logspace(0, 13, 2000)])
+    Uw = np.sum(n[:, None, :] * (1.0 - np.exp(-GRID[None, None, :] * wg[None, :, None])), axis=2)
+    Uw = Uw / np.maximum(nC[:, None], 1e-12)
+    Wf = np.zeros((len(nC), CF3_NF))
+    for c in range(len(nC)):
+        Wf[c] = np.interp(f, Uw[c], wg, right=np.inf)
+    Wf[:, 0] = 0.0
+    Wg = np.concatenate([[0.0], np.logspace(0, 13, CF3_NW)])
+    Wrep = np.repeat(Wg[None, :], len(nC), 0)
+    return dict(W=Wf, lg=np.log(np.maximum(Wg, 1e-300)), b=_cf3_sawtooth(n, Wrep), s=_cf3_stair(n, Wrep, Wc))
+
+
+def _cf3_period(tb: dict, frac: np.ndarray) -> np.ndarray:
+    """push period at which each stretch's band reaches the share frac of its keys (inf: never)"""
+    pos = np.clip(frac, 0.0, CF3_FMAX) / CF3_FMAX * (CF3_NF - 1)
+    i0 = np.floor(pos).astype(int)
+    i1 = np.minimum(i0 + 1, CF3_NF - 1)
+    t = pos - i0
+    C = np.arange(frac.shape[1])[None, :]
+    W0, W1 = tb["W"][C, i0], tb["W"][C, i1]
+    fin = np.isfinite(W1)
+    with np.errstate(invalid="ignore"):
+        W = np.where(fin, W0 + t * (np.where(fin, W1, 0.0) - W0), np.where(t > 0, np.inf, W0))
+    return np.where(frac >= CF3_FMAX, np.inf, W)
+
+
+def _cf3_content(tb: dict, key: str, nu: np.ndarray, A: np.ndarray, tq: np.ndarray):
+    """mean content of each stretch pushed at rate nu (per put), clocked from the level's start of pushing; A is
+    what it holds if never pushed. Returns content, pushed share, period."""
+    with np.errstate(divide="ignore"):
+        W = np.where(nu > 0, 1.0 / np.maximum(nu, 1e-300), np.inf)
+    T = tb[key]
+    C = np.arange(W.shape[1])[None, :]
+    fin = np.isfinite(W) & (W > 0)
+    pos = np.interp(np.log(np.where(fin, W, 1.0)), tb["lg"][1:], np.arange(1, CF3_NW + 1, dtype=float))
+    pos = np.where(fin, pos, 0.0)
+    i0 = np.floor(pos).astype(int)
+    i1 = np.minimum(i0 + 1, CF3_NW)
+    Xc = np.where(fin, T[C, i0] + (pos - i0) * (T[C, i1] - T[C, i0]), 0.0)
+    clk = np.clip(tq * nu, 0.0, 1.0)
+    x = np.where(nu > 0, clk * np.minimum(Xc, A) + (1.0 - clk) * A, A)
+    return x, clk, W
+
+
+def _cf3_scale(fn, c: np.ndarray) -> np.ndarray:
+    """per row s in [0, 1] with fn(s)[0].sum(axis=1) = c (fn's content falls as s rises)"""
+    lo = np.zeros(len(c)); hi = np.ones(len(c))
+    for _ in range(CF3_BIS):
+        mid = 0.5 * (lo + hi)
+        big = fn(mid[:, None])[0].sum(axis=1) > c
+        lo = np.where(big, mid, lo)
+        hi = np.where(big, hi, mid)
+    return hi[:, None]
+
+
+def cf3_level(A, below, c, tb, key, tq, rho, h, nC, cap):
+    """One level at each turn ahead (rows): content x, push rate nu (per put), pushed share q, period W.
+    A: keys per stretch if never pushed since the level started pushing; below: the level below's content;
+    c: target in keys; rho: cut-off (scalar or [R, 1]); h: the level below's push rate; cap: most pushes per put."""
+    x = A.copy(); nu = np.zeros_like(A); q = np.zeros_like(A); W = np.full(A.shape, np.inf)
+    over = A.sum(axis=1) > c
+    if not over.any():
+        return x, nu, q, W
+    a, b, t_, hh, cp = A[over], below[over], tq[over][:, None], h[over], cap[over]
+    if np.ndim(rho) == 2:
+        rho = rho[over]
+    cc = np.full(len(a), float(c))
+    has = a > 1e-9
+
+    def cont(v, m=slice(None)):
+        return _cf3_content(tb, key, np.minimum(v, cp[m]), a[m], t_[m])
+
+    # 1. holes
+    nu_h = np.where(has, hh, 0.0)
+    xa, ka, Wa = cont(nu_h)
+    done = xa.sum(axis=1) <= cc
+    s = np.ones((len(a), 1))
+    if done.any():
+        s_d = _cf3_scale(lambda z: cont(z * nu_h[done], done), cc[done])
+        s[done] = s_d
+        xa[done], ka[done], Wa[done] = cont(s_d * nu_h[done], done)
+    nu_r = np.minimum(s * nu_h, cp)
+    x_r, q_r, W_r = xa, ka, Wa
+    # 2. ties over an empty level below, key order
+    tie = has & (b <= 1e-9 * np.maximum(nC[None, :], 1.0)) & ~done[:, None]
+    need = np.maximum(x_r.sum(axis=1) - cc, 0.0)[:, None]
+    drop = np.where(tie, x_r, 0.0)
+    cum = np.cumsum(drop, axis=1)
+    share = np.where(tie, np.clip((need - (cum - drop)) / np.maximum(drop, 1e-12), 0.0, 1.0), 0.0)
+    x_r = x_r - share * drop
+    q_r = np.maximum(q_r, share)
+    with np.errstate(divide="ignore"):
+        nu_r = nu_r + np.where(share > 0, -np.log1p(-np.minimum(share, 1 - 1e-9)) / np.maximum(t_, 1.0), 0.0)
+    W_r = np.where(share > 0, 0.0, W_r)
+    done2 = x_r.sum(axis=1) <= cc + 1e-6
+    # 3. the cut-off
+    p = b / rho
+    Wp = _cf3_period(tb, p / np.maximum(nC[None, :], 1e-12))
+    cyc = has & ~tie & (p > 0) & (a >= p) & np.isfinite(Wp) & ~done2[:, None]
+    nu_t = np.where(cyc, 1.0 / np.maximum(np.where(np.isfinite(Wp), Wp, 1.0), 1e-300), 0.0)
+    base = nu_r.copy()
+
+    def f(z, m=slice(None)):
+        xx, kk, ww = cont(base[m] + z * nu_t[m], m)
+        return np.where(share[m] > 0, x_r[m], xx), kk, ww
+
+    xc = f(1.0)[0]
+    under = (xc.sum(axis=1) < cc) & ~done2
+    if under.any():
+        s3 = _cf3_scale(lambda z: f(z, under), cc[under])
+        xc[under] = f(s3, under)[0]
+        nu_t[under] = s3 * nu_t[under]
+    nu3 = np.minimum(base + nu_t, cp)
+    _, kc, Wc_ = cont(nu3)
+    x3 = np.where(done2[:, None], x_r, xc)
+    q3 = np.where(done2[:, None], q_r, np.maximum(q_r, kc))
+    W3 = np.where(done2[:, None], W_r, np.where(share > 0, 0.0, Wc_))
+    nu3 = np.where(done2[:, None], nu_r, nu3)
+    # 4. the rest drains evenly from stretches not cycling at the cut-off
+    ex = np.maximum(x3.sum(axis=1) - cc, 0.0)[:, None]
+    oth = has & ~cyc & (share < 1.0)
+    pool = np.where(oth, x3, 0.0).sum(axis=1)[:, None]
+    fr = np.where(pool > 0, np.minimum(ex / np.maximum(pool, 1e-12), 1.0), 0.0)
+    x4 = np.where(oth, x3 * (1.0 - fr), x3)
+    nu_d = np.where(oth & (fr > 0), -np.log1p(-np.minimum(fr, 1 - 1e-9)) / np.maximum(t_, 1.0), 0.0)
+    nu4 = nu3 + nu_d
+    q4 = np.where(oth, np.maximum(q3, fr), q3)
+    with np.errstate(divide="ignore"):
+        W4 = np.where(oth & (fr > 0), np.minimum(W3, 1.0 / np.maximum(nu4, 1e-300)), W3)
+    x[over], nu[over], q[over], W[over] = x4, nu4, q4, W4
+    return x, nu, q, W
+
+
+def cf3_state(tr: LiveTree, n_coarse: int = N_COARSE) -> dict:
+    """The band tree summed onto coarse stretches: keys per rate class n [C, G], scan heat Sc [C], memtable/L0 key
+    mix m [G], keys per level X [levels, C], L1's top edge y1 and now (puts)."""
+    nf = tr.n.shape[0]
+    cc = np.minimum((np.arange(nf) * n_coarse) // nf, n_coarse - 1)
+    n = np.zeros((n_coarse, tr.n.shape[1]))
+    np.add.at(n, cc, tr.n)
+    nk = tr.n.sum(axis=1)
+    Sc = np.bincount(cc, weights=tr.Sc * nk, minlength=n_coarse) / np.maximum(n.sum(axis=1), 1e-12)
+    m = (tr.Sc[:, None] * tr.n).sum(axis=0)
+    X = np.zeros((tr.E.shape[0], n_coarse))
+    for i in range(1, tr.E.shape[0]):
+        X[i] = np.bincount(cc, weights=tr.U(tr.E[i], tr.top(i)), minlength=n_coarse)
+    return dict(n=n, Sc=Sc, m=m, X=X, y1=float(tr.y1), now=float(tr.now))
+
+
+def cf3_forecast(st: dict, rec: float, targets, K: int, turns: int, puts: float, flush_puts: float, scans: float,
+                 variant: str = "fixed", ntau: int = 48, at_taus=None, detail: bool = False):
+    """Hidden scan steps per turn ahead (turns 1 .. `turns`) under `targets` (bytes per level) held, from cf3_state.
+    variant: "fixed" (cut-off 0.37 x size ratio, 4 sweeps) or "median" (0.45 x median ratio, 16 sweeps damped)."""
+    v = CF3_VARIANTS[variant]
+    T = int(turns)
+    if T <= 0:
+        return np.zeros(0)
+    n, Sc, X = st["n"], st["Sc"], st["X"]
+    nC = n.sum(axis=1)
+    L = max((i for i in range(1, X.shape[0]) if X[i].sum() > 0), default=0)
+    if L == 0:
+        return np.zeros(T)
+    K = max(1, int(K))
+    Wc = max(1.0, K * flush_puts)
+    tb = _cf3_tables(n, Wc)
+    E = np.zeros((L + 1, len(nC)))
+    E[0] = st["y1"]
+    for i in range(1, L):
+        E[i] = _cf3_inv(E[i - 1], X[i], n)
+    E[L] = -1.0
+    bottom0 = _cf3_U(E[L], E[L - 1], n)
+    taus = (np.unique(np.round(np.linspace(1, T, min(T, ntau)))).astype(float) if at_taus is None
+            else np.asarray(at_taus, float))
+    nt = len(taus)
+    tput = taus * puts
+    top1 = np.repeat(np.maximum(st["y1"], st["now"] + tput - flush_puts * (K + 1) / 2.0)[:, None], len(nC), 1)
+    x = [None] + [np.repeat(X[i][None, :], nt, axis=0) for i in range(1, L + 1)]
+    nus = [np.zeros((nt, len(nC))) for _ in range(L + 2)]
+    q = [None] * (L + 1)
+    start = np.zeros(L + 1)
+
+    def tgt(i):
+        return float(targets[i]) if i < len(targets) and targets[i] else np.inf
+
+    for sw in range(v["sweeps"]):
+        Tj = top1
+        for j in range(1, L):
+            c = tgt(j) / rec
+            A = _cf3_U(E[j][None, :], Tj, n)
+            if v["cutoff"] == "median":
+                own = x[j] if sw > 0 else A
+                r = x[j + 1] / np.maximum(own, 1e-9)
+                o = np.argsort(r, axis=1)
+                wv = np.take_along_axis(own, o, axis=1)
+                cw = np.cumsum(wv, axis=1) / np.maximum(wv.sum(axis=1, keepdims=True), 1e-12)
+                k = np.argmax(cw >= 0.5, axis=1)
+                med = np.take_along_axis(np.take_along_axis(r, o, axis=1), k[:, None], axis=1)
+                rho = np.maximum(v["k"] * med, 1e-3)
+            else:
+                rho = v["k"] * tgt(j + 1) / tgt(j) if np.isfinite(tgt(j + 1)) else v["k"] * 10.0
+            over = A.sum(axis=1) > c
+            if over.any():
+                k0 = int(np.argmax(over))
+                start[j] = 0.0 if k0 == 0 else tput[k0 - 1] + (tput[k0] - tput[k0 - 1]) * 0.5
+            tq = np.maximum(tput - start[j], 0.0)
+            cap = np.full(A.shape, 1.0 / Wc) if j == 1 else nus[j - 1]
+            xj, nuj, q[j], W = cf3_level(A, x[j + 1], c, tb, "s" if j == 1 else "b", tq, rho, nus[j + 1], nC, cap)
+            if sw == 0 or v["damp"] <= 0:
+                x[j], nus[j] = xj, nuj
+            else:
+                x[j] = v["damp"] * x[j] + (1.0 - v["damp"]) * xj
+                nus[j] = v["damp"] * nus[j] + (1.0 - v["damp"]) * nuj
+            Wf = np.where(np.isfinite(W), W, 0.0)
+            Y = np.where(np.isfinite(W), np.maximum(E[j][None, :], Tj - 0.5 * Wf), E[j][None, :])
+            Tj = q[j] * Y + (1.0 - q[j]) * E[j][None, :]
+        x[L] = X[L][None, :] + _cf3_U(E[L][None, :], Tj, n) - bottom0[None, :]
+    copies = sum(x[j] for j in range(1, L + 1)) - nC[None, :]
+    mem = 1.0 - np.exp(-GRID * (flush_puts / 2.0))
+    l0 = (K - 1) / 2.0 * (1.0 - np.exp(-GRID * flush_puts))
+    hid = scans * (copies @ Sc + float((mem + l0) @ st["m"]))
+    out = np.interp(np.arange(1, T + 1, dtype=float), taus, hid)
+    if detail:
+        return out, dict(taus=taus, x=x, nu=nus, q=q, E=E)
+    return out

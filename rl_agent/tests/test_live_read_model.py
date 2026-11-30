@@ -341,3 +341,80 @@ class LiveReadModelTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClosedFormV3Test(unittest.TestCase):
+    """cf3_level's push rule on hand-made stretches, and cf3_forecast / LiveReadModel(closed=...) on live trees."""
+
+    def setUp(self):
+        self.n = np.zeros((4, len(lrm.GRID)))
+        self.n[:, 5] = 100.0                                   # 4 stretches of 100 keys, one write rate
+        self.nC = self.n.sum(axis=1)
+        self.tb = lrm._cf3_tables(self.n, 50.0)
+        self.tq = np.array([1e6])
+
+    def level(self, A, below, c, h=None, cap=None, rho=1.0):
+        A, below = np.array([A], float), np.array([below], float)
+        h = np.zeros_like(A) if h is None else np.array([h], float)
+        cap = np.full(A.shape, 1e9) if cap is None else np.array([cap], float)
+        return lrm.cf3_level(A, below, c, self.tb, "b", self.tq, rho, h, self.nC, cap)
+
+    def test_a_level_under_its_target_pushes_nothing(self):
+        x, nu, q, W = self.level([10, 20, 30, 40], [50] * 4, 101.0, h=[1.0] * 4)
+        np.testing.assert_array_equal(x[0], [10, 20, 30, 40])
+        np.testing.assert_array_equal(nu[0], np.zeros(4))
+        self.assertTrue(np.all(np.isinf(W)))
+
+    def test_over_an_empty_level_below_the_low_keys_go_first(self):
+        x, nu, q, _ = self.level([10, 10, 10, 10], [0] * 4, 25.0)
+        np.testing.assert_allclose(x[0], [0, 5, 10, 10])
+        np.testing.assert_allclose(q[0], [1, 0.5, 0, 0])
+        self.assertTrue(nu[0][0] > nu[0][1] > 0 and nu[0][2] == nu[0][3] == 0)
+
+    def test_a_stretch_is_pushed_at_most_once_per_arrival(self):
+        x, nu, _, _ = self.level([60] * 4, [80] * 4, 100.0, h=[1.0] * 4, cap=[1e-3] * 4, rho=0.01)
+        self.assertTrue(np.all(nu[0] <= 1e-3 + 1e-15))
+        self.assertLessEqual(x[0].sum(), 100.0 + 1e-6)
+
+    def test_a_cut_off_out_of_reach_leaves_only_the_even_drain(self):
+        x, nu, q, _ = self.level([20, 40, 60, 80], [100] * 4, 100.0, rho=0.5)     # below / rho = 200 > 100 keys
+        np.testing.assert_allclose(x[0] / np.array([20, 40, 60, 80]), 0.5)
+        self.assertAlmostEqual(x[0].sum(), 100.0)
+        np.testing.assert_allclose(q[0], 0.5)
+
+    def test_a_reachable_cut_off_pushes_the_full_stretches_first(self):
+        x, nu, _, _ = self.level([90, 90, 10, 10], [50] * 4, 150.0, rho=1.0)      # cut-off 50: stretches 0, 1
+        self.assertTrue(nu[0][0] > 0 and nu[0][1] > 0)
+        self.assertLess(x[0][0], 90.0)
+        self.assertAlmostEqual(x[0].sum(), 150.0, delta=1e-3)
+
+    def test_the_forecast_reads_a_live_tree_without_changing_it(self):
+        tr = small_tree()
+        E = tr.E.copy()
+        st = lrm.cf3_state(tr, 2)
+        self.assertEqual(st["X"].shape, (tr.E.shape[0], 2))
+        for variant in lrm.CF3_VARIANTS:
+            h = lrm.cf3_forecast(st, tr.rec, [0.0, 1e6, 3e6, 9e6, 0.0], 4, 6, 300.0, 100.0, 10.0, variant=variant)
+            self.assertEqual(h.shape, (6,))
+            self.assertTrue(np.all(np.isfinite(h)) and np.all(h >= 0), variant)
+        np.testing.assert_array_equal(tr.E, E)
+        with self.assertRaises(KeyError):
+            lrm.cf3_forecast(st, tr.rec, [0.0, 1e6], 4, 6, 300.0, 100.0, 10.0, variant="v3")
+
+    def test_the_model_forecasts_with_the_closed_form_when_asked(self):
+        with self.assertRaises(ValueError):
+            lrm.LiveReadModel(10, closed="v3")
+        m = lrm.LiveReadModel(10, n_fine=8, n_coarse=4, iters=400, warm_iters=50, closed="fixed")
+        recs = log()
+        m.turn(0, recs[:3], 0, 50, 5.0)
+        more = recs[3:] + [{"type": "h", "op": 200, "kw": 20},
+                           {"type": "job_end", "job": 7, "op": 230, "ok": 1, "trivial": 1, "start_level": 2,
+                            "output_level": 3, "s": 1040, "in": [[2, 32]], "out": [f(3, 32, 1040, 10, 51, 110, 500, 999)]}]
+        m.turn(1, more, 50, 250, 6.0)
+        h = m.curve([0.0, 5000.0, 20000.0, 80000.0] + [0.0] * 3, 4)
+        self.assertEqual(h.shape, (m.horizon(),))
+        self.assertTrue(np.all(np.isfinite(h)) and np.all(h >= 0))
+        self.assertEqual(m.cf3[0], m.t)
+        d = m.move([0.0, 5000.0, 20000.0, 80000.0] + [0.0] * 3, 2, 20000.0, 40000.0, 4)
+        self.assertEqual(d.shape, h.shape)
+        self.assertTrue(np.all(np.isfinite(d)))

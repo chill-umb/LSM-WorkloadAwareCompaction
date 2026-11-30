@@ -346,6 +346,7 @@ class LevelBillsTrainer(TurnTrainer):
         rm_turns = settings.get("read_model_turns")
         rm_every = settings.get("read_model_every", 4)
         rm_live = settings.get("read_model_live", 0)
+        rm_closed = settings.get("read_model_closed")
         problem = None
         if type(on3) is not int or on3 not in (0, 1):
             problem = f"level_bill3 is 0 or 1, not {on3!r}"
@@ -376,6 +377,9 @@ class LevelBillsTrainer(TurnTrainer):
             problem = f"read_model_live is 0 or 1, not {rm_live!r}"
         elif (rm_bundle is not None or rm_turns is not None or rm_live == 1) and a4 != "model":
             problem = "read_model_bundle, read_model_live and read_model_turns are settings of level_bill3_a4 'model'"
+        elif rm_closed is not None and (rm_live != 1 or rm_closed not in LRM.CF3_VARIANTS):
+            problem = (f"read_model_closed is one of {sorted(LRM.CF3_VARIANTS)} with read_model_live 1 (the closed "
+                       f"form in place of the read model's simulation), not {rm_closed!r}")
         elif rm_live == 1 and rm_bundle is not None:
             problem = "read_model_live 1 builds the read model from the run's own host log: drop read_model_bundle"
         elif rm_live == 1 and "read_model_every" in settings:
@@ -415,7 +419,7 @@ class LevelBillsTrainer(TurnTrainer):
             if a4 != "model":
                 self.rm = None
             elif self.rm_live:
-                self.rm = LRM.LiveReadModel(rm_turns)
+                self.rm = LRM.LiveReadModel(rm_turns, closed=rm_closed)
             else:
                 self.rm = RM.ReadModel.load(rm_bundle, rm_turns, rm_every)
             self.rm_bundle = rm_bundle
@@ -806,7 +810,8 @@ class LevelBillsTrainer(TurnTrainer):
                              if self.b3.a4_form == "model" and not self.rm_live else {}),
                           **({"bill3_a4": "model", "read_model_live": 1, "read_model_turns": self.rm.run_turns,
                               "read_model_stretches": [self.rm.n_fine, self.rm.n_coarse],
-                              "read_model_fit_iters": [self.rm.iters, self.rm.warm_iters]}
+                              "read_model_fit_iters": [self.rm.iters, self.rm.warm_iters],
+                              **({"read_model_closed": self.rm.closed} if self.rm.closed is not None else {})}
                              if self.b3.a4_form == "model" and self.rm_live else {}),
                           **({"bill3_st_trap": self.b3.st_trap} if self.b3.st_trap is not None else {}),
                           **({"bill3_owed": self.b3.owed} if self.b3.owed != "decided" else {}),

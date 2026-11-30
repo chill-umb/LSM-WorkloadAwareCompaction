@@ -1427,6 +1427,18 @@ class LiveReadModelTrainerTest(unittest.TestCase):
                         self.assertEqual(b["model_booked"], 0.0, (j, b["t"]))
             self.assertTrue(any(r["model_booked"] != 0.0 for r in rows))   # the moves do book
 
+    def test_the_closed_form_takes_the_simulations_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lines = [dict(turn_line3(t), applied_k=4) for t in range(base.TURNS)]
+            tr, log = run3(tmp, lines=lines, host=live_host_log(), level_bill3=1, level_bill3_a4="model",
+                           read_model_live=1, read_model_turns=base.TURNS + 3, read_model_closed="median")
+            self.assertEqual(tr.rm.closed, "median")
+            levels = next(r for r in log if r["type"] == "levels")
+            self.assertEqual(levels["read_model_closed"], "median")
+            self.assertIsNotNone(tr.rm.cf3)                   # the closed form ran on the live tree
+            rows = [r for r in log if r["type"] == "bill3"]
+            self.assertTrue(rows and all(math.isfinite(r["model_booked"]) for r in rows))
+
     def test_a_host_log_without_live_inputs_stops_the_trainer(self):
         with tempfile.TemporaryDirectory() as tmp:
             lines = [dict(turn_line3(t), applied_k=4) for t in range(base.TURNS)]
@@ -1443,7 +1455,10 @@ class LiveReadModelTrainerTest(unittest.TestCase):
                         dict(level_bill3_a4="model", read_model_live=1, read_model_turns=10, read_model_every=4),
                         dict(level_bill3_a4="none", read_model_live=1, read_model_turns=10),
                         dict(level_bill3_a4="model", read_model_live=2, read_model_turns=10),
-                        dict(level_bill3_a4="model", read_model_live=True, read_model_turns=10)):
+                        dict(level_bill3_a4="model", read_model_live=True, read_model_turns=10),
+                        dict(level_bill3_a4="model", read_model_live=1, read_model_turns=10, read_model_closed="v3"),
+                        dict(level_bill3_a4="model", read_model_live=0, read_model_turns=10, read_model_bundle=bp,
+                             read_model_closed="fixed")):
                 with self.assertRaises(ValueError, msg=bad):
                     run3(tmp, level_bill3=1, **bad)
 
