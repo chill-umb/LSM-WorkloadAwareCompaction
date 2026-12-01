@@ -17,12 +17,8 @@ unset _suite_variable
 WORKLOAD_PROFILE="${WORKLOAD_PROFILE:-assoc-v1}"
 WORKLOAD_SIZES_M="${WORKLOAD_SIZES_M:-10 20 30 40 50}"
 SIZE_RATIOS="${SIZE_RATIOS:-2 6 10}"
-EXPERIMENT_ARMS="${EXPERIMENT_ARMS:-regular rl}"
+EXPERIMENT_ARMS="${EXPERIMENT_ARMS:-native}"
 REPEATS="${REPEATS:-1}"
-# calibration: oracle + provisional manifest + compact latency log
-# holdout: oracle + calibrated manifest + non-mutating safety-shadow log
-# experiment: ordinary paired/smoke runs with mandatory learner-health gating
-RL_RUN_PHASE="${RL_RUN_PHASE:-experiment}"
 
 # Pathway B1 --- after Cao et al., "Characterizing, Modeling, and Benchmarking
 # RocksDB Key-Value Workloads at Facebook", FAST 2020. The operation mix
@@ -221,13 +217,6 @@ DISABLE_WAL="${DISABLE_WAL:-1}"
 # cannot be pooled with dio0 runs. compaction_readahead_size stays at the
 # pinned tree's 2 MB default either way.
 USE_DIRECT_IO="${USE_DIRECT_IO:-0}"
-# Per-level target multipliers (PATHWAYS Pathway A), passed to db_bench's
-# --level_target_multipliers: ":"-separated, one entry per level, entry 0 = 1,
-# each in [0.5, 2.0], never shrinking a level's target below the one above it.
-# RocksDB rejects anything else at open. Empty means all 1. Example at
-# num_levels=7, holding L5 at 2x:
-#   LEVEL_TARGET_MULTIPLIERS="1:1:1:1:1:2:1"
-LEVEL_TARGET_MULTIPLIERS="${LEVEL_TARGET_MULTIPLIERS:-}"
 L0_COMPACTION_TRIGGER="${L0_COMPACTION_TRIGGER:-4}"
 L0_SLOWDOWN_TRIGGER="${L0_SLOWDOWN_TRIGGER:-20}"
 L0_STOP_TRIGGER="${L0_STOP_TRIGGER:-36}"
@@ -261,7 +250,7 @@ ROCKSDB_PORTABLE="${ROCKSDB_PORTABLE:-znver5}"
 # measurement node is a single-socket, single-NUMA-node AMD EPYC 4545P with SMT
 # off, 16 cores in two 8-core CCDs, so CPU N is physical core N and cores 0-7
 # and 8-15 are separate L3 domains. Both sets apply to every arm, including
-# `regular`, which starts no controller: an arm that had the controller's cores
+# `native`, which starts no controller: an arm that had the controller's cores
 # to itself would not be comparable with one that did not. Empty disables
 # pinning. 03_run_experiments.sh validates the sets and records them per arm.
 DBBENCH_CPUS="${DBBENCH_CPUS-0-7}"
@@ -281,11 +270,10 @@ DBBENCH_TEST_BUILD_DIR="${DBBENCH_TEST_BUILD_DIR:-build-dbbench-debug}"
 CONTROLLER_BUILD_DIR="${CONTROLLER_BUILD_DIR:-build-controller}"
 CONTROLLER_PLUGIN="${CONTROLLER_PLUGIN:-$CONTROLLER_BUILD_DIR/librl_controller.so}"
 CONTROLLER_TEST_BUILD_DIR="${CONTROLLER_TEST_BUILD_DIR:-build-controller-debug}"
-# Controller arms (03's hold and rules; plugin_config.py composes each arm's
-# config). The objective mode sets beta at the contract's headline beta*.
-# The bounds are D-18's file and b_max with the Gate N3 rules are their
-# preregistration's; while either is missing or holds a null, 03 refuses the
-# arm. PLUGIN_PLACEHOLDERS=1 fills the gaps with smoke values, and only runs
+# Controller arms (03's hold and turn_vdn; plugin_config.py composes each
+# arm's config). The objective mode sets beta at the contract's headline
+# beta*. The bounds are D-18's file and b_max is CONTROLLER_RULES_FILE's;
+# while either is missing or holds a null, 03 refuses the arm. PLUGIN_PLACEHOLDERS=1 fills the gaps with smoke values, and only runs
 # of at most PREFLIGHT_SHORT_RUN_MAX_M million operations accept it.
 CONTROLLER_OBJECTIVE_MODE="${CONTROLLER_OBJECTIVE_MODE:-read}"
 # The priority modes' beta* (empty: the contract's headline). Another of the
@@ -294,23 +282,9 @@ CONTROLLER_BETA_STAR="${CONTROLLER_BETA_STAR:-}"
 ACTION_BOUNDS_FILE="${ACTION_BOUNDS_FILE:-config/action_bounds.json}"
 CONTROLLER_RULES_FILE="${CONTROLLER_RULES_FILE:-config/controller_rules.json}"
 PLUGIN_PLACEHOLDERS="${PLUGIN_PLACEHOLDERS:-0}"
-# The learner arms (03's prior and learned; plan step 10, PREREGISTRATION
-# D-24 §2's exploratory track, balanced mode: CONTROLLER_OBJECTIVE_MODE=
-# balanced). LEARNER_SETTINGS_FILE holds the plugin's explore, push interval
-# and weights_required ("plugin", or "evaluation" when frozen) and the
-# trainer's settings ("learner"). A learned arm starts the trainer
-# (rl_agent/learner/trainer.py) on CONTROLLER_CPUS. LEARNER_CHAIN=1 hands
-# each learned arm's checkpoint to the next one in the same 03 call, the
-# first starting from LEARNER_CHECKPOINT_IN (empty: a cold start).
-# LEARNER_FROZEN=1 runs no trainer: the plugin reads LEARNER_WEIGHTS_FILE,
-# copied into the arm, with the evaluation settings.
-LEARNER_SETTINGS_FILE="${LEARNER_SETTINGS_FILE:-config/learner_settings.json}"
-# learned2's settings (controller/learned2.h; owner, 2026-11-05): the plugin's
-# keys under "plugin", trainer2's under "learner2".
-LEARNER2_SETTINGS_FILE="${LEARNER2_SETTINGS_FILE:-config/learner2_settings.json}"
-# The turn arms' settings (controller/turn.h): the plugin's keys under
-# "plugin" (turn_arch comes from the arm: turn factored, turn_vdn vdn), the
-# turn trainer's under "trainer".
+# The turn_vdn arm's settings (controller/turn.h): the plugin's keys under
+# "plugin" (turn_arch vdn comes from the arm), the turn trainer's under
+# "trainer".
 TURN_SETTINGS_FILE="${TURN_SETTINGS_FILE:-config/turn_settings.json}"
 # The turn arms' decay feature flag, the plugin config's
 # turn_decay: 1 every level's setting drifts back toward its start
@@ -352,10 +326,6 @@ LEVEL_READS_OPS="${LEVEL_READS_OPS:-64000}"
 # A diagnostic run may price with a stated q-bar while the contract's is open
 # (D-29 §6); empty: none, and a learner arm is refused.
 CONTROLLER_QBAR_STANDIN="${CONTROLLER_QBAR_STANDIN:-}"
-LEARNER_CHAIN="${LEARNER_CHAIN:-1}"
-LEARNER_CHECKPOINT_IN="${LEARNER_CHECKPOINT_IN:-}"
-LEARNER_FROZEN="${LEARNER_FROZEN:-0}"
-LEARNER_WEIGHTS_FILE="${LEARNER_WEIGHTS_FILE:-}"
 # The hold arm's scheduled change (owner, 2026-10-07; the step-response test
 # of the settling condition C3; diagnostic runs only, plugin_config.py
 # refuses it otherwise): at the first poll at or after operation
@@ -486,61 +456,8 @@ DB_ROOT="${DB_ROOT:-.dbbench_pipeline_dbs/$RUN_NAME}"
 KEEP_DATABASES="${KEEP_DATABASES:-0}"
 RESUME="${RESUME:-0}"
 ALTERNATE_ARM_ORDER="${ALTERNATE_ARM_ORDER:-1}"
-
-# Trigger-only protocol. This is intentionally not environment-overridable:
-# the RL policy decides whether/which level may compact, while RocksDB's
-# configured leveled picker chooses the input SST files.
-readonly RL_PROTOCOL_VERSION=2
-RL_DECISION_INTERVAL_MS="${RL_DECISION_INTERVAL_MS:-50}"
-RL_OBSERVE_INTERVAL_MS="${RL_OBSERVE_INTERVAL_MS:-$RL_DECISION_INTERVAL_MS}"
-RL_SOCKET_TIMEOUT_MS="${RL_SOCKET_TIMEOUT_MS:-250}"
-RL_STRUCTURAL_DIRTY_DEADLINE_MS="${RL_STRUCTURAL_DIRTY_DEADLINE_MS:-250}"
-# Minimum score at which a below-threshold compact action is offered by the
-# Python mask and granted an optional token by the C++ bridge. One value feeds
-# both sides so the learner's action set matches what admission will honour.
-RL_OPTIONAL_MIN_SCORE="${RL_OPTIONAL_MIN_SCORE:-0.10}"
-# Review decision 6: L0 stays non-deferring during bridge validation, matching
-# native leveled behavior on the axis that drives stalls. Set to 1 only for a
-# deliberate learned-L0 experiment.
-RL_L0_ALLOW_DEFER="${RL_L0_ALLOW_DEFER:-0}"
-# D-9 (2026-09-23). The LEARNED arms (rl, unconstrained_rl) may defer a due
-# L0. The L0 trigger is the static class's main write/read lever, and under the
-# posture above a learned policy could only ever compact L0 EARLIER than
-# native, never later -- the write-costly direction, with the write-saving one
-# withheld. prior_only and unconstrained_prior_only keep the posture above so
-# the D-4/D-5 record stays comparable. On the enforced arm the guard's L0
-# limits and its l0_slowdown term still bound the deferral; the unconstrained
-# arm shows the lever's unbounded effect.
-RL_L0_ALLOW_DEFER_LEARNED="${RL_L0_ALLOW_DEFER_LEARNED:-1}"
-# D3a. A `defer` selected while a level was BELOW its trigger expressed no
-# judgement about a due level, so it does not bind once the level crosses;
-# the level is admitted under the kPosture reason and the transition stays
-# valid for replay. Set to "defer" to restore the binding behaviour for the
-# ablation. RocksDB already wakes its scheduler on the crossing, so this is
-# what removes trigger latency rather than merely shortening it.
-RL_CROSSING_POSTURE="${RL_CROSSING_POSTURE:-compact}"
-# D6. Seconds over which exploration anneals to its floor, expressed as a
-# fraction of expected run duration. A decision-count schedule has been
-# invalidated by every repair to the observation cadence so far; wall time is
-# invariant to it. 0 keeps the legacy step schedule.
-RL_EXPLORATION_ANNEAL_FRACTION="${RL_EXPLORATION_ANNEAL_FRACTION:-0.3333}"
-# Fallback when the paired regular arm has not run yet. ALTERNATE_ARM_ORDER
-# puts the regular arm second on odd pairs, so this is taken on roughly half of
-# all pairs and is not an edge case.
-RL_EXPECTED_RUN_SECONDS_PER_MOP="${RL_EXPECTED_RUN_SECONDS_PER_MOP:-30}"
-# Measured admission-latency budget (H_i + epsilon). Zero measures and reports
-# epsilon without failing on it; set a bound once a run has established the
-# distribution on the target machine.
-RL_EPSILON_BOUND_MS="${RL_EPSILON_BOUND_MS:-0}"
-# Space budget rung the run executes (P0-6 ladder 0 / 0.02 / 0.05 / 0.10).
-# Stamped into metadata.env so 07_evaluate_paired.py scores the cell at the
-# rung it ran, and passed to the learner so its space hinge is trained
-# against the bound it will be judged at. A rung is a separate run of the
-# learned arms; regular and prior_only are shared across rungs (Gate 3b).
-SPACE_RELATIVE_MARGIN="${SPACE_RELATIVE_MARGIN:-0.02}"
+# The turn_vdn arm's learner seed: base + repeat x 100000 + size (M) x 100 + T.
 POLICY_SEED_BASE="${POLICY_SEED_BASE:-10000}"
-BASELINE_SLO_DIR="${BASELINE_SLO_DIR:-baseline_slo}"
-RL_REQUIRE_BASELINE_SLO="${RL_REQUIRE_BASELINE_SLO:-1}"
 
 # db_bench flags every measured run shares: geometry and instruments
 # (DBBENCH_COMMON), and the workload's mix, sizes and skew (DBBENCH_WORKLOAD).

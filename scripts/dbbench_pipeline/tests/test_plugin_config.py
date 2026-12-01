@@ -1,6 +1,8 @@
 """plugin_config.py: each value comes from the file that fixes it, every
-missing value is named, and the smoke config the preflight composes is the
-one controller/tests/config_test.cc proves the plugin accepts."""
+missing value is named, and the smoke config the preflight composes agrees
+with the one controller/tests/config_test.cc proves the plugin accepts.
+Arms: hold and turn_vdn (the rules, prior, learned, learned2 and factored
+turn arms were retired on 2026-12-01)."""
 import importlib.util
 import json
 import os
@@ -27,8 +29,7 @@ BOUNDS = {"m_min": 0.5, "m_max": 2.0, "k0_min": 2, "k0_cap": 8,
           "epsilon": 0.15, "phi_min": 0.575, "alpha": 1.5, "kappa_d": 0.25,
           "kappa_a": 1.0, "setoptions_min_interval_ms": 100,
           "units": {"m_min": "documentation keys are ignored"}}
-SETTINGS = {"b_max": 2.0, "rules": "k0_tracking,garbage_hold",
-            "rule_garbage_drop": 0.2, "rule_release_fill": 0.9}
+SETTINGS = {"b_max": 2.0}
 # Final prices (PREREGISTRATION D-22 f): two sessions agreed.
 PRICES = {"schema": 5, "kind": "final",
           "reproducibility": {"passed": True, "tolerance":
@@ -36,7 +37,7 @@ PRICES = {"schema": 5, "kind": "final",
           "price_per_core_second": CONTRACT["prices"]["price_per_core_second"],
           "c_w": 2e-15, "c_f": 3e-13, "c_blk": 4e-12, "c_sk": 5e-12,
           "c_open": 6e-11, "reopen_timer": {"seconds_per_reopen": 8.3e-6}}
-# controller/config.cc's keys: every one required, rule thresholds by rule.
+# controller/config.cc's keys: every one required.
 # c_open is one since D-21: the controller prices each level's reopens;
 # level_reads since 2026-11-10 (the per-level read log, 0 unless set).
 ALWAYS = {"mode", "decision_log", "transition_log", "m_min", "m_max",
@@ -44,7 +45,7 @@ ALWAYS = {"mode", "decision_log", "transition_log", "m_min", "m_max",
           "kappa_a", "setoptions_min_interval_ms", "k", "b_max", "beta_w",
           "beta_r", "beta_s", "c_w", "c_f", "c_blk", "c_sk", "c_open", "c_s",
           "q_bar", "cost_model", "level_reads"}
-# A schema-6 (cost model 2) record for the learner arms (D-23, D-24 §2).
+# A schema-6 (cost model 2) record for the turn_vdn arm (D-23, D-24 §2).
 KINDS = ("flush", "l0", "deep", "move")
 TYPES = ("probe", "block", "seek", "reopen", "step", "iblock", "memtable",
          "get0", "scan0", "put")
@@ -56,10 +57,10 @@ PRICES6 = {**PRICES, "schema": 6, "kind": "provisional", "cost_model": 2,
            "kappa": {"lambda": 0.0, "B": {x: 1e-9 for x in TYPES},
                      "J": {x: {k: 0.0 for k in KINDS} for x in TYPES}},
            "n_win": 1000}
-LEARNER = {"explore": 0.1, "push_interval_ms": 1000, "weights_required": 0}
+SHIPPED_TURN = json.loads((ROOT / "config" / "turn_settings.json").read_text())
 
 
-def compose(arm="rules", contract=CONTRACT, **changes):
+def compose(arm="hold", contract=CONTRACT, **changes):
     sources = {"bounds": BOUNDS, "settings": SETTINGS, "prices": PRICES,
                "admission": ADMISSION, "contract": contract,
                "decision_log": "d.jsonl", "transition_log": "t.jsonl",
@@ -77,8 +78,8 @@ class ComposeTest(unittest.TestCase):
     def test_every_value_from_its_source(self):
         config, filled = compose(contract=with_qbar(61234.5))
         self.assertEqual(filled, [])
-        self.assertEqual(set(config), ALWAYS | {"rules", "rule_garbage_drop"})
-        self.assertEqual(config["mode"], "rules")
+        self.assertEqual(set(config), ALWAYS)
+        self.assertEqual(config["mode"], "hold-only")
         self.assertEqual(config["epsilon"], 0.15)
         self.assertEqual(config["b_max"], 2.0)
         # Read priority at the headline beta* = 10 (D-13).
@@ -91,9 +92,6 @@ class ComposeTest(unittest.TestCase):
         self.assertEqual(config["c_s"],
                          CONTRACT["prices"]["storage_price_per_byte_second"])
         self.assertEqual(config["k"], ADMISSION["k"])
-        # A threshold of a rule that is off is not sent: the plugin refuses
-        # no unknown key, but sends only what its rules read.
-        self.assertNotIn("rule_release_fill", config)
 
     def test_beta_star_other_than_the_headline_is_diagnostic_only(self):
         def weights(mode, **changes):
@@ -101,7 +99,7 @@ class ComposeTest(unittest.TestCase):
                        "prices": PRICES, "admission": ADMISSION,
                        "contract": with_qbar(1.0), "decision_log": "d.jsonl",
                        "transition_log": "t.jsonl", **changes}
-            config, _ = pc.compose("rules", mode, "assoc", **sources)
+            config, _ = pc.compose("hold", mode, "assoc", **sources)
             return config["beta_w"], config["beta_r"], config["beta_s"]
         # A reported beta* (2, 5, 10) in a diagnostic run: only beta changes.
         self.assertEqual(weights("write", beta_star=5, diagnostic=True),
@@ -121,109 +119,67 @@ class ComposeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not one the contract reports"):
             weights("write", beta_star=3, diagnostic=True)
 
-    def test_a_learner_arm_gets_cost_model_2_and_its_settings(self):
-        config, filled = compose("learned", contract=with_qbar(61234.5),
-                                 prices=PRICES6, diagnostic=True,
-                                 learner=LEARNER, weights_path="/w.bin",
-                                 seed=4)
+    def test_turn_vdn_gets_cost_model_2_and_a_diagnostic_q_bar_stand_in(self):
+        learner = pc.learner_values(SHIPPED_TURN)
+        config, filled = compose("turn_vdn", contract=with_qbar(61234.5),
+                                 prices=PRICES6, diagnostic=True, learner=learner,
+                                 weights_path="/w.bin", seed=4, decay=1)
         self.assertEqual(filled, [])
-        self.assertEqual(config["mode"], "learned")
+        self.assertEqual(config["mode"], "turn")
         self.assertEqual(config["cost_model"], 2)
         self.assertEqual(config["c_job_deep"], 3.1e-12)
         self.assertEqual(config["p_dev"], PRICES6["price_per_core_second"])
         self.assertEqual(config["kappa_b_put"], 1e-9)
         self.assertEqual(config["kappa_j_probe_move"], 0.0)
         self.assertEqual(config["n_win"], 1000)
-        self.assertEqual((config["explore"], config["seed"],
-                          config["weights_path"]), (0.1, 4, "/w.bin"))
-        prior, _ = compose("prior", contract=with_qbar(61234.5),
-                           prices=PRICES6, diagnostic=True, learner=LEARNER,
-                           seed=4)
-        self.assertEqual(prior["mode"], "prior-only")
-        self.assertNotIn("weights_path", prior)
-        self.assertNotIn("push_interval_ms", prior)
-        # The hold and rules arms stay on cost model 1.
+        self.assertEqual((config["seed"], config["weights_path"]), (4, "/w.bin"))
+        # The stand-in: diagnostic only, never over a contract value.
+        standin, _ = compose("turn_vdn", prices=PRICES6, diagnostic=True,
+                             learner=learner, weights_path="/w.bin", seed=4,
+                             decay=1, q_bar_standin=50000.0)
+        self.assertEqual(standin["q_bar"], 50000.0)
+        with self.assertRaisesRegex(ValueError, "diagnostic run only"):
+            compose("turn_vdn", prices=PRICES6, learner=learner,
+                    weights_path="/w.bin", seed=4, decay=1, q_bar_standin=50000.0)
+        with self.assertRaisesRegex(ValueError, "the contract has a q-bar"):
+            compose("turn_vdn", contract=with_qbar(61234.5), prices=PRICES6,
+                    diagnostic=True, learner=learner, weights_path="/w.bin",
+                    seed=4, decay=1, q_bar_standin=50000.0)
+        # The hold arm stays on cost model 1.
         hold, _ = compose("hold", contract=with_qbar(61234.5))
         self.assertEqual(hold["cost_model"], 1)
         self.assertNotIn("c_st", hold)
 
-    def test_learned2_gets_its_keys_and_a_diagnostic_q_bar_stand_in(self):
-        # controller/learned2.h (owner, 2026-11-05); the shipped settings file.
-        shipped = json.loads((ROOT / "config" / "learner2_settings.json").read_text())
-        learner = pc.learner_values(shipped, "training")
-        config, filled = compose("learned2", prices=PRICES6, diagnostic=True,
+    def test_the_turn_arm_gets_its_keys_from_the_turn_settings(self):
+        learner = pc.learner_values(SHIPPED_TURN)
+        config, filled = compose("turn_vdn", prices=PRICES6, diagnostic=True,
                                  learner=learner, weights_path="/w.bin", seed=4,
-                                 q_bar_standin=50000.0)
+                                 q_bar_standin=50000.0,
+                                 decision_log="decisions.jsonl",
+                                 transition_log="transitions.jsonl", decay=1)
         self.assertEqual(filled, [])
-        self.assertEqual(config["mode"], "learned2")
+        self.assertEqual((config["mode"], config["turn_arch"]), ("turn", "vdn"))
+        self.assertEqual(config["turn_decay"], 1)
         self.assertEqual(config["cost_model"], 2)
-        self.assertEqual(config["q_bar"], 50000.0)
         self.assertEqual(config["weights_path"], "/w.bin")
-        for key in pc.LEARNED2_KEYS:
-            self.assertEqual(config[key], shipped["plugin"][key])
-        # The noise fix (owner, 2026-11-05): cycle windows (window_ops their
-        # longest), K trials, frozen level agents, a minimum effect.
-        self.assertEqual(config["window_ops"], 4000000)
-        for key in pc.LEARNED2_OPTIONAL_KEYS:
-            self.assertEqual(config[key], shipped["plugin"][key])
-        self.assertEqual((config["window_cycles"], config["k_trials"],
-                          config["deep_frozen"]), (1, 1, 1))
-        # The optional keys stay out when the settings lack them.
-        plain = {k: v for k, v in learner.items()
-                 if k not in pc.LEARNED2_OPTIONAL_KEYS}
-        config, _ = compose("learned2", prices=PRICES6, diagnostic=True,
-                            learner=plain, weights_path="/w.bin", seed=4,
-                            q_bar_standin=50000.0)
-        for key in pc.LEARNED2_OPTIONAL_KEYS:
-            self.assertNotIn(key, config)
-        # The stand-in: diagnostic only, never over a contract value.
-        with self.assertRaisesRegex(ValueError, "diagnostic run only"):
-            compose("learned2", prices=PRICES6, learner=learner,
-                    weights_path="/w.bin", seed=4, q_bar_standin=50000.0)
-        with self.assertRaisesRegex(ValueError, "the contract has a q-bar"):
-            compose("learned2", contract=with_qbar(61234.5), prices=PRICES6,
-                    diagnostic=True, learner=learner, weights_path="/w.bin",
-                    seed=4, q_bar_standin=50000.0)
-        # Without its keys, learned2 is refused and names them.
-        with self.assertRaisesRegex(ValueError, "window_ops"):
-            compose("learned2", prices=PRICES6, diagnostic=True,
-                    learner=LEARNER, weights_path="/w.bin", seed=4,
-                    q_bar_standin=50000.0)
-
-    def test_the_turn_arms_get_their_keys_from_the_turn_settings(self):
-        shipped = json.loads((ROOT / "config" / "turn_settings.json").read_text())
-        learner = pc.learner_values(shipped, "training")
-        configs = {}
-        for arm, arch in pc.TURN_ARMS.items():
-            config, filled = compose(arm, prices=PRICES6, diagnostic=True,
-                                     learner=learner, weights_path="/w.bin", seed=4,
-                                     q_bar_standin=50000.0,
-                                     decision_log="decisions.jsonl",
-                                     transition_log="transitions.jsonl", decay=1)
-            self.assertEqual(filled, [])
-            self.assertEqual((config["mode"], config["turn_arch"]), ("turn", arch))
-            self.assertEqual(config["turn_decay"], 1)
-            self.assertEqual(config["cost_model"], 2)
-            self.assertEqual(config["weights_path"], "/w.bin")
-            self.assertEqual(config["seed"], 4)
-            self.assertNotIn("explore", config)       # the turn's own rate
-            for key in (*pc.TURN_KEYS, "push_interval_ms", "weights_required"):
-                self.assertEqual(config[key], shipped["plugin"][key], key)
-            configs[arm] = config
-        # The two arms differ in the value function only.
-        self.assertEqual({k for k in configs["turn"] if configs["turn"][k] !=
-                          configs["turn_vdn"][k]}, {"turn_arch"})
+        self.assertEqual(config["seed"], 4)
+        self.assertNotIn("explore", config)       # the turn's own rate
+        for key in (*pc.TURN_KEYS, "push_interval_ms", "weights_required"):
+            self.assertEqual(config[key], SHIPPED_TURN["plugin"][key], key)
+        # turn_plugin_test.cc parses the factored arm's config from the
+        # shipped settings: the same config but its value function.
+        factored = {**config, "turn_arch": "factored"}
         if os.environ.get("RL_REGEN_GOLDEN") == "1":
-            TURN_FIXTURE.write_text(json.dumps(configs["turn"], indent=2,
+            TURN_FIXTURE.write_text(json.dumps(factored, indent=2,
                                                sort_keys=True) + "\n")
-        self.assertEqual(configs["turn"], json.loads(TURN_FIXTURE.read_text()))
+        self.assertEqual(factored, json.loads(TURN_FIXTURE.read_text()))
         # Without a turn key, the arm is refused and names it.
         partial = {k: v for k, v in learner.items() if k != "turn_kappa"}
         with self.assertRaisesRegex(ValueError, "turn_kappa"):
-            compose("turn", prices=PRICES6, diagnostic=True, learner=partial,
+            compose("turn_vdn", prices=PRICES6, diagnostic=True, learner=partial,
                     weights_path="/w.bin", seed=4, q_bar_standin=50000.0, decay=1)
         with self.assertRaisesRegex(ValueError, "turn_m_rungs must be a string"):
-            compose("turn", prices=PRICES6, diagnostic=True,
+            compose("turn_vdn", prices=PRICES6, diagnostic=True,
                     learner={**learner, "turn_m_rungs": 1.0},
                     weights_path="/w.bin", seed=4, q_bar_standin=50000.0, decay=1)
 
@@ -231,7 +187,7 @@ class ComposeTest(unittest.TestCase):
         """DECAY: the turn arms' turn_decay, required
         there and nowhere else; 0, no decay, only in a diagnostic run."""
         shipped = json.loads((ROOT / "config" / "turn_settings.json").read_text())
-        turn = dict(prices=PRICES6, learner=pc.learner_values(shipped, "training"),
+        turn = dict(prices=PRICES6, learner=pc.learner_values(shipped),
                     weights_path="/w.bin", seed=4, q_bar_standin=50000.0)
         for arm in pc.TURN_ARMS:
             on, _ = compose(arm, diagnostic=True, decay=1, **turn)
@@ -248,14 +204,14 @@ class ComposeTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "0 or 1"):
                     compose(arm, diagnostic=True, decay=bad, **turn)
         with self.assertRaisesRegex(ValueError, "turn arms"):
-            compose("rules", contract=with_qbar(61234.5), decay=1)
-        self.assertNotIn("turn_decay", compose("rules", contract=with_qbar(61234.5))[0])
+            compose("hold", contract=with_qbar(61234.5), decay=1)
+        self.assertNotIn("turn_decay", compose("hold", contract=with_qbar(61234.5))[0])
 
     def test_the_prior_flag(self):
         """PRIOR: the turn arms' turn_prior, 0 by default; 1, the L0 prior,
         only in a diagnostic run and only for a turn arm."""
         shipped = json.loads((ROOT / "config" / "turn_settings.json").read_text())
-        turn = dict(prices=PRICES6, learner=pc.learner_values(shipped, "training"),
+        turn = dict(prices=PRICES6, learner=pc.learner_values(shipped),
                     weights_path="/w.bin", seed=4, q_bar_standin=50000.0, decay=1)
         for arm in pc.TURN_ARMS:
             off, _ = compose(arm, diagnostic=True, **turn)
@@ -269,8 +225,8 @@ class ComposeTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "0 or 1"):
                     compose(arm, diagnostic=True, prior=bad, **turn)
         with self.assertRaisesRegex(ValueError, "turn arms"):
-            compose("rules", contract=with_qbar(61234.5), diagnostic=True, prior=1)
-        self.assertNotIn("turn_prior", compose("rules", contract=with_qbar(61234.5))[0])
+            compose("hold", contract=with_qbar(61234.5), diagnostic=True, prior=1)
+        self.assertNotIn("turn_prior", compose("hold", contract=with_qbar(61234.5))[0])
 
     def test_the_l0_bill_and_compact_floor_flags(self):
         """L0_BILL and COMPACT_FLOOR: the turn arms' turn_l0_bill and
@@ -278,7 +234,7 @@ class ComposeTest(unittest.TestCase):
         for a turn arm; the L0 bill only with turn_acting 1 and a trainer
         whose merge_charge is not "rate"."""
         shipped = json.loads((ROOT / "config" / "turn_settings.json").read_text())
-        learner = pc.learner_values(shipped, "training")
+        learner = pc.learner_values(shipped)
         alone = {**learner, "turn_acting": 1}
         turn = dict(prices=PRICES6, weights_path="/w.bin", seed=4,
                     q_bar_standin=50000.0, decay=1)
@@ -297,7 +253,7 @@ class ComposeTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "0 or 1"):
                         compose(arm, diagnostic=True, learner=alone, **{flag: bad}, **turn)
                 with self.assertRaisesRegex(ValueError, "turn arms"):
-                    compose("rules", contract=with_qbar(61234.5), diagnostic=True,
+                    compose("hold", contract=with_qbar(61234.5), diagnostic=True,
                             **{flag: 1})
             # The L0 bill is L0's alone: the shipped five acting levels are refused.
             with self.assertRaisesRegex(ValueError, "turn_acting 1"):
@@ -313,14 +269,14 @@ class ComposeTest(unittest.TestCase):
             compose(arm, diagnostic=True, learner=alone, l0_bill=0,
                     trainer={**shipped["trainer"], "merge_charge": "rate"}, **turn)
         for key in ("turn_l0_bill", "turn_compact_floor"):
-            self.assertNotIn(key, compose("rules", contract=with_qbar(61234.5))[0])
+            self.assertNotIn(key, compose("hold", contract=with_qbar(61234.5))[0])
 
     def test_the_level_clock_keys(self):
         """turn_periods and turn_slow_explore_decisions (the level clock):
         optional, copied from the turn settings' "plugin" part; both or
         neither; only with decay 0. Without them the config is as before."""
         shipped = json.loads((ROOT / "config" / "turn_settings.json").read_text())
-        learner = {**pc.learner_values(shipped, "training"), "turn_acting": 3}
+        learner = {**pc.learner_values(shipped), "turn_acting": 3}
         turn = dict(prices=PRICES6, weights_path="/w.bin", seed=4, q_bar_standin=50000.0)
         clock = {"turn_periods": "1:16:64", "turn_slow_explore_decisions": 12}
         for arm in pc.TURN_ARMS:
@@ -342,7 +298,7 @@ class ComposeTest(unittest.TestCase):
         the turn settings' "plugin" part; with any decay; alone or with the
         L0 bill and the compact floor. Without it the config is as before."""
         shipped = json.loads((ROOT / "config" / "turn_settings.json").read_text())
-        learner = {**pc.learner_values(shipped, "training"), "turn_acting": 1}
+        learner = {**pc.learner_values(shipped), "turn_acting": 1}
         turn = dict(prices=PRICES6, weights_path="/w.bin", seed=4, q_bar_standin=50000.0)
         for arm in pc.TURN_ARMS:
             for decay in (0, 1):
@@ -369,7 +325,7 @@ class ComposeTest(unittest.TestCase):
         with the compact step and the L0 bill. Without it the config is as
         before."""
         shipped = json.loads((ROOT / "config" / "turn_settings.json").read_text())
-        learner = {**pc.learner_values(shipped, "training"), "turn_acting": 1}
+        learner = {**pc.learner_values(shipped), "turn_acting": 1}
         turn = dict(prices=PRICES6, weights_path="/w.bin", seed=4, q_bar_standin=50000.0)
         for arm in pc.TURN_ARMS:
             for decay in (0, 1):
@@ -396,7 +352,7 @@ class ComposeTest(unittest.TestCase):
         copied from the turn settings' "plugin" part; 1 needs more than one
         acting level. Without it the config is as before."""
         shipped = json.loads((ROOT / "config" / "turn_settings.json").read_text())
-        learner = {**pc.learner_values(shipped, "training"), "turn_acting": 4}
+        learner = {**pc.learner_values(shipped), "turn_acting": 4}
         turn = dict(prices=PRICES6, weights_path="/w.bin", seed=4, q_bar_standin=50000.0)
         for arm in pc.TURN_ARMS:
             plain, _ = compose(arm, diagnostic=True, learner=learner, decay=0, **turn)
@@ -425,7 +381,7 @@ class ComposeTest(unittest.TestCase):
         part; 1 needs more than one acting level and the turn_vdn arm.
         Without it the config is as before."""
         shipped = json.loads((ROOT / "config" / "turn_settings.json").read_text())
-        learner = {**pc.learner_values(shipped, "training"), "turn_acting": 4}
+        learner = {**pc.learner_values(shipped), "turn_acting": 4}
         turn = dict(prices=PRICES6, weights_path="/w.bin", seed=4, q_bar_standin=50000.0)
         key = "turn_deep_explore_trained"
         for arm in pc.TURN_ARMS:
@@ -453,7 +409,7 @@ class ComposeTest(unittest.TestCase):
         copied from the turn settings' "plugin" part; 1 needs the turn_vdn
         arm. Without it the config is as before."""
         shipped = json.loads((ROOT / "config" / "turn_settings.json").read_text())
-        learner = {**pc.learner_values(shipped, "training"), "turn_acting": 4}
+        learner = {**pc.learner_values(shipped), "turn_acting": 4}
         turn = dict(prices=PRICES6, weights_path="/w.bin", seed=4, q_bar_standin=50000.0)
         key = "turn_hold_ref"
         for arm in pc.TURN_ARMS:
@@ -479,14 +435,11 @@ class ComposeTest(unittest.TestCase):
         level_reads_ops, required with it and refused anywhere else. The
         flag (and the window) is the only difference it makes."""
         shipped = json.loads((ROOT / "config" / "turn_settings.json").read_text())
-        turn = dict(prices=PRICES6, learner=pc.learner_values(shipped, "training"),
+        turn = dict(prices=PRICES6, learner=pc.learner_values(shipped),
                     weights_path="/w.bin", seed=4, q_bar_standin=50000.0, decay=1,
                     diagnostic=True)
         common = dict(contract=with_qbar(61234.5))
-        learner = dict(prices=PRICES6, diagnostic=True, learner=LEARNER,
-                       weights_path="/w.bin", seed=4, **common)
-        for arm, sources in (("rules", common), ("hold", common), ("learned", learner),
-                             ("turn", turn), ("turn_vdn", turn)):
+        for arm, sources in (("hold", common), ("turn_vdn", turn)):
             self.assertEqual(compose(arm, **sources)[0]["level_reads"], 0, arm)
         hold_off, _ = compose("hold", **common)
         hold_on, _ = compose("hold", level_reads=1, level_reads_ops=64000, **common)
@@ -506,9 +459,6 @@ class ComposeTest(unittest.TestCase):
             self.assertNotIn("level_reads_ops", on)
             with self.assertRaisesRegex(ValueError, "a turn arm's window is its turn"):
                 compose(arm, level_reads=1, level_reads_ops=64000, **turn)
-        for arm, sources in (("rules", common), ("learned", learner)):
-            with self.assertRaisesRegex(ValueError, "the hold and turn arms"):
-                compose(arm, level_reads=1, **sources)
         for bad in (2, -1, True, 0.5):
             with self.assertRaisesRegex(ValueError, "level_reads must be 0 or 1"):
                 compose("hold", level_reads=bad, **common)
@@ -548,7 +498,7 @@ class ComposeTest(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, message):
                 compose("hold", **common, **changes)
         with self.assertRaisesRegex(ValueError, "hold only"):
-            compose("rules", diagnostic=True, apply_at_op=5, apply_m="1:2")
+            compose("turn_vdn", diagnostic=True, apply_at_op=5, apply_m="1:2")
 
     def test_the_hold_arms_schedule(self):
         """The K-step batch's multi-change runs (owner, 2026-10-21): hold
@@ -576,7 +526,7 @@ class ComposeTest(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, message):
                 compose("hold", **common, **changes)
         with self.assertRaisesRegex(ValueError, "hold only"):
-            compose("rules", diagnostic=True, apply_schedule=text)
+            compose("turn_vdn", diagnostic=True, apply_schedule=text)
 
     def test_the_hold_arms_k0_cap(self):
         """hold_k0_cap stands in for D-18's k0_cap on the hold arm of a
@@ -600,23 +550,25 @@ class ComposeTest(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, message):
                 compose("hold", **common, **changes)
         with self.assertRaisesRegex(ValueError, "diagnostic run only"):
-            compose("rules", diagnostic=True, hold_k0_cap=19, **common)
+            compose("turn_vdn", diagnostic=True, hold_k0_cap=19, **common)
 
-    def test_a_learner_arm_refuses_cost_model_1_prices_and_missing_keys(self):
+    def test_turn_vdn_refuses_cost_model_1_prices_and_missing_keys(self):
+        learner = pc.learner_values(SHIPPED_TURN)
         with self.assertRaisesRegex(ValueError, "schema 6"):
-            compose("learned", contract=with_qbar(61234.5), learner=LEARNER,
-                    weights_path="/w.bin", seed=1)
+            compose("turn_vdn", contract=with_qbar(61234.5), learner=learner,
+                    weights_path="/w.bin", seed=1, decay=1)
         with self.assertRaisesRegex(ValueError, "weights_path"):
-            compose("learned", contract=with_qbar(61234.5), prices=PRICES6,
-                    diagnostic=True, learner=LEARNER, seed=1)
-        with self.assertRaisesRegex(ValueError, "explore"):
-            compose("prior", contract=with_qbar(61234.5), prices=PRICES6,
-                    diagnostic=True, learner={}, seed=1)
+            compose("turn_vdn", contract=with_qbar(61234.5), prices=PRICES6,
+                    diagnostic=True, learner=learner, seed=1, decay=1)
         broken = json.loads(json.dumps(PRICES6))
         del broken["kappa"]["B"]["put"]
         with self.assertRaisesRegex(ValueError, "kappa.B.put"):
-            compose("prior", contract=with_qbar(61234.5), prices=broken,
-                    diagnostic=True, learner=LEARNER, seed=1)
+            compose("turn_vdn", contract=with_qbar(61234.5), prices=broken,
+                    diagnostic=True, learner=learner, weights_path="/w.bin",
+                    seed=1, decay=1)
+        for retired in ("rules", "prior", "learned", "learned2", "turn"):
+            with self.assertRaisesRegex(ValueError, "no plugin mode"):
+                compose(retired, contract=with_qbar(61234.5))
 
     def test_hold_needs_no_rules(self):
         config, _ = compose("hold", contract=with_qbar(1.0))
@@ -626,18 +578,16 @@ class ComposeTest(unittest.TestCase):
     def test_every_missing_value_is_named(self):
         bounds = {**BOUNDS, "epsilon": None, "k0_cap": None}
         with self.assertRaises(ValueError) as caught:
-            compose(bounds=bounds, settings={"rules": "garbage_hold"},
-                    prices=None, contract=with_qbar(None))
+            compose(bounds=bounds, settings={}, prices=None,
+                    contract=with_qbar(None))
         message = str(caught.exception)
         for name in ("epsilon (D-18", "k0_cap (D-18", "b_max (Gate N3",
-                     "rule_garbage_drop (Gate N3", "q_bar (contract",
+                     "q_bar (contract",
                      "c_w (prices", "c_sk (prices", "c_open (prices"):
             self.assertIn(name, message)
 
     def test_refusals(self):
         cases = [
-            ({"settings": {**SETTINGS, "rules": "k0_tracking,fast"}},
-             "unknown rule"),
             ({"prices": {**PRICES, "schema": 1}}, "per core-second"),
             ({"prices": {**PRICES, "schema": 2}}, "reopens apart"),
             # D-21: a schema-3 file has no reopen-time reference.
@@ -665,19 +615,22 @@ class ComposeTest(unittest.TestCase):
         self.assertEqual(config["epsilon"], pc.PLACEHOLDERS["epsilon"])
         self.assertEqual(config["alpha"], BOUNDS["alpha"])
         self.assertEqual(config["c_w"], PRICES["c_w"])
-        self.assertEqual(config["rules"], pc.PLACEHOLDERS["rules"])
-        self.assertEqual(filled, sorted(
-            ["epsilon", "b_max", "q_bar", "rules", "rule_l0_early_read_ratio",
-             "rule_garbage_drop", "rule_release_fill"]))
+        self.assertEqual(filled, sorted(["epsilon", "b_max", "q_bar"]))
 
-    def test_the_smoke_config_is_the_plugin_fixture(self):
-        """The preflight's smoke config, from nothing but placeholders, is the
-        file config_test.cc parses: composer and plugin stay in lockstep."""
+    def test_the_smoke_config_agrees_with_the_plugin_fixture(self):
+        """The hold arm's smoke config, from nothing but placeholders, holds
+        every key of the file config_test.cc parses (the retired rules arm's,
+        kept for the plugin's own tests) but the rules ones, with the same
+        values: composer and plugin stay in lockstep."""
         config, _ = compose(bounds={}, settings={}, prices=None,
                             contract=with_qbar(None), placeholders=True,
                             decision_log="decisions.jsonl",
                             transition_log="transitions.jsonl")
-        self.assertEqual(config, json.loads(SMOKE_FIXTURE.read_text()))
+        fixture = json.loads(SMOKE_FIXTURE.read_text())
+        rules = {k for k in fixture if k == "rules" or k.startswith("rule_")}
+        self.assertEqual(set(config), set(fixture) - rules)
+        self.assertEqual({k: v for k, v in fixture.items() if k not in rules},
+                         {**config, "mode": fixture["mode"]})
 
 
 if __name__ == "__main__":

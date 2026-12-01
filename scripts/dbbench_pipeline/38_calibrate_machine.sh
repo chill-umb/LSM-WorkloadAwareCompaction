@@ -337,7 +337,7 @@ if has_part fit; then
   fi
   if (( fit_ok )); then
     turn=()
-    for arm in turn turn_vdn; do
+    for arm in turn_vdn; do
       dir="$PREFLIGHT_WORK_DIR/turn_smoke/results/2M/T2/$arm"
       [[ -f "$dir/decisions.jsonl" ]] && turn+=(--turn-result "$dir")
       report="$PREFLIGHT_WORK_DIR/turn_smoke_${arm}_report.json"

@@ -72,6 +72,8 @@ def run03(root: Path, pipeline: Path = PIPELINE,
            "CONTROLLER_CPUS": "", "PYTHON_VENV": str(root / "novenv"),
            "PRICES_FILE": str(FIXTURE / "prices.json"),
            "SESSION_ID": "test-session", "ALLOW_CONCURRENT_RUNS": "1",
+           # A fixed profile, as any static arm now names its own vector.
+           "STATIC_PROFILE_uniform_0_75": "1:0.75:0.75:0.75",
            **overrides}
     return subprocess.run(["bash", str(pipeline / "03_run_experiments.sh")],
                           env=env, capture_output=True, text=True)
@@ -329,7 +331,7 @@ class RefusalTest(unittest.TestCase):
     CASES = (
         ({"EXPERIMENT_ARMS": "static:bad-name"}, "Unsupported"),
         ({"EXPERIMENT_ARMS": "static:held"}, "STATIC_PROFILE_held"),
-        ({"LEVEL_TARGET_MULTIPLIERS": "1:1:1:1"}, "regular arm only"),
+        ({"LEVEL_TARGET_MULTIPLIERS": "1:1:1:1"}, "Fixed multipliers are an arm now"),
         ({"EXPERIMENT_ARMS": "static:held", "STATIC_PROFILE_held": "1:1:2"},
          "3 entries"),
         ({"EXPERIMENT_ARMS": "static:held", "STATIC_PROFILE_held": "1:1:3:1"},
@@ -339,7 +341,11 @@ class RefusalTest(unittest.TestCase):
         # At T=2, level 2's 0.5 * 2 = 1 is below level 1's 2.
         ({"EXPERIMENT_ARMS": "static:held", "STATIC_PROFILE_held": "1:2:0.5:1"},
          "level 2's target is below level 1's"),
-        ({"EXPERIMENT_ARMS": "native static:uniform_1"}, "one configuration"),
+        # The arms retired on 2026-12-01.
+        ({"EXPERIMENT_ARMS": "native regular"}, "Unsupported experiment arm: regular"),
+        ({"EXPERIMENT_ARMS": "learned"}, "Unsupported experiment arm: learned"),
+        ({"EXPERIMENT_ARMS": "rules"}, "Unsupported experiment arm: rules"),
+        ({"EXPERIMENT_ARMS": "turn"}, "Unsupported experiment arm: turn"),
         ({"WORKLOAD_SKEW": "2", "WORKLOAD_PROFILE": "pow-test"}, "MIX_GET"),
         ({"WORKLOAD_SKEW": "2", "MIX_GET_RATIO": "0.95", "MIX_PUT_RATIO": "0.05",
           "MIX_SEEK_RATIO": "0"}, "WORKLOAD_PROFILE"),
@@ -350,8 +356,8 @@ class RefusalTest(unittest.TestCase):
         ({"SESSION_ID": "a b"}, "SESSION_ID must be"),
         # D-16 §2: a long Programme 1 run loads 2.9M keys; 20M at 29% is 5.8M.
         ({"WORKLOAD_SIZES_M": "20"}, "Programme 1 arms must load 2900000"),
-        # A learner arm prices with cost model 2 (D-23): schema-6 prices only.
-        ({"EXPERIMENT_ARMS": "learned", "DIAGNOSTIC_RUN": "1",
+        # The turn arm prices with cost model 2 (D-23): schema-6 prices only.
+        ({"EXPERIMENT_ARMS": "turn_vdn", "DIAGNOSTIC_RUN": "1",
           "CONTROLLER_PLUGIN": str(FIXTURE / "run.log")}, "schema 6"),
         ({"EXPERIMENT_ARMS": "learner"}, "Unsupported"),
         # The hold arm's start multipliers (owner, 2026-10-08): diagnostic

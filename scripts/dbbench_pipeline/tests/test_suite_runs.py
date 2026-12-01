@@ -290,7 +290,7 @@ class RefusalTest(unittest.TestCase):
             ({}, {"SIZE_RATIOS": "3"}, "size_ratio 3"),
             ({}, {"MAX_BYTES_FOR_LEVEL_BASE": "33554432"},
              "max_bytes_for_level_base"),
-            ({}, {"EXPERIMENT_ARMS": "regular"}, "old stack"),
+            ({}, {"EXPERIMENT_ARMS": "regular"}, "Unsupported experiment arm: regular"),
             ({}, {"SUITE_WORKLOAD": ""}, "SUITE_WORKLOAD"),
             ({"keys": 20000000, "write_buffer_size": "16777216",
               "target_file_size_base": "4194304"},

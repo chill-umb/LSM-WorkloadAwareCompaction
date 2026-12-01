@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Execute regular and RL db_bench arms. db_bench generates all workloads; no
-# workload file or preprocessing stage is involved.
+# Run db_bench arms: native, fixed multiplier profiles (static:<name>), and the
+# controller plugin's hold and turn_vdn arms. db_bench generates every workload.
 set -Eeuo pipefail
 
 PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,61 +17,30 @@ Usage:
 Configuration is read from scripts/dbbench_pipeline/config.sh and can be
 overridden with environment variables.
 
-Programme 1 arms (plan §5; PATHWAYS C §1, H §5) settle after the load and are
-scored from the first mixgraph operation to the end of the drain:
-  native             native leveled compaction, every multiplier 1
-  static:<profile>   the same with a static multiplier profile of Theta_s:
-                     uniform_1 (= native), uniform_0_75, or any <name> whose
-                     vector is in STATIC_PROFILE_<name> (":"-separated, one
-                     entry per level), e.g. the survival-weighted and
-                     last-level-emptying profiles measured from native runs.
-                     The L0 trigger and base size are L0_COMPACTION_TRIGGER
-                     and MAX_BYTES_FOR_LEVEL_BASE, as for every arm.
-  hold, rules        the controller plugin (CONTROLLER_PLUGIN) from the first
-                     mixgraph operation to the drain, from m = 1, in
-                     hold-only mode (ARCH-5 at gate size) or in Gate N3's rules
-                     mode, priced for CONTROLLER_OBJECTIVE_MODE. Each arm's
-                     config is composed by plugin_config.py and refused while
-                     a value it needs is undecided; every run is checked by
-                     28_check_plugin_run.py.
-  prior, learned     the plugin's learner modes (plan step 10; D-24 §2's
-                     exploratory track): prior-only decides on the analytic
-                     prior, learned on Q = -b + f from the weights the trainer
-                     (rl_agent/learner/trainer.py, on CONTROLLER_CPUS) pushes
-                     while the arm runs; cost model 2's prices from a schema-6
-                     PRICES_FILE; settings in LEARNER_SETTINGS_FILE; chained
-                     checkpoints (LEARNER_CHAIN) and frozen evaluation
-                     (LEARNER_FROZEN, LEARNER_WEIGHTS_FILE) as config.sh says.
-                     Each learned arm is also reported by 21_check_learner.py.
-  learned2           the ensemble learner (controller/learned2.h), settings
-                     in LEARNER2_SETTINGS_FILE, trainer2.py.
-  turn, turn_vdn     the turn learner (controller/turn.h): one double DQN
-                     over 64k-operation turns, the factored value function
-                     (turn) or one agent per level (turn_vdn); settings in
-                     TURN_SETTINGS_FILE; rl_agent/learner/turn_trainer.py
-                     learns while the arm runs. Cold every run. DECAY=0
-                     (diagnostic only) turns the anchors' decay off; PRIOR=1
-                     (diagnostic only) starts L0's choice from the October
-                     L0 formula; L0_BILL=1 (diagnostic only, turn_acting 1)
-                     rewards L0 with its own bill; COMPACT_FLOOR=1
-                     (diagnostic only) masks L0's compact at the lowest K
-                     rung.
-  LEVEL_READS=1      hold and turn arms (logging only, any run): every turn
-                     line carries every level's read counts over the turn;
-                     the hold arm logs them per LEVEL_READS_OPS operations.
-                     28 checks them against the host log; not in the
-                     fingerprint.
-
-The old stack's arms: regular, oracle, prior_only, rl, unconstrained_rl, and
-unconstrained_prior_only. LEVEL_TARGET_MULTIPLIERS applies to regular only:
-RocksDB refuses multipliers under the other arms' compaction style 4.
-
-unconstrained_prior_only runs the analytic prior with the live guard classifying
-but not enforcing, and writes safety_shadow.jsonl. It is the only arm on which
-the guard's influence is measurable: the oracle compacts every due level, and
-the guard only forces due levels, so on an oracle holdout the guard can never
-disagree with the policy and its override rate measures agreement rather than
-interference.
+Arms (each settles after the load and is scored from the first mixgraph
+operation to the end of the drain; PATHWAYS H §5):
+  native             RocksDB's leveled compaction as shipped, every
+                     multiplier 1
+  static:<name>      the same with the fixed multiplier vector in
+                     STATIC_PROFILE_<name> (":"-separated, one entry per
+                     level); one T and one size per matrix
+  hold               the controller plugin (CONTROLLER_PLUGIN) in hold-only
+                     mode from m = 1: it never acts (ARCH-5's parity arm),
+                     or makes the scheduled change HOLD_APPLY_* gives
+                     (diagnostic runs)
+  turn_vdn           the turn learner (controller/turn.h), one agent per
+                     level; settings in TURN_SETTINGS_FILE;
+                     rl_agent/learner/turn_trainer.py learns while the arm
+                     runs. Cold every run. DECAY, PRIOR, L0_BILL and
+                     COMPACT_FLOOR are its feature flags (config.sh).
+  LEVEL_READS=1      hold and turn_vdn arms (logging only, any run): every
+                     turn line carries every level's read counts over the
+                     turn; the hold arm logs them per LEVEL_READS_OPS
+                     operations. 28 checks them against the host log; not
+                     in the fingerprint.
+Each controller arm's config is composed by plugin_config.py, priced for
+CONTROLLER_OBJECTIVE_MODE, and refused while a value it needs is
+undecided; every controller run is checked by 28_check_plugin_run.py.
 USAGE
   exit 0
 fi
@@ -133,27 +102,7 @@ if (( RL_SCAN_SAMPLE_STRIDE > 0 )) && ! grep -q 'rl_scan_sample_stride' <<<"$db_
        "schema 4); set RL_SCAN_SAMPLE_STRIDE=0 to run it." >&2
   exit 1
 fi
-# Only the old stack's learned arms start the Python server.
-USES_SERVER=0
-for arm in $EXPERIMENT_ARMS; do
-  case "$arm" in
-    prior_only|rl|unconstrained_rl|unconstrained_prior_only) USES_SERVER=1 ;;
-  esac
-done
-[[ -x "$PYTHON" ]] || {
-  if (( ! USES_SERVER )); then
-    PYTHON="$(command -v python3)"
-  else
-    echo "Missing $PYTHON; run step 00 first." >&2
-    exit 1
-  fi
-}
-if (( USES_SERVER )); then
-"$PYTHON" -c 'import numpy, torch' >/dev/null || {
-  echo "The pipeline Python environment does not contain numpy and torch." >&2
-  exit 1
-}
-fi
+[[ -x "$PYTHON" ]] || PYTHON="$(command -v python3)"
 # The binary's identity (metadata dbbench_sha256, fingerprint binary<sha>):
 # db_bench as loaded, i.e. the executable plus the librocksdb it loads, where
 # all the fork's code is. A file hash of db_bench alone misses a fork change.
@@ -176,28 +125,23 @@ if [[ -n "$DBBENCH_TTL_SECONDS" && ! "$DBBENCH_TTL_SECONDS" =~ ^[0-9]+$ ]]; then
 fi
 TTL_FINGERPRINT="${DBBENCH_TTL_SECONDS:+:ttl$DBBENCH_TTL_SECONDS}"
 
-# The C++ no longer reads RL_STATIC_CAPACITY_SCALES (WP1), so a leftover
-# setting would be silently ignored. Refuse it instead.
-if [[ -n "${STATIC_CAPACITY_SCALES:-}${RL_STATIC_CAPACITY_SCALES:-}" ]]; then
-  echo "STATIC_CAPACITY_SCALES was replaced by LEVEL_TARGET_MULTIPLIERS" \
-       "(\":\"-separated, e.g. 1:1:1:1:1:2:1)." >&2
+# Nothing reads STATIC_CAPACITY_SCALES (WP1) or LEVEL_TARGET_MULTIPLIERS (the
+# retired regular arm's), so a leftover setting would be silently ignored.
+# Refuse it instead.
+if [[ -n "${STATIC_CAPACITY_SCALES:-}${RL_STATIC_CAPACITY_SCALES:-}${LEVEL_TARGET_MULTIPLIERS:-}" ]]; then
+  echo "Fixed multipliers are an arm now: static:<name> with" \
+       "STATIC_PROFILE_<name> (\":\"-separated, e.g. 1:1:1:1:1:2:1)." >&2
   exit 1
 fi
 # Level target multipliers go to db_bench as its option, which RocksDB
 # validates at open. The fingerprint gains an ltm segment only when they are
-# set, so an unscaled run keeps its identity and stays poolable. The old
-# stack's arms take LEVEL_TARGET_MULTIPLIERS; a Programme 1 arm takes its
-# profile's vector, and m = 1 is no vector at all, so static:uniform_1 and
-# native are one configuration.
+# set, so an unscaled run keeps its identity and stays poolable. A static arm
+# takes its profile's vector; m = 1 is no vector at all.
 arm_multipliers() {  # $1=arm; prints the vector, nothing for m = 1
   local name variable
   case "$1" in
-    native|static:uniform_1|rules|prior|learned|learned2|turn|turn_vdn) ;;
+    native|turn_vdn) ;;
     hold) printf '%s' "$HOLD_START_M" ;;  # empty unless a diagnostic run sets it
-    static:uniform_0_75)
-      printf '1'
-      printf ':0.75%.0s' $(seq 2 "$NUM_LEVELS")
-      ;;
     static:*)
       name="${1#static:}"
       variable="STATIC_PROFILE_$name"
@@ -207,47 +151,27 @@ arm_multipliers() {  # $1=arm; prints the vector, nothing for m = 1
       }
       printf '%s' "${!variable}"
       ;;
-    *) printf '%s' "$LEVEL_TARGET_MULTIPLIERS" ;;
+    *) echo "Unsupported experiment arm: $1" >&2; return 1 ;;
   esac
 }
-is_controller_arm() {
-  [[ "$1" == hold || "$1" == rules || "$1" == prior || "$1" == learned ||
-     "$1" == learned2 ]] || is_turn_arm "$1"
-}
-# The turn learner (controller/turn.h): turn is the factored value function,
-# turn_vdn one agent per level; the same plugin mode and trainer.
-is_turn_arm() { [[ "$1" == turn || "$1" == turn_vdn ]]; }
-is_learner_arm() {
-  [[ "$1" == prior || "$1" == learned || "$1" == learned2 ]] || is_turn_arm "$1"
-}
-# The settings file a learner arm reads: learned2 and the turn arms have their own.
-learner_settings_for() {  # $1=arm
-  if [[ "$1" == learned2 ]]; then echo "$LEARNER2_SETTINGS_FILE"
-  elif is_turn_arm "$1"; then echo "$TURN_SETTINGS_FILE"
-  else echo "$LEARNER_SETTINGS_FILE"; fi
-}
-is_programme1_arm() {
-  [[ "$1" == native || "$1" == static:* ]] || is_controller_arm "$1"
-}
-PROGRAMME1_MATRIX=0
+# The turn learner (controller/turn.h), one agent per level.
+is_turn_arm() { [[ "$1" == turn_vdn ]]; }
+is_controller_arm() { [[ "$1" == hold ]] || is_turn_arm "$1"; }
 CONTROLLER_MATRIX=0
-programme1_vectors=()
-declare -A m_one_arm=() seen_arm=()
+arm_vectors=()
+declare -A seen_arm=()
 for arm in $EXPERIMENT_ARMS; do
   [[ -z "${seen_arm[$arm]:-}" ]] || {
     echo "EXPERIMENT_ARMS names $arm twice." >&2
     exit 1
   }
   seen_arm["$arm"]=1
+  [[ "$arm" =~ ^(native|hold|turn_vdn|static:[A-Za-z0-9_]+)$ ]] || {
+    echo "Unsupported experiment arm: $arm (native, hold, turn_vdn or static:<name>)" >&2
+    exit 1
+  }
   if is_controller_arm "$arm"; then
     CONTROLLER_MATRIX=1
-  fi
-  if is_programme1_arm "$arm"; then
-    PROGRAMME1_MATRIX=1
-    [[ "$arm" =~ ^(native|hold|rules|prior|learned|learned2|turn|turn_vdn|static:[A-Za-z0-9_]+)$ ]] || {
-      echo "Unsupported experiment arm: $arm" >&2
-      exit 1
-    }
   fi
   vector="$(arm_multipliers "$arm")" || exit 1
   [[ -z "$vector" || "$vector" =~ ^[0-9.]+(:[0-9.]+)*$ ]] || {
@@ -260,43 +184,25 @@ for arm in $EXPERIMENT_ARMS; do
            "diagnostic run only (DIAGNOSTIC_RUN=1)." >&2
       exit 1
     }
-    programme1_vectors+=("$arm=$vector")
   fi
-  if is_programme1_arm "$arm" && ! is_controller_arm "$arm"; then
-    if [[ -n "$vector" ]]; then
-      programme1_vectors+=("$arm=$vector")
-    else
-      m_one_arm["$arm"]=1
-    fi
-  fi
+  [[ -z "$vector" ]] || arm_vectors+=("$arm=$vector")
 done
-# A vector from STATIC_PROFILE_<name> was measured at one point of Theta_s
-# (D-14 §3), so it runs at that point's T and size only.
+# A vector from STATIC_PROFILE_<name> was measured at one point (T, size),
+# so it runs at that point only.
 for arm in $EXPERIMENT_ARMS; do
-  if [[ "$arm" == static:* && "$arm" != static:uniform_* ]] &&
+  if [[ "$arm" == static:* ]] &&
      (( $(wc -w <<< "$SIZE_RATIOS") > 1 || $(wc -w <<< "$WORKLOAD_SIZES_M") > 1 )); then
     echo "Arm $arm is a measured profile, one per (T, size); run it with one" \
          "SIZE_RATIOS and one WORKLOAD_SIZES_M value." >&2
     exit 1
   fi
 done
-# native and static:uniform_1 are one configuration with one fingerprint;
-# both in a matrix would be the same runs twice.
-if (( ${#m_one_arm[@]} > 1 )); then
-  echo "Arms ${!m_one_arm[*]} are all m = 1, one configuration; keep one." >&2
-  exit 1
-fi
-if (( PROGRAMME1_MATRIX )) && [[ -n "$LEVEL_TARGET_MULTIPLIERS" ]]; then
-  echo "LEVEL_TARGET_MULTIPLIERS applies to the regular arm only; give a" \
-       "Programme 1 arm its vector as static:<profile>." >&2
-  exit 1
-fi
 # RocksDB refuses a bad vector only when the DB opens, hours into a matrix.
 # Check each profile now as ColumnFamilyData::ValidateOptions will
 # (db/column_family.cc): one entry per level, entry 0 = 1, the rest in
 # [0.5, 2.0], and no level's target below the one above it at any T.
-if (( ${#programme1_vectors[@]} )); then
-  "$PYTHON" - "$NUM_LEVELS" "$SIZE_RATIOS" "${programme1_vectors[@]}" <<'PY' || exit 1
+if (( ${#arm_vectors[@]} )); then
+  "$PYTHON" - "$NUM_LEVELS" "$SIZE_RATIOS" "${arm_vectors[@]}" <<'PY' || exit 1
 import sys
 levels, ratios = int(sys.argv[1]), [float(t) for t in sys.argv[2].split()]
 for item in sys.argv[3:]:
@@ -493,8 +399,7 @@ esac
 [[ -z "$SUITE_FAMILY" ]] || WORKLOAD_FAMILY="$SUITE_FAMILY"
 # q-bar for the family and h_w, from the contract (PREREGISTRATION D-13 §1
 # and §6); q-bar is null until the dated amendment records it. q-bar and the
-# prices file enter a Programme 1 arm's fingerprint only when set (OBJ-2,
-# OBJ-5); the old stack's arms keep their identity.
+# prices file enter the fingerprint only when set (OBJ-2, OBJ-5).
 mapfile -t contract_values < <("$PYTHON" - "$WORKLOAD_FAMILY" \
   config/research_objective_contract.json <<'PY'
 import json, sys
@@ -614,8 +519,8 @@ if (( CONTROLLER_MATRIX )); then
   fi
 fi
 # Writes $1's config to $2 with its logs beside it; prints placeholder notes.
-# A learner arm also takes its seed ($3) and, learned, its weights file
-# beside the config.
+# The turn arm also takes its seed ($3) and its weights file beside the
+# config.
 compose_plugin_config() {  # $1=arm, $2=output, $3=learner seed
   local placeholder_flag=() learner_flag=()
   (( ! PLUGIN_PLACEHOLDERS )) || placeholder_flag=(--placeholders)
@@ -626,16 +531,15 @@ compose_plugin_config() {  # $1=arm, $2=output, $3=learner seed
   # The contract's q-bar is open: a diagnostic run may name a stand-in.
   [[ -z "$CONTROLLER_QBAR_STANDIN" ]] ||
     placeholder_flag+=(--q-bar-standin "$CONTROLLER_QBAR_STANDIN")
-  if is_learner_arm "$1"; then
-    learner_flag=(--learner-settings "$(learner_settings_for "$1")"
-                  --seed "${3:-1}" --weights-path "$(dirname "$2")/weights.bin")
-    (( ! LEARNER_FROZEN )) || learner_flag+=(--learner-phase evaluation)
+  # The turn arm's settings, seed and weights, and its decay, L0 prior, L0
+  # bill and compact floor feature flags (config.sh DECAY, PRIOR, L0_BILL,
+  # COMPACT_FLOOR).
+  if is_turn_arm "$1"; then
+    learner_flag=(--learner-settings "$TURN_SETTINGS_FILE"
+                  --seed "${3:-1}" --weights-path "$(dirname "$2")/weights.bin"
+                  --decay "$DECAY" --prior "$PRIOR" --l0-bill "$L0_BILL"
+                  --compact-floor "$COMPACT_FLOOR")
   fi
-  # The turn arms' decay, L0 prior, L0 bill and compact floor feature flags
-  # (config.sh DECAY, PRIOR, L0_BILL, COMPACT_FLOOR).
-  ! is_turn_arm "$1" || learner_flag+=(--decay "$DECAY" --prior "$PRIOR"
-                                       --l0-bill "$L0_BILL"
-                                       --compact-floor "$COMPACT_FLOOR")
   # The per-level read log (config.sh LEVEL_READS; logging only): the hold
   # and turn arms, the hold arm with its window.
   if [[ "$1" == hold ]] || is_turn_arm "$1"; then
@@ -697,87 +601,9 @@ done
   echo "WORKLOAD_PROFILE must contain only letters, digits, dot, dash, or underscore." >&2
   exit 1
 }
-for arm in $EXPERIMENT_ARMS; do
-  case "$arm" in
-    native|static:*|hold|rules|prior|learned|learned2|turn|turn_vdn) ;;  # checked above
-    regular|oracle|prior_only|rl|unconstrained_rl|unconstrained_prior_only) ;;
-    *) echo "Unsupported experiment arm: $arm" >&2; exit 1 ;;
-  esac
-done
-case "$RL_RUN_PHASE" in
-  calibration|holdout)
-    [[ "$EXPERIMENT_ARMS" == "oracle" ]] || {
-      echo "RL_RUN_PHASE=$RL_RUN_PHASE requires EXPERIMENT_ARMS=oracle" >&2
-      exit 1
-    }
-    ;;
-  experiment) ;;
-  *) echo "Unsupported RL_RUN_PHASE: $RL_RUN_PHASE" >&2; exit 1 ;;
-esac
-SLO_DRIVEN_MATRIX=0
-for arm in $EXPERIMENT_ARMS; do
-  if [[ "$arm" == "prior_only" || "$arm" == "rl" ||
-        "$arm" == "unconstrained_rl" ||
-        "$arm" == "unconstrained_prior_only" ]]; then
-    SLO_DRIVEN_MATRIX=1
-  fi
-done
-if [[ "$RL_RUN_PHASE" == "calibration" || "$RL_RUN_PHASE" == "holdout" ]]; then
-  SLO_DRIVEN_MATRIX=1
-fi
-[[ "$RL_REQUIRE_BASELINE_SLO" =~ ^[01]$ ]] || {
-  echo "RL_REQUIRE_BASELINE_SLO must be 0 or 1." >&2
-  exit 1
-}
-[[ "$RL_STRUCTURAL_DIRTY_DEADLINE_MS" =~ ^[1-9][0-9]*$ ]] || {
-  echo "RL_STRUCTURAL_DIRTY_DEADLINE_MS must be a positive integer." >&2
-  exit 1
-}
-[[ "$RL_DECISION_INTERVAL_MS" =~ ^[1-9][0-9]*$ &&
-   "$RL_OBSERVE_INTERVAL_MS" =~ ^[1-9][0-9]*$ ]] || {
-  echo "RL decision and observation intervals must be positive integers." >&2
-  exit 1
-}
-if [[ "$RL_OBSERVE_INTERVAL_MS" != "$RL_DECISION_INTERVAL_MS" ]]; then
-  echo "Protocol v2 requires RL_OBSERVE_INTERVAL_MS to equal RL_DECISION_INTERVAL_MS." >&2
-  exit 1
-fi
-[[ "$RL_L0_ALLOW_DEFER_LEARNED" =~ ^[01]$ ]] || {
-  echo "RL_L0_ALLOW_DEFER_LEARNED must be 0 or 1." >&2
-  exit 1
-}
-[[ "$RL_L0_ALLOW_DEFER" =~ ^[01]$ ]] || {
-  echo "RL_L0_ALLOW_DEFER must be 0 or 1." >&2
-  exit 1
-}
-[[ "$RL_EPSILON_BOUND_MS" =~ ^[0-9]+$ ]] || {
-  echo "RL_EPSILON_BOUND_MS must be a non-negative integer." >&2
-  exit 1
-}
-"$PYTHON" - "$RL_OPTIONAL_MIN_SCORE" <<'PY'
-import sys
-value = float(sys.argv[1])
-if not 0.0 <= value < 1.0:
-    raise SystemExit(
-        f"RL_OPTIONAL_MIN_SCORE must be in [0, 1); got {value}. "
-        "At or above 1 every optional action would be reclassified as due "
-        "work and the proactive band would be unreachable.")
-PY
 for ratio in $SIZE_RATIOS; do
   (( ratio > 1 )) || { echo "T must be greater than one: $ratio" >&2; exit 1; }
 done
-if (( SLO_DRIVEN_MATRIX )) && [[ "$RL_REQUIRE_BASELINE_SLO" == "1" ]]; then
-  for size_m in $WORKLOAD_SIZES_M; do
-    for ratio in $SIZE_RATIOS; do
-      manifest_path="$BASELINE_SLO_DIR/$WORKLOAD_PROFILE/${size_m}M/T${ratio}/baseline_slo.json"
-      [[ -f "$manifest_path" ]] || {
-        echo "Missing calibrated manifest: $manifest_path" >&2
-        echo "Run the baseline sweep and SLO selection steps first." >&2
-        exit 1
-      }
-    done
-  done
-fi
 [[ "$DISABLE_WAL" =~ ^[01]$ ]] || {
   echo "DISABLE_WAL must be 0 or 1; got: $DISABLE_WAL" >&2
   exit 1
@@ -790,8 +616,7 @@ done
 # the tree 31 archived, and loads nothing itself (LOAD_PERCENT 0; the tree's
 # keys are --num). The tree fixes T, the geometry and the L0 triggers, so the
 # run must name the same; it was built by this db_bench, and its archive
-# still has its identity. Programme 1 arms only: the old stack's arms load in
-# their own run, under the RL picker's suspension.
+# still has its identity.
 TREE_MODE=0
 TREE_FINGERPRINT=""
 TREE_KEYS="" TREE_SEED="" TREE_SHA256=""
@@ -802,13 +627,6 @@ if [[ -n "$TREE_DIR" ]]; then
     echo "TREE_DIR runs a suite workload (D-29 §2): set SUITE_WORKLOAD." >&2
     exit 1
   }
-  for arm in $EXPERIMENT_ARMS; do
-    is_programme1_arm "$arm" || {
-      echo "Arm $arm cannot start from a preloaded tree; the old stack's" \
-           "arms load in their own run." >&2
-      exit 1
-    }
-  done
   [[ "$(wc -w <<< "$SIZE_RATIOS")" == 1 ]] || {
     echo "A tree has one T; give SIZE_RATIOS one value." >&2
     exit 1
@@ -1008,7 +826,6 @@ fi
 programme1_load=""
 for arm in $EXPERIMENT_ARMS; do
   (( ! TREE_MODE )) || break
-  is_programme1_arm "$arm" || continue
   for size_m in $WORKLOAD_SIZES_M; do
     (( size_m > PREFLIGHT_SHORT_RUN_MAX_M )) || continue
     programme1_load="${programme1_load:-$(programme1_load_operations)}"
@@ -1071,10 +888,9 @@ esac
 strays="$(ps -eo pid=,comm=,args= 2>/dev/null | awk -v self="$$" '
   $1 == self { next }
   $2 == "db_bench" { print $1" "$2; next }
-  $2 ~ /^python/ && $0 ~ /rl_agent\/server\.py/ { print $1" "$2" (RL server)" }
 ')"
 if [[ -n "$strays" && "${ALLOW_CONCURRENT_RUNS:-0}" != "1" ]]; then
-  echo "Another db_bench or RL server is running:" >&2
+  echo "Another db_bench is running:" >&2
   echo "$strays" | sed 's/^/  /' >&2
   echo "Stop it, or deliberately set ALLOW_CONCURRENT_RUNS=1." >&2
   exit 3
@@ -1139,7 +955,6 @@ cp "$PIPELINE_DIR/config.sh" "$RESULTS_ROOT/config.sh"
   printf 'WORKLOAD_PROFILE=%q\n' "$WORKLOAD_PROFILE"
   printf 'SIZE_RATIOS=%q\n' "$SIZE_RATIOS"
   printf 'EXPERIMENT_ARMS=%q\n' "$EXPERIMENT_ARMS"
-  printf 'RL_RUN_PHASE=%q\n' "$RL_RUN_PHASE"
   printf 'REPEATS=%q\n' "$REPEATS"
   printf 'LOAD_PERCENT=%q\n' "$LOAD_PERCENT"
   printf 'MIX_GET_RATIO=%q\n' "$MIX_GET_RATIO"
@@ -1164,14 +979,6 @@ cp "$PIPELINE_DIR/config.sh" "$RESULTS_ROOT/config.sh"
   printf 'DBBENCH_SEED=%q\n' "$DBBENCH_SEED"
   printf 'THREADS=%q\n' "$THREADS"
   printf 'ALTERNATE_ARM_ORDER=%q\n' "$ALTERNATE_ARM_ORDER"
-  printf 'RL_PROTOCOL_VERSION=%q\n' "$RL_PROTOCOL_VERSION"
-  printf 'RL_DECISION_INTERVAL_MS=%q\n' "$RL_DECISION_INTERVAL_MS"
-  printf 'RL_OBSERVE_INTERVAL_MS=%q\n' "$RL_OBSERVE_INTERVAL_MS"
-  printf 'RL_STRUCTURAL_DIRTY_DEADLINE_MS=%q\n' "$RL_STRUCTURAL_DIRTY_DEADLINE_MS"
-  printf 'RL_OPTIONAL_MIN_SCORE=%q\n' "$RL_OPTIONAL_MIN_SCORE"
-  printf 'RL_L0_ALLOW_DEFER=%q\n' "$RL_L0_ALLOW_DEFER"
-  printf 'RL_L0_ALLOW_DEFER_LEARNED=%q\n' "$RL_L0_ALLOW_DEFER_LEARNED"
-  printf 'RL_EPSILON_BOUND_MS=%q\n' "$RL_EPSILON_BOUND_MS"
   printf 'WORKLOAD_SKEW=%q\n' "$WORKLOAD_SKEW"
   printf 'SETTLE_HOLD_SECONDS=%q\n' "$SETTLE_HOLD_SECONDS"
   printf 'SESSION_ID=%q\n' "$SESSION_ID"
@@ -1237,93 +1044,7 @@ check_log() {  # $1=exit status, $2=log
   return 1
 }
 
-SERVER_PID=""
-SERVER_SOCKET=""
-stop_server() {
-  if [[ -n "$SERVER_PID" ]]; then
-    kill "$SERVER_PID" 2>/dev/null || true
-    wait "$SERVER_PID" 2>/dev/null || true
-    SERVER_PID=""
-  fi
-  [[ -z "$SERVER_SOCKET" ]] || rm -f "$SERVER_SOCKET"
-  SERVER_SOCKET=""
-}
-trap stop_server EXIT
-trap 'stop_server; exit 130' INT TERM
-
-# The learned arm's trainer (rl_agent/learner/trainer.py) on CONTROLLER_CPUS.
-# It reads the transition log while db_bench runs and stops by itself after
-# the plugin's stop line; a frozen arm runs none and copies its weights in.
 TRAINER_PID=""
-LEARNER_LAST_CHECKPOINT="$LEARNER_CHECKPOINT_IN"
-LEARNER_WEIGHTS_SHA256=""
-start_trainer() {  # result dir
-  local dir checkpoint_flag=() settings="$LEARNER_SETTINGS_FILE"
-  # The trainer runs from rl_agent/, so every path it gets is absolute.
-  dir="$(cd "$1" && pwd)"
-  [[ "$settings" = /* ]] || settings="$PROJECT_ROOT/$settings"
-  TRAINER_PID=""
-  TRAINER_SUMMARY="trainer_summary.json"
-  if (( LEARNER_FROZEN )); then
-    [[ -f "$LEARNER_WEIGHTS_FILE" ]] || {
-      echo "LEARNER_FROZEN=1 needs LEARNER_WEIGHTS_FILE: '$LEARNER_WEIGHTS_FILE'" >&2
-      return 1
-    }
-    cp "$LEARNER_WEIGHTS_FILE" "$dir/weights.bin"
-    LEARNER_WEIGHTS_SHA256="$(sha256sum "$dir/weights.bin" | awk '{print $1}')"
-    return 0
-  fi
-  if [[ -n "$LEARNER_LAST_CHECKPOINT" ]]; then
-    [[ -f "$LEARNER_LAST_CHECKPOINT" ]] || {
-      echo "No learner checkpoint at $LEARNER_LAST_CHECKPOINT" >&2
-      return 1
-    }
-    checkpoint_flag=(--checkpoint-in "$(realpath "$LEARNER_LAST_CHECKPOINT")")
-  fi
-  (
-    cd "$PROJECT_ROOT/rl_agent" &&
-    exec ${CONTROLLER_LAUNCHER[@]+"${CONTROLLER_LAUNCHER[@]}"} "$PYTHON" -m learner.trainer \
-      --plugin-config "$dir/plugin_config.json" \
-      --transitions "$dir/transitions.jsonl" \
-      --decisions "$dir/decisions.jsonl" --weights "$dir/weights.bin" \
-      --archive "$dir/weights" --settings "$settings" \
-      --log "$dir/trainer.jsonl" --summary "$dir/trainer_summary.json" \
-      --checkpoint-out "$dir/trainer_checkpoint.pt" \
-      ${checkpoint_flag[@]+"${checkpoint_flag[@]}"}
-  ) > "$dir/trainer.out" 2>&1 &
-  TRAINER_PID=$!
-  # A warm start writes its first weights before the plugin's first poll.
-  if [[ -n "$LEARNER_LAST_CHECKPOINT" ]]; then
-    local waited=0
-    while [[ ! -f "$dir/weights.bin" ]] && kill -0 "$TRAINER_PID" 2>/dev/null \
-        && (( waited < 120 )); do
-      sleep 1; waited=$(( waited + 1 ))
-    done
-    [[ -f "$dir/weights.bin" ]] || {
-      echo "The trainer wrote no warm-start weights; see $dir/trainer.out" >&2
-      return 1
-    }
-  fi
-}
-# learned2's trainer (rl_agent/learner/trainer2.py, controller/learned2.h) on
-# CONTROLLER_CPUS: cold every run, it reads the decision log's windows and
-# the host log while db_bench runs and stops after the plugin's stop line.
-start_trainer2() {  # result dir
-  local dir settings="$LEARNER2_SETTINGS_FILE"
-  dir="$(cd "$1" && pwd)"
-  [[ "$settings" = /* ]] || settings="$PROJECT_ROOT/$settings"
-  TRAINER_PID=""
-  TRAINER_SUMMARY="trainer2_summary.json"
-  (
-    cd "$PROJECT_ROOT/rl_agent" &&
-    exec ${CONTROLLER_LAUNCHER[@]+"${CONTROLLER_LAUNCHER[@]}"} "$PYTHON" -m learner.trainer2 \
-      --plugin-config "$dir/plugin_config.json" \
-      --decisions "$dir/decisions.jsonl" --host-log "$dir/host_log.jsonl" \
-      --weights "$dir/weights.bin" --settings "$settings" \
-      --log "$dir/trainer2.jsonl" --summary "$dir/trainer2_summary.json"
-  ) > "$dir/trainer2.out" 2>&1 &
-  TRAINER_PID=$!
-}
 # The turn trainer (rl_agent/learner/turn_trainer.py, controller/turn.h) on
 # CONTROLLER_CPUS: cold every run; it prices each turn line on the host log
 # while db_bench runs and stops after the plugin's stop line.
@@ -1359,49 +1080,8 @@ stop_trainer() {  # result dir; waits by PID, never by name
   fi
   wait "$TRAINER_PID" || status=$?
   TRAINER_PID=""
-  (( status == 0 )) && [[ -f "$dir/${TRAINER_SUMMARY:-trainer_summary.json}" ]] || return 1
-  if (( LEARNER_CHAIN )); then
-    LEARNER_LAST_CHECKPOINT="$dir/trainer_checkpoint.pt"
-  fi
+  (( status == 0 )) && [[ -f "$dir/${TRAINER_SUMMARY:-turn_trainer_summary.json}" ]] || return 1
 }
-start_server() {  # result dir, policy seed, decay steps, eval, manifest, fingerprint
-  local result_dir="$1" policy_seed="$2" decay_steps="$3" eval_mode="$4"
-  local manifest_path="$5" fingerprint="$6" anneal_seconds="${7:-0}"
-  SERVER_SOCKET="/tmp/dbbench_rl_${USER:-u}_$$_${policy_seed}.sock"
-  rm -f "$SERVER_SOCKET"
-  env \
-    RL_COMPACTION_SOCKET_PATH="$SERVER_SOCKET" \
-    RL_MODEL_SAVE_PATH="$result_dir/model.pt" \
-    RL_METRICS_LOG_PATH="$result_dir/metrics.jsonl" \
-    RL_IO_LOG_PATH="$result_dir/io.jsonl" \
-    RL_SERVER_SUMMARY_PATH="$result_dir/server_summary.json" \
-    RL_SEED="$policy_seed" \
-    RL_DECISION_INTERVAL_MS="$RL_DECISION_INTERVAL_MS" \
-    RL_OBSERVE_INTERVAL_MS="$RL_OBSERVE_INTERVAL_MS" \
-    RL_EXPLORATION_DECAY_STEPS="$decay_steps" \
-    RL_EXPLORATION_ANNEAL_SECONDS="$anneal_seconds" \
-    RL_EVAL_MODE="$eval_mode" \
-    RL_BASELINE_SLO_PATH="$manifest_path" \
-    RL_EXPERIMENT_FINGERPRINT="$fingerprint" \
-    RL_OPTIONAL_MIN_SCORE="$RL_OPTIONAL_MIN_SCORE" \
-    RL_SPACE_RELATIVE_MARGIN="$SPACE_RELATIVE_MARGIN" \
-    OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-    ${CONTROLLER_LAUNCHER[@]+"${CONTROLLER_LAUNCHER[@]}"} \
-    "$PYTHON" "$PROJECT_ROOT/rl_agent/server.py" \
-    > "$result_dir/server.log" 2>&1 &
-  SERVER_PID=$!
-  for _ in $(seq 1 150); do
-    [[ -S "$SERVER_SOCKET" ]] && return 0
-    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-      echo "RL server exited; inspect $result_dir/server.log" >&2
-      return 1
-    fi
-    sleep 0.2
-  done
-  echo "RL server did not create $SERVER_SOCKET" >&2
-  return 1
-}
-
 run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
   local size_m="$1" ratio="$2" arm="$3" repeat="$4"
   local size_label="${size_m}M"
@@ -1411,27 +1091,7 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
   fi
   local result_dir="$RESULTS_ROOT/$size_label/T${ratio}/${repeat_path}${arm}"
   local db_dir="$DB_ROOT/$size_label/T${ratio}/${repeat_path}${arm}"
-  local manifest_path="$BASELINE_SLO_DIR/$WORKLOAD_PROFILE/$size_label/T${ratio}/baseline_slo.json"
-  local manifest_sha256=""
-  if (( SLO_DRIVEN_MATRIX )); then
-    [[ -f "$manifest_path" ]] || {
-      echo "Missing required baseline manifest: $manifest_path" >&2
-      exit 1
-    }
-    manifest_sha256="$(sha256sum "$manifest_path" | awk '{print $1}')"
-  fi
   if [[ -f "$result_dir/COMPLETED" && "$RESUME" == "1" ]]; then
-    if (( SLO_DRIVEN_MATRIX )); then
-      local recorded_manifest_sha256
-      recorded_manifest_sha256="$(sed -n 's/^baseline_slo_sha256=//p' \
-        "$result_dir/metadata.env" | tail -n 1)"
-      if [[ "$recorded_manifest_sha256" != "$manifest_sha256" ]]; then
-        echo "Cannot resume $result_dir against a different baseline manifest." >&2
-        echo "recorded: ${recorded_manifest_sha256:-missing}" >&2
-        echo "current:  $manifest_sha256" >&2
-        exit 1
-      fi
-    fi
     echo "[skip] $size_label T=$ratio $arm"
     return
   fi
@@ -1466,32 +1126,18 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
   local total_ops=$(( size_m * 1000000 ))
   local load_ops=$(( total_ops * LOAD_PERCENT / 100 ))
   local mixed_ops=$(( total_ops - load_ops ))
-  local style=0 policy_seed="null" decay_steps=0 uses_server=0 oracle=0
-  local anneal_seconds=0 anneal_source="none"
-  local safety_enforcement=1
-  local l0_allow_defer="$RL_L0_ALLOW_DEFER"
   local run_seed=$(( DBBENCH_SEED + repeat - 1 ))
-  if [[ "$arm" != "regular" ]] && ! is_programme1_arm "$arm"; then
-    style=4
-  fi
-  # Programme 1 arms settle after the load, before rlresume, and are scored
-  # from the first mixgraph operation (PATHWAYS H §5, D-13 §6); the old
-  # stack's arms keep the sequence their records were measured under. Every
-  # arm writes the host log (plan WP4).
-  local multipliers settle_step="" multiplier_flag=()
-  local MULTIPLIER_FINGERPRINT="" SETTLE_FINGERPRINT=""
-  local QBAR_FINGERPRINT="" PRICES_FINGERPRINT="" PLUGIN_FINGERPRINT=""
+  # Every arm settles after the load, before rlresume, and is scored from the
+  # first mixgraph operation (PATHWAYS H §5, D-13 §6); every arm writes the
+  # host log (plan WP4).
+  local multipliers settle_step="settle," multiplier_flag=()
+  local MULTIPLIER_FINGERPRINT="" SETTLE_FINGERPRINT=":settle${SETTLE_HOLD_SECONDS}"
+  local QBAR_FINGERPRINT="$QBAR_SEGMENT" PRICES_FINGERPRINT="$PRICES_SEGMENT" PLUGIN_FINGERPRINT=""
   local plugin_flag=() plugin_config_sha="" plugin_placeholders="" scan_stride=0
   multipliers="$(arm_multipliers "$arm")"
   if [[ -n "$multipliers" ]]; then
     multiplier_flag=(--level_target_multipliers="$multipliers")
     MULTIPLIER_FINGERPRINT=":ltm${multipliers//:/x}"
-  fi
-  if is_programme1_arm "$arm"; then
-    settle_step="settle,"
-    SETTLE_FINGERPRINT=":settle${SETTLE_HOLD_SECONDS}"
-    QBAR_FINGERPRINT="$QBAR_SEGMENT"
-    PRICES_FINGERPRINT="$PRICES_SEGMENT"
   fi
   # D-29's generator options, in the fingerprint only when used, so the runs
   # before them keep their identity: decoupling as dec<query><sizes>, the
@@ -1505,7 +1151,7 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
   [[ -z "$mix_phases" ]] ||
     SUITE_FINGERPRINT+=":ph$(tr ':;' '_~' <<< "$mix_phases")"
   local learner_seed=""
-  if is_learner_arm "$arm"; then
+  if is_turn_arm "$arm"; then
     learner_seed=$(( POLICY_SEED_BASE + repeat * 100000 + size_m * 100 + ratio ))
   fi
   if is_controller_arm "$arm"; then
@@ -1523,138 +1169,15 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
       PLUGIN_FINGERPRINT+=":scanstride${scan_stride}"
     fi
   fi
-  if [[ "$arm" == "oracle" ]]; then
-    oracle=1
-    safety_enforcement=0
-  elif [[ "$arm" == "prior_only" || "$arm" == "rl" ||
-          "$arm" == "unconstrained_rl" ||
-          "$arm" == "unconstrained_prior_only" ]]; then
-    uses_server=1
-    # Both unconstrained arms disable the live mask; the manifest is still
-    # loaded so the guard can classify what it would have masked.
-    [[ "$arm" != unconstrained_* ]] || safety_enforcement=0
-    # D-9: the learned arms may defer a due L0 (config.sh). prior_only and
-    # unconstrained_prior_only keep the posture D-4 and D-5 were measured under.
-    [[ "$arm" != "rl" && "$arm" != "unconstrained_rl" ]] \
-      || l0_allow_defer="$RL_L0_ALLOW_DEFER_LEARNED"
-    policy_seed=$(( POLICY_SEED_BASE + repeat * 100000 + size_m * 100 + ratio ))
-    # D6. Exploration anneals on wall time, not decision count.
-    #
-    # The previous formula encoded 0.11 decisions per 1000 operations, measured
-    # when the observation rate was 2.6/s. The Phase 1a repair raised that to
-    # ~19.95/s at a 50 ms cadence, so the derived schedule annealed 5.5x to 27x
-    # too fast -- exploration reached its floor within the first few percent of
-    # a run instead of the first third. Deriving a NEW decision count from the
-    # current cadence would repeat the defect the next time the cadence moves.
-    #
-    # Duration comes from the paired regular arm when it has already run;
-    # 03 appends elapsed_seconds to metadata.env only after an arm completes,
-    # and ALTERNATE_ARM_ORDER puts the regular arm second on odd pairs, so the
-    # fallback is taken on roughly half of all pairs by design.
-    local paired_regular="$RESULTS_ROOT/$size_label/T${ratio}/${repeat_path}regular/metadata.env"
-    local expected_seconds="" anneal_source="expected_per_mop"
-    if [[ -f "$paired_regular" ]]; then
-      expected_seconds="$(sed -n 's/^elapsed_seconds=//p' "$paired_regular" | tail -n 1)"
-      [[ -z "$expected_seconds" ]] || anneal_source="paired_regular_arm"
-    fi
-    if [[ -z "$expected_seconds" ]]; then
-      expected_seconds=$(( size_m * RL_EXPECTED_RUN_SECONDS_PER_MOP ))
-    fi
-    anneal_seconds="$(awk -v s="$expected_seconds" -v f="$RL_EXPLORATION_ANNEAL_FRACTION" \
-      'BEGIN { v = s * f; if (v < 1) v = 1; printf "%.3f", v }')"
-    # Retained so the step-based ablation remains reachable; it is inert
-    # whenever anneal_seconds is positive.
-    decay_steps=20
-  fi
 
   local fingerprint
-  local manifest_env_path=""
-  [[ ! -f "$manifest_path" ]] || manifest_env_path="$manifest_path"
   local effective_l0_compaction="$L0_COMPACTION_TRIGGER"
   local effective_l0_slowdown="$L0_SLOWDOWN_TRIGGER"
   local effective_l0_stop="$L0_STOP_TRIGGER"
   local effective_priority="$COMPACTION_PRIORITY"
-  local manifest_fingerprint=""
-  if (( SLO_DRIVEN_MATRIX )) && [[ ! -f "$manifest_path" ]]; then
-    echo "Missing required baseline manifest: $manifest_path" >&2
-    exit 1
-  fi
-  if (( SLO_DRIVEN_MATRIX )) && [[ -f "$manifest_path" ]]; then
-    local manifest_values=()
-    mapfile -t manifest_values < <(
-      "$PYTHON" - "$manifest_path" "$size_m" "$ratio" "$RL_RUN_PHASE" <<'PY'
-import json
-import sys
-
-path, expected_size, expected_ratio, phase = sys.argv[1:]
-manifest = json.load(open(path, encoding="utf-8"))
-if manifest.get("schema_version") != 2 or \
-        manifest.get("metric_definitions_version") != "trigger-v2-logical-v3":
-    raise SystemExit(f"unsupported baseline manifest schema: {path}")
-calibrated = manifest.get("guard_calibrated") is True
-if phase == "calibration" and calibrated:
-    raise SystemExit(f"calibration requires a provisional manifest: {path}")
-if phase in ("holdout", "experiment") and not calibrated:
-    raise SystemExit(f"{phase} requires a calibrated live guard: {path}")
-options = manifest.get("selected_baseline_options", {})
-required = (
-    "size_millions", "size_ratio",
-    "level0_file_num_compaction_trigger",
-    "level0_slowdown_writes_trigger", "level0_stop_writes_trigger",
-    "compaction_priority", "fingerprint",
-)
-missing = [name for name in required if name not in options]
-if missing:
-    raise SystemExit(f"manifest lacks executable selected options {missing}: {path}")
-if int(options["size_millions"]) != int(expected_size) or \
-        int(options["size_ratio"]) != int(expected_ratio):
-    raise SystemExit(f"manifest workload/T mismatch: {path}")
-for name in required[2:]:
-    print(options[name])
-PY
-    )
-    [[ "${#manifest_values[@]}" -eq 5 ]] || {
-      echo "Could not load selected options from $manifest_path" >&2
-      exit 1
-    }
-    effective_l0_compaction="${manifest_values[0]}"
-    effective_l0_slowdown="${manifest_values[1]}"
-    effective_l0_stop="${manifest_values[2]}"
-    effective_priority="${manifest_values[3]}"
-    manifest_fingerprint="${manifest_values[4]}"
-  fi
-  for value in "$effective_l0_compaction" "$effective_l0_slowdown" \
-               "$effective_l0_stop" "$effective_priority"; do
-    [[ "$value" =~ ^[0-9]+$ ]] || {
-      echo "Manifest contains a non-integer compaction option: $value" >&2
-      exit 1
-    }
-  done
-  if (( effective_l0_slowdown < effective_l0_compaction ||
-        effective_l0_stop < effective_l0_slowdown )); then
-    echo "Invalid selected L0 trigger ordering in $manifest_path" >&2
-    exit 1
-  fi
   fingerprint="${WORKLOAD_PROFILE}:${size_label}:T${ratio}:k${KEY_SIZE}:v${VALUE_SIZE}:wb${WRITE_BUFFER_SIZE}:sst${TARGET_FILE_SIZE}:block${BLOCK_SIZE}:l1${MAX_BYTES_FOR_LEVEL_BASE}:levels${NUM_LEVELS}:l0-${effective_l0_compaction}-${effective_l0_slowdown}-${effective_l0_stop}:pri${effective_priority}:load${LOAD_PERCENT}:mix${MIX_GET_RATIO}-${MIX_PUT_RATIO}-${MIX_SEEK_RATIO}:scan${SCAN_LENGTH}-${MIX_MAX_SCAN_LENGTH}${SKEW_FINGERPRINT}${POWER_FINGERPRINT}${SUITE_FINGERPRINT}${TREE_FINGERPRINT}:cache${BLOCK_CACHE_SIZE}:bloom${BLOOM_BITS}:bg${MAX_BACKGROUND_JOBS}:threads${THREADS}:wal${DISABLE_WAL}:dio${USE_DIRECT_IO}${MULTIPLIER_FINGERPRINT}${TTL_FINGERPRINT}${SETTLE_FINGERPRINT}${QBAR_FINGERPRINT}${PRICES_FINGERPRINT}${PLUGIN_FINGERPRINT}:dynamic0:soft${SOFT_PENDING_BYTES}:hard${HARD_PENDING_BYTES}:binary${DBBENCH_SHA256}:objective${RESEARCH_OBJECTIVE_SHA256}"
-  if [[ -n "$manifest_fingerprint" && "$fingerprint" != "$manifest_fingerprint" ]]; then
-    echo "Current geometry does not match $manifest_path" >&2
-    echo "expected: $manifest_fingerprint" >&2
-    echo "current:  $fingerprint" >&2
-    exit 1
-  fi
-  if [[ "$arm" == learned ]]; then
-    start_trainer "$result_dir" || exit 5
-  elif [[ "$arm" == learned2 ]]; then
-    start_trainer2 "$result_dir" || exit 5
-  elif is_turn_arm "$arm"; then
+  if is_turn_arm "$arm"; then
     start_turn_trainer "$result_dir" || exit 5
-  fi
-  if (( uses_server )); then
-    local eval_mode=0
-    # Both prior arms run the analytic prior with the learner frozen.
-    [[ "$arm" != *prior_only ]] || eval_mode=1
-    start_server "$result_dir" "$policy_seed" "$decay_steps" "$eval_mode" \
-      "$manifest_env_path" "$fingerprint" "$anneal_seconds"
   fi
 
   # rlsuspend/rlresume: the RL picker hands the bulk load to native leveled
@@ -1696,7 +1219,7 @@ PY
     --level0_slowdown_writes_trigger="$effective_l0_slowdown"
     --level0_stop_writes_trigger="$effective_l0_stop"
     --compaction_pri="$effective_priority"
-    --compaction_style="$style"
+    --compaction_style=0
     --use_existing_db="$existing_db"
     --stats_interval_seconds=10
     --db="$db_dir"
@@ -1717,11 +1240,6 @@ PY
     printf 'arm=%s\n' "$arm"
     printf 'dbbench_seed=%s\n' "$run_seed"
     printf 'repeat=%s\n' "$repeat"
-    printf 'policy_seed=%s\n' "$policy_seed"
-    printf 'rl_protocol_version=%s\n' "$RL_PROTOCOL_VERSION"
-    printf 'rl_run_phase=%s\n' "$RL_RUN_PHASE"
-    printf 'rl_file_picker=rocksdb_native\n'
-    printf 'rl_exploration_decay_steps=%s\n' "$decay_steps"
     printf 'experiment_fingerprint=%s\n' "$fingerprint"
     printf 'dbbench_sha256=%s\n' "$DBBENCH_SHA256"
     printf 'rocksdb_portable=%s\n' "$ROCKSDB_PORTABLE_BUILT"
@@ -1741,20 +1259,15 @@ PY
       # Smoke runs only: these values were not preregistered or measured.
       printf 'plugin_placeholders=%s\n' "${plugin_placeholders#*: }"
     fi
-    if is_learner_arm "$arm"; then
+    if is_turn_arm "$arm"; then
       printf 'learner_settings_sha256=%s\n' \
-        "$(sha256sum "$(learner_settings_for "$arm")" | awk '{print $1}')"
+        "$(sha256sum "$TURN_SETTINGS_FILE" | awk '{print $1}')"
       printf 'controller_qbar_standin=%s\n' "${CONTROLLER_QBAR_STANDIN:-none}"
       printf 'learner_seed=%s\n' "$learner_seed"
-      printf 'learner_frozen=%s\n' "$LEARNER_FROZEN"
-      ! is_turn_arm "$arm" || printf 'turn_decay=%s\n' "$DECAY"
-      ! is_turn_arm "$arm" || printf 'turn_prior=%s\n' "$PRIOR"
-      ! is_turn_arm "$arm" || printf 'turn_l0_bill=%s\n' "$L0_BILL"
-      ! is_turn_arm "$arm" || printf 'turn_compact_floor=%s\n' "$COMPACT_FLOOR"
-      if [[ "$arm" == learned ]]; then
-        printf 'learner_checkpoint_in=%s\n' "${LEARNER_LAST_CHECKPOINT:-none}"
-        printf 'learner_weights_in=%s\n' "${LEARNER_WEIGHTS_SHA256:-none}"
-      fi
+      printf 'turn_decay=%s\n' "$DECAY"
+      printf 'turn_prior=%s\n' "$PRIOR"
+      printf 'turn_l0_bill=%s\n' "$L0_BILL"
+      printf 'turn_compact_floor=%s\n' "$COMPACT_FLOOR"
     fi
     if [[ "$arm" == hold ]] || is_turn_arm "$arm"; then
       printf 'level_reads=%s\n' "$LEVEL_READS"
@@ -1767,7 +1280,6 @@ PY
       printf 'hold_k0_cap=%s\n' "$HOLD_K0_CAP"
       printf 'hold_start_m=%s\n' "$HOLD_START_M"
     fi
-    printf 'space_relative_margin=%s\n' "$SPACE_RELATIVE_MARGIN"
     printf 'level_compaction_dynamic_level_bytes=false\n'
     printf 'use_direct_io=%s\n' "$USE_DIRECT_IO"
     printf 'workload_skew=%s\n' "$WORKLOAD_SKEW"
@@ -1809,9 +1321,8 @@ PY
     printf 'prices_sha256=%s\n' "${PRICES_SHA256:-none}"
     printf 'ssd_trim=%s\n' "$ssd_trim_line"
     printf 'machine_calibration=%s\n' "${MACHINE_CAL_ID:-none}"
-    # Present only on Programme 1 arms; 04 scores the settled phase on these.
-    [[ -z "$settle_step" ]] ||
-      printf 'settle_hold_seconds=%s\n' "$SETTLE_HOLD_SECONDS"
+    # 04 scores the settled phase on these.
+    printf 'settle_hold_seconds=%s\n' "$SETTLE_HOLD_SECONDS"
     printf 'rl_host_log_stride=%s\n' "$RL_HOST_LOG_STRIDE"
     printf 'rl_scan_sample_stride=%s\n' "$scan_stride"
     printf 'instrument_subset=%s\n' "$INSTRUMENT_SUBSET"
@@ -1822,16 +1333,6 @@ PY
     printf 'level0_slowdown_writes_trigger=%s\n' "$effective_l0_slowdown"
     printf 'level0_stop_writes_trigger=%s\n' "$effective_l0_stop"
     printf 'compaction_priority=%s\n' "$effective_priority"
-    printf 'baseline_slo_path=%s\n' "$manifest_path"
-    printf 'baseline_slo_sha256=%s\n' "$manifest_sha256"
-    printf 'rl_trigger_oracle=%s\n' "$oracle"
-    printf 'rl_safety_enforcement=%s\n' "$safety_enforcement"
-    printf 'rl_optional_min_score=%s\n' "$RL_OPTIONAL_MIN_SCORE"
-    printf 'rl_l0_allow_defer=%s\n' "$l0_allow_defer"
-    printf 'rl_crossing_posture=%s\n' "$RL_CROSSING_POSTURE"
-    printf 'rl_exploration_anneal_seconds=%s\n' "$anneal_seconds"
-    printf 'rl_exploration_anneal_source=%s\n' "$anneal_source"
-    printf 'rl_epsilon_bound_ms=%s\n' "$RL_EPSILON_BOUND_MS"
   } > "$result_dir/metadata.env"
   git rev-parse HEAD > "$result_dir/git_revision.txt" 2>/dev/null || true
   git -C lib/rocksdb rev-parse HEAD > "$result_dir/rocksdb_revision.txt" 2>/dev/null || true
@@ -1852,82 +1353,14 @@ PY
 
   echo "[run] $size_label T=$ratio $arm"
   local start_ns end_ns status
-  local trigger_trace_path="$result_dir/trigger_trace.jsonl"
-  local latency_window_log=""
-  local safety_shadow_log=""
-  local oracle_manifest_env_path=""
-  if [[ "$RL_RUN_PHASE" == "calibration" ]]; then
-    trigger_trace_path=""
-    latency_window_log="$result_dir/latency_windows.jsonl"
-    oracle_manifest_env_path="$manifest_env_path"
-  elif [[ "$RL_RUN_PHASE" == "holdout" ]]; then
-    trigger_trace_path=""
-    safety_shadow_log="$result_dir/safety_shadow.jsonl"
-    oracle_manifest_env_path="$manifest_env_path"
-  fi
-  # The guard classifies whenever enforcement is on OR a shadow log is open, so
-  # this is what makes an unenforced arm measurable. Pairing it with io.jsonl,
-  # which records the policy's own per-level action, is the only way to get the
-  # conditional override rate of Corollary E.2 -- how often the guard would
-  # actually CHANGE a decision, rather than how often it would fire. Left off
-  # for unconstrained_rl so that arm's existing results stay comparable.
-  # D-2 scores E-5 on every learned arm, so prior_only and rl open it too.
-  # Enforcement already runs the classifier on those arms, so this records what
-  # the guard did rather than adding work to the decision path.
-  if [[ "$arm" == "unconstrained_prior_only" || "$arm" == "prior_only" \
-        || "$arm" == "rl" ]]; then
-    safety_shadow_log="$result_dir/safety_shadow.jsonl"
-  fi
   start_ns="$(date +%s%N)"
   set +e
-  if (( uses_server )); then
-    env RL_COMPACTION_SOCKET_PATH="$SERVER_SOCKET" \
-      RL_COMPACTION_SOCKET_TIMEOUT_MS="$RL_SOCKET_TIMEOUT_MS" \
-      RL_PRESSURE_EPISODE_LOG="$result_dir/pressure_episodes.jsonl" \
-      RL_TRIGGER_TRACE_PATH="$trigger_trace_path" \
-      RL_LATENCY_WINDOW_LOG="$latency_window_log" \
-      RL_SAFETY_SHADOW_LOG="$safety_shadow_log" \
-      RL_EXPERIMENT_FINGERPRINT="$fingerprint" \
-      RL_BASELINE_SLO_PATH="$manifest_env_path" \
-      RL_BASELINE_SLO_SHA256="$manifest_sha256" \
-      RL_REQUIRE_BASELINE_SLO="$RL_REQUIRE_BASELINE_SLO" \
-      RL_SAFETY_ENFORCEMENT="$safety_enforcement" \
-      RL_STRUCTURAL_DIRTY_DEADLINE_MS="$RL_STRUCTURAL_DIRTY_DEADLINE_MS" \
-      RL_OPTIONAL_MIN_SCORE="$RL_OPTIONAL_MIN_SCORE" \
-      RL_L0_ALLOW_DEFER="$l0_allow_defer" \
-      RL_CROSSING_POSTURE="$RL_CROSSING_POSTURE" \
-      RL_EPSILON_BOUND_MS="$RL_EPSILON_BOUND_MS" \
-      "${command[@]}" > "$result_dir/run.log" 2>&1
-    status=$?
-  elif (( oracle )); then
-    # The oracle opens every due level by construction, so the L0 posture is
-    # already implied; pass it anyway so both arms record the same control
-    # configuration.
-    env RL_TRIGGER_ORACLE=1 RL_SAFETY_ENFORCEMENT=0 \
-      RL_STRUCTURAL_DIRTY_DEADLINE_MS="$RL_STRUCTURAL_DIRTY_DEADLINE_MS" \
-      RL_PRESSURE_EPISODE_LOG="$result_dir/pressure_episodes.jsonl" \
-      RL_TRIGGER_TRACE_PATH="$trigger_trace_path" \
-      RL_LATENCY_WINDOW_LOG="$latency_window_log" \
-      RL_SAFETY_SHADOW_LOG="$safety_shadow_log" \
-      RL_BASELINE_SLO_PATH="$oracle_manifest_env_path" \
-      RL_BASELINE_SLO_SHA256="$manifest_sha256" \
-      RL_REQUIRE_BASELINE_SLO=0 \
-      RL_EXPERIMENT_FINGERPRINT="$fingerprint" \
-      RL_OPTIONAL_MIN_SCORE="$RL_OPTIONAL_MIN_SCORE" \
-      RL_L0_ALLOW_DEFER="$RL_L0_ALLOW_DEFER" \
-      RL_CROSSING_POSTURE="$RL_CROSSING_POSTURE" \
-      RL_EPSILON_BOUND_MS="$RL_EPSILON_BOUND_MS" \
-      "${command[@]}" > "$result_dir/run.log" 2>&1
-    status=$?
-  else
-    env RL_PRESSURE_EPISODE_LOG="$result_dir/pressure_episodes.jsonl" \
-      "${command[@]}" > "$result_dir/run.log" 2>&1
-    status=$?
-  fi
+  env RL_PRESSURE_EPISODE_LOG="$result_dir/pressure_episodes.jsonl" \
+    "${command[@]}" > "$result_dir/run.log" 2>&1
+  status=$?
   set -e
   end_ns="$(date +%s%N)"
-  (( ! uses_server )) || stop_server
-  if [[ "$arm" == learned || "$arm" == learned2 ]] || is_turn_arm "$arm"; then
+  if is_turn_arm "$arm"; then
     stop_trainer "$result_dir" || {
       touch "$result_dir/FAILED_TRAINER"
       echo "The trainer failed; keeping the result and DB: $result_dir" >&2
@@ -1955,13 +1388,7 @@ PY
   # log line ran something other than its config; it is kept, not scored.
   if is_controller_arm "$arm"; then
     local plugin_mode=hold-only
-    case "$arm" in
-      rules) plugin_mode=rules ;;
-      prior) plugin_mode=prior-only ;;
-      learned) plugin_mode=learned ;;
-      learned2) plugin_mode=learned2 ;;
-      turn|turn_vdn) plugin_mode=turn ;;
-    esac
+    ! is_turn_arm "$arm" || plugin_mode=turn
     "$PYTHON" "$PIPELINE_DIR/28_check_plugin_run.py" \
       --stdout "$result_dir/run.log" \
       --decisions "$result_dir/decisions.jsonl" \
@@ -1973,29 +1400,6 @@ PY
         echo "The plugin check failed; keeping the result and DB: $result_dir" >&2
         exit 8
       }
-  fi
-  # The learner's criteria (H §9: ARCH-1, 2, 6, 8; ARCH-7 against 04 later)
-  # are reported, not enforced, on the exploratory track (D-24 §1 item 4).
-  if [[ "$arm" == learned ]]; then
-    "$PYTHON" "$PIPELINE_DIR/21_check_learner.py" --result "$result_dir" \
-      --output "$result_dir/learner_check.json" \
-      > "$result_dir/learner_check.log" 2>&1 \
-      || echo "[learner check] see $result_dir/learner_check.log" >&2
-  fi
-  if (( uses_server )); then
-    set +e
-    "$PYTHON" "$PIPELINE_DIR/10_validate_learning_health.py" \
-      --summary "$result_dir/server_summary.json" --arm "$arm" \
-      --output "$result_dir/learning_health.json" \
-      > "$result_dir/learning_health.log" 2>&1
-    status=$?
-    set -e
-    if (( status != 0 )); then
-      touch "$result_dir/FAILED_LEARNING_HEALTH"
-      echo "Learning-health gate failed; preserving result and DB: $result_dir" >&2
-      sed -n '1,120p' "$result_dir/learning_health.log" >&2
-      exit 5
-    fi
   fi
   printf 'elapsed_seconds=%.6f\n' "$(( end_ns - start_ns ))e-9" \
     >> "$result_dir/metadata.env"

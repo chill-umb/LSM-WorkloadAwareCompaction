@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# learned2's diagnostic batch (owner, 2026-11-05: F1-F5, controller/learned2.h;
-# exploratory, not a gate run). Per T: the setting's tree (31; a kept tree of
-# this binary is reused), then for each priority mode and each workload one
-# cold learned2 run (03) priced at beta* RL_BETA_STAR with the q-bar stand-in.
+# One block of runs (exploratory, not a gate run): per T, the setting's tree
+# (31; a kept tree of this binary is reused), then for each priority mode and
+# each workload one run of each arm (03), priced at beta* RL_BETA_STAR.
 # A failed run is logged and the batch goes on (the owner's rule for long
 # chains); a missing preflight stops it.
 #
@@ -29,8 +28,8 @@
 #                               workload's own stand-in, in place of
 #                               RL_QBAR_STANDIN; it must name every workload
 #   RL_REPEATS=1
-#   RL_ARMS=learned2            03's arms per run, in order (e.g. "native turn
-#                               turn_vdn": the turn arms beside a same-day
+#   RL_ARMS=turn_vdn            03's arms per run, in order (e.g. "native
+#                               turn_vdn": the turn arm beside a same-day
 #                               native on the same tree)
 #   RL_TAG=rl2                  the results' folder and session prefix (a new
 #                               tag keeps an earlier batch's results apart,
@@ -64,7 +63,7 @@ RL_BETA_STAR="${RL_BETA_STAR:-2}"
 RL_QBAR_STANDIN="${RL_QBAR_STANDIN:-50000}"
 RL_QBAR_FILE="${RL_QBAR_FILE:-}"
 RL_REPEATS="${RL_REPEATS:-1}"
-RL_ARMS="${RL_ARMS:-learned2}"
+RL_ARMS="${RL_ARMS:-turn_vdn}"
 RL_TAG="${RL_TAG:-rl2}"
 MIN_FREE_GB="${MIN_FREE_GB:-100}"
 export MIN_FREE_GB
@@ -133,7 +132,7 @@ esac
 [[ "$RL_REPEATS" =~ ^[1-9][0-9]*$ ]] || fail "RL_REPEATS must be a positive whole number"
 [[ "$RL_TAG" =~ ^[a-z][a-z0-9]*$ ]] || fail "RL_TAG is lower-case letters and digits"
 for arm in $RL_ARMS; do
-  [[ "$arm" =~ ^(native|learned2|turn|turn_vdn)$ ]] || fail "unknown arm $arm"
+  [[ "$arm" =~ ^(native|hold|turn_vdn|static:[A-Za-z0-9_]+)$ ]] || fail "unknown arm $arm"
 done
 for mode in $RL_MODES; do
   [[ "$mode" == read || "$mode" == write || "$mode" == space || "$mode" == balanced ]] ||

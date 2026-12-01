@@ -13,7 +13,7 @@ the preflight is caught too.
 It also owns the db_bench identity (`db_bench_identity`), the one value every
 stage records or compares as "the binary": the marker's `db_bench_sha256`,
 03's `dbbench_sha256` and fingerprint segment `binary<sha>`, 18's prices, 22's
-parity runs and gate_n2_plan's check. Bash stages get it from
+parity runs and the calibration. Bash stages get it from
 
   preflight_marker.py identity --db-bench <path>
 
@@ -32,25 +32,25 @@ from pathlib import Path
 SCHEMA = 1
 CODE_DIRS = ("rl_agent", "controller", "scripts/dbbench_pipeline")
 # Preflight steps (plan §6.4): 1 build, 2 tiers 1-2, 3 ACT-1, 4 parity,
-# 5 rules-mode smoke, 6 learner smoke, 7 the workload suite (PREREGISTRATION
-# D-29: the generator check and a preloaded tree's runs, every workload).
+# 5 the controller smoke (turn_vdn and the plugin's fallbacks), 6 the workload
+# suite (PREREGISTRATION D-29: the generator check and a preloaded tree's
+# runs, every workload).
 STATIC_STEPS = {1, 2, 3, 4}
-STATIC_ARMS = {"regular", "native"}
-SUITE_STEP = 7
+STATIC_ARMS = {"native"}
+CONTROLLER_STEP = 5
+SUITE_STEP = 6
 
 
 def required_steps(arms, suite=False):
-    """Steps a run needs: static arms 1-4, the plugin's hold and rules arms
-    add 5, anything else 5-6; a suite workload, or a tree, adds 7."""
+    """Steps a run needs: native and static arms 1-4, the plugin's arms
+    (hold, turn_vdn) add 5; a suite workload, or a tree, adds 6."""
     need = set(STATIC_STEPS)
     if suite:
         need.add(SUITE_STEP)
     for arm in arms:
         if arm in STATIC_ARMS or arm.startswith("static:"):
             continue
-        need.add(5)
-        if arm not in ("rules", "hold"):
-            need.add(6)
+        need.add(CONTROLLER_STEP)
     return need
 
 

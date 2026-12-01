@@ -1,5 +1,5 @@
 """28_check_plugin_run.py on synthetic plugin logs, each check failing on the
-defect it names; and 03's hold and rules arms end to end with a stub
+defect it names; and 03's hold and turn_vdn arms end to end with a stub
 db_bench that writes those logs: the config composed and passed, the
 fingerprint's plugin segment parsing in fingerprint.py, the arm checked and scored, and
 the refusals before any run."""
@@ -534,8 +534,7 @@ TURN_NAMES = (["put_share", "get_share", "scan_share", "pending_soft",
 
 # The stub db_bench of test_run_experiments, plus the plugin's part: with
 # --rl_plugin_config it writes the logs the config names. STUB_PLUGIN_MASKED=1
-# makes its one decision (or, in mode turn, its one expand) take a masked
-# action. In mode turn its lines follow the config's turn_acting (the inputs
+# makes its one expand (mode turn) take a masked action. In mode turn its lines follow the config's turn_acting (the inputs
 # of that many levels) and, with turn_l0_bill 1, carry an l0_read block.
 # With level_reads 1 it logs the host log's per-level counts from
 # measure_start to drain_start in two windows (290-600, 600-1000; the start
@@ -572,12 +571,6 @@ if config.get("level_reads") == 1:
         first["probes"][0] += 5000
     blocks = (first, second)
     lines[0].update({{"op": a["op"], "num_levels": n}})
-if mode == "rules":
-    lines += [{{"type": "decision", "id": 1, "level": 1, "op": 10,
-                "mode": mode, "action": "defer", "mask": mask, "old": 1,
-                "requested": 0.9}},
-              {{"type": "apply", "op": 10, "first_id": 1, "last_id": 1,
-                "m": [1, 0.9, 1, 1], "k0": 4, "ok": 1, "seen": 1}}]
 if mode == "turn":
     lines[0].update({{"m": [1, 1, 1, 1], "k0": 4}})
     acting = int(config["turn_acting"])
@@ -645,7 +638,7 @@ class ControllerArmsTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         root = Path(cls.tmp.name)
-        cls.ran = run03_plugin(root, EXPERIMENT_ARMS="native hold rules",
+        cls.ran = run03_plugin(root, EXPERIMENT_ARMS="native hold",
                                PLUGIN_PLACEHOLDERS="1")
         cls.cell = root / "results" / "1M" / "T2"
         cls.scored = run04(root / "results")
@@ -662,47 +655,40 @@ class ControllerArmsTest(unittest.TestCase):
     def test_the_arms_run_are_checked_and_scored(self):
         self.assertEqual(self.ran.returncode, 0, self.ran.stderr)
         self.assertEqual(self.scored.returncode, 0, self.scored.stderr)
-        for arm in ("hold", "rules"):
-            report = json.loads((self.cell / arm / "plugin_check.json")
-                                .read_text())
-            self.assertEqual(report["verdict"], "passed", arm)
+        report = json.loads((self.cell / "hold" / "plugin_check.json").read_text())
+        self.assertEqual(report["verdict"], "passed")
         rows = summary(self.cell.parents[1])
         self.assertEqual({rows[arm]["settle_ok"] for arm in rows}, {"1"})
 
     def test_each_arm_gets_its_composed_config(self):
-        command = (self.cell / "rules" / "command.txt").read_text()
+        command = (self.cell / "hold" / "command.txt").read_text()
         self.assertIn(f"--rl_plugin={self.plugin}", command)
-        config_path = self.cell / "rules" / "plugin_config.json"
+        config_path = self.cell / "hold" / "plugin_config.json"
         self.assertIn(f"--rl_plugin_config={config_path}", command)
         config = json.loads(config_path.read_text())
-        self.assertEqual(config["mode"], "rules")
+        self.assertEqual(config["mode"], "hold-only")
         self.assertEqual(config["decision_log"],
-                         str(self.cell / "rules" / "decisions.jsonl"))
-        hold = json.loads((self.cell / "hold" / "plugin_config.json")
-                          .read_text())
-        self.assertEqual(hold["mode"], "hold-only")
+                         str(self.cell / "hold" / "decisions.jsonl"))
         self.assertNotIn("--rl_plugin",
                          (self.cell / "native" / "command.txt").read_text())
-        self.assertIn("epsilon", self.metadata("rules")["plugin_placeholders"])
+        self.assertIn("epsilon", self.metadata("hold")["plugin_placeholders"])
 
     def test_the_fingerprint_carries_the_plugin_and_its_config(self):
         options = {arm: select.parse_fingerprint_options(
             self.metadata(arm)["experiment_fingerprint"])
-            for arm in ("native", "hold", "rules")}
+            for arm in ("native", "hold")}
         self.assertIsNone(options["native"]["plugin_sha256"])
         self.assertEqual(options["hold"]["plugin_sha256"],
                          self.metadata("hold")["plugin_sha256"])
-        self.assertEqual(options["rules"]["plugin_config_sha256"],
-                         self.metadata("rules")["plugin_config_sha256"])
-        self.assertNotEqual(options["hold"]["plugin_config_sha256"],
-                            options["rules"]["plugin_config_sha256"])
+        self.assertEqual(options["hold"]["plugin_config_sha256"],
+                         self.metadata("hold")["plugin_config_sha256"])
 
     def test_scan_sampling_reaches_controller_arms_only(self):
         """Host log schema 4 (2026-11-29): RL_SCAN_SAMPLE_STRIDE goes to the
         controller arms' db_bench with the plugin, into their fingerprint
         (scanstride<N>) and metadata; a native never samples.
         Off by default: no flag and stride 0 everywhere."""
-        for arm in ("native", "hold", "rules"):
+        for arm in ("native", "hold"):
             self.assertNotIn("rl_scan_sample_stride",
                              (self.cell / arm / "command.txt").read_text())
             self.assertEqual(self.metadata(arm)["rl_scan_sample_stride"], "0")
@@ -719,14 +705,6 @@ class ControllerArmsTest(unittest.TestCase):
                 self.assertEqual(options["scan_sample_stride"], stride, arm)
                 self.assertEqual(meta["rl_scan_sample_stride"], str(stride or 0), arm)
                 self.assertEqual("--rl_scan_sample_stride=16" in command, stride is not None, arm)
-
-    def test_a_failed_plugin_check_stops_the_matrix(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            ran = run03_plugin(Path(tmp), EXPERIMENT_ARMS="rules",
-                               PLUGIN_PLACEHOLDERS="1", STUB_PLUGIN_MASKED="1")
-            self.assertEqual(ran.returncode, 8, ran.stderr)
-            arm = Path(tmp) / "results" / "1M" / "T2" / "rules"
-            self.assertTrue((arm / "FAILED_PLUGIN_CHECK").exists())
 
     def test_level_reads_reach_the_hold_arm_and_stay_out_of_the_fingerprint(self):
         """LEVEL_READS=1: the hold arm's config carries level_reads 1 and its
@@ -782,8 +760,8 @@ class ControllerArmsTest(unittest.TestCase):
         cases = [
             ({}, "lacks: m_min (D-18 action bounds)"),
             # A hold-only matrix may take placeholders at full length (D-31's
-            # step runs; tests/test_step_chain.py); another arm may not.
-            ({"EXPERIMENT_ARMS": "rules", "PLUGIN_PLACEHOLDERS": "1",
+            # step runs); another arm may not.
+            ({"EXPERIMENT_ARMS": "turn_vdn", "PLUGIN_PLACEHOLDERS": "1",
               "WORKLOAD_SIZES_M": "29", "LOAD_PERCENT": "10"},
              "preflight's smoke runs only"),
             ({"PLUGIN_PLACEHOLDERS": "yes"}, "must be 0 or 1"),
@@ -840,7 +818,7 @@ PY""")
 
 @unittest.skipUnless(venv_has_torch(), "the turn trainer needs the venv's torch")
 class TurnArmsTest(unittest.TestCase):
-    """03's turn arms with the stub: each composes its config from the turn
+    """03's turn_vdn arm with the stub: it composes its config from the turn
     settings, runs the turn trainer beside db_bench and stops it after the
     plugin's stop line, and is checked by 28 in mode turn."""
 
@@ -848,18 +826,18 @@ class TurnArmsTest(unittest.TestCase):
         from tests.test_plugin_config import PRICES6
         prices = Path(tmp) / "prices6.json"
         prices.write_text(json.dumps(PRICES6))
-        return run03_plugin(Path(tmp), stub=TURN_STUB, EXPERIMENT_ARMS="turn turn_vdn",
+        return run03_plugin(Path(tmp), stub=TURN_STUB, EXPERIMENT_ARMS="turn_vdn",
                             PLUGIN_PLACEHOLDERS="1", DIAGNOSTIC_RUN="1",
                             CONTROLLER_QBAR_STANDIN="50000",
                             PRICES_FILE=str(prices), PYTHON_VENV=str(VENV),
                             LEARNER_STOP_TIMEOUT_SECONDS="60", **overrides)
 
-    def test_both_turn_arms_run_their_trainer_and_pass_the_check(self):
+    def test_the_turn_arm_runs_its_trainer_and_passes_the_check(self):
         with tempfile.TemporaryDirectory() as tmp:
             ran = self.run_turn(tmp)
             self.assertEqual(ran.returncode, 0, ran.stderr[-3000:])
             cell = Path(tmp) / "results" / "1M" / "T2"
-            for arm, arch in (("turn", "factored"), ("turn_vdn", "vdn")):
+            for arm, arch in (("turn_vdn", "vdn"),):
                 config = json.loads((cell / arm / "plugin_config.json").read_text())
                 self.assertEqual((config["mode"], config["turn_arch"]), ("turn", arch))
                 self.assertEqual(config["weights_path"], str(cell / arm / "weights.bin"))
@@ -877,14 +855,14 @@ class TurnArmsTest(unittest.TestCase):
                 self.assertEqual(summary["why"], "plugin stop")
 
     def test_decay_off_reaches_the_plugin_and_a_bad_flag_is_refused(self):
-        """DECAY=0: the turn arms' configs carry
+        """DECAY=0: the turn_vdn arm's config carries
         turn_decay 0 and the run records it; anything but 0 or 1 is refused
         before any run."""
         with tempfile.TemporaryDirectory() as tmp:
             ran = self.run_turn(tmp, DECAY="0")
             self.assertEqual(ran.returncode, 0, ran.stderr[-3000:])
             cell = Path(tmp) / "results" / "1M" / "T2"
-            for arm in ("turn", "turn_vdn"):
+            for arm in ("turn_vdn",):
                 config = json.loads((cell / arm / "plugin_config.json").read_text())
                 self.assertEqual(config["turn_decay"], 0)
                 meta = (cell / arm / "metadata.env").read_text().splitlines()
@@ -895,17 +873,17 @@ class TurnArmsTest(unittest.TestCase):
             ran = self.run_turn(tmp, DECAY="2")
             self.assertEqual(ran.returncode, 1, ran.stderr[-3000:])
             self.assertIn("DECAY must be 0 or 1", ran.stderr)
-            self.assertFalse((Path(tmp) / "results" / "1M" / "T2" / "turn").exists())
+            self.assertFalse((Path(tmp) / "results" / "1M" / "T2" / "turn_vdn").exists())
 
     def test_the_l0_prior_reaches_the_plugin_and_a_bad_flag_is_refused(self):
-        """PRIOR=1: the turn arms' configs carry turn_prior 1 and the run
+        """PRIOR=1: the turn_vdn arm's config carries turn_prior 1 and the run
         records it (0 by default, above); anything but 0 or 1 is refused
         before any run."""
         with tempfile.TemporaryDirectory() as tmp:
             ran = self.run_turn(tmp, PRIOR="1")
             self.assertEqual(ran.returncode, 0, ran.stderr[-3000:])
             cell = Path(tmp) / "results" / "1M" / "T2"
-            for arm in ("turn", "turn_vdn"):
+            for arm in ("turn_vdn",):
                 config = json.loads((cell / arm / "plugin_config.json").read_text())
                 self.assertEqual(config["turn_prior"], 1)
                 meta = (cell / arm / "metadata.env").read_text().splitlines()
@@ -916,18 +894,18 @@ class TurnArmsTest(unittest.TestCase):
             ran = self.run_turn(tmp, PRIOR="2")
             self.assertEqual(ran.returncode, 1, ran.stderr[-3000:])
             self.assertIn("PRIOR must be 0 or 1", ran.stderr)
-            self.assertFalse((Path(tmp) / "results" / "1M" / "T2" / "turn").exists())
+            self.assertFalse((Path(tmp) / "results" / "1M" / "T2" / "turn_vdn").exists())
 
     def test_the_l0_bill_and_compact_floor_reach_the_plugin_and_bad_flags_are_refused(self):
         """L0_BILL=1 (with an L0-only turn settings file) and COMPACT_FLOOR=1:
-        the turn arms' configs carry turn_l0_bill 1 and turn_compact_floor 1,
+        the turn_vdn arm's config carries turn_l0_bill 1 and turn_compact_floor 1,
         the run records both, and the trainer takes the bill (0 by default);
         L0_BILL=1 with the shipped five acting levels, or a flag other than 0
         or 1, is refused before any run."""
         with tempfile.TemporaryDirectory() as tmp:
             ran = self.run_turn(tmp)
             self.assertEqual(ran.returncode, 0, ran.stderr[-3000:])
-            for arm in ("turn", "turn_vdn"):
+            for arm in ("turn_vdn",):
                 arm_dir = Path(tmp) / "results" / "1M" / "T2" / arm
                 config = json.loads((arm_dir / "plugin_config.json").read_text())
                 self.assertEqual((config["turn_l0_bill"], config["turn_compact_floor"]), (0, 0))
@@ -942,7 +920,7 @@ class TurnArmsTest(unittest.TestCase):
             ran = self.run_turn(tmp, L0_BILL="1", COMPACT_FLOOR="1",
                                 TURN_SETTINGS_FILE=str(settings))
             self.assertEqual(ran.returncode, 0, ran.stderr[-3000:])
-            for arm in ("turn", "turn_vdn"):
+            for arm in ("turn_vdn",):
                 arm_dir = Path(tmp) / "results" / "1M" / "T2" / arm
                 config = json.loads((arm_dir / "plugin_config.json").read_text())
                 self.assertEqual((config["turn_l0_bill"], config["turn_compact_floor"],
@@ -965,10 +943,10 @@ class TurnArmsTest(unittest.TestCase):
                     ran = self.run_turn(tmp, **overrides)
                     self.assertEqual(ran.returncode, 1, ran.stderr[-3000:])
                     self.assertIn(message, ran.stderr)
-                    self.assertFalse((Path(tmp) / "results" / "1M" / "T2" / "turn").exists())
+                    self.assertFalse((Path(tmp) / "results" / "1M" / "T2" / "turn_vdn").exists())
 
     def test_level_reads_reach_the_turn_arms(self):
-        """LEVEL_READS=1: the turn arms' configs carry level_reads 1 and no
+        """LEVEL_READS=1: the turn_vdn arm's config carries level_reads 1 and no
         window (the turn is it), the run records it, 28 judges the turn
         lines' blocks against the host log, the trainer runs as before, and
         the fingerprint is the run's without it; with L0_BILL=1 too, the
@@ -983,7 +961,7 @@ class TurnArmsTest(unittest.TestCase):
                 settings.write_text(json.dumps(shipped))
                 ran = self.run_turn(tmp, TURN_SETTINGS_FILE=str(settings), **flags)
                 self.assertEqual(ran.returncode, 0, ran.stderr[-3000:])
-                for arm in ("turn", "turn_vdn"):
+                for arm in ("turn_vdn",):
                     arm_dir = Path(tmp) / "results" / "1M" / "T2" / arm
                     config = json.loads((arm_dir / "plugin_config.json").read_text())
                     self.assertEqual(config["level_reads"], int(flags["LEVEL_READS"]))
@@ -999,7 +977,7 @@ class TurnArmsTest(unittest.TestCase):
                     summary = json.loads((arm_dir / "turn_trainer_summary.json").read_text())
                     self.assertEqual((summary["why"], summary["lines"]), ("plugin stop", 2))
                     meta[(arm, tuple(flags.items()))] = lines
-        for arm in ("turn", "turn_vdn"):
+        for arm in ("turn_vdn",):
             self.assertEqual(meta[(arm, (("LEVEL_READS", "0"),))]["experiment_fingerprint"],
                              meta[(arm, (("LEVEL_READS", "1"),))]["experiment_fingerprint"])
 
@@ -1007,7 +985,7 @@ class TurnArmsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ran = self.run_turn(tmp, STUB_PLUGIN_MASKED="1")
             self.assertEqual(ran.returncode, 8, ran.stderr[-3000:])
-            report = json.loads((Path(tmp) / "results" / "1M" / "T2" / "turn" /
+            report = json.loads((Path(tmp) / "results" / "1M" / "T2" / "turn_vdn" /
                                  "plugin_check.json").read_text())
             self.assertIn("turn", report["failed_checks"])
 

@@ -7,8 +7,7 @@ value, so no value is chosen when an arm starts.
                          epsilon phi_min alpha kappa_d kappa_a
                          setoptions_min_interval_ms
   Gate N3 settings       CONTROLLER_RULES_FILE: b_max (the prior's clip,
-                         H §7), and for a rules arm "rules" and the
-                         threshold of each rule switched on
+                         H §7)
   the contract (D-13)    beta_w beta_r beta_s of the objective mode at the
                          headline beta* (or, in a diagnostic run only, at
                          --beta-star, one of the beta* the contract
@@ -16,16 +15,13 @@ value, so no value is chosen when an arm starts.
   prices (18, D-15)      c_w c_f c_blk c_sk c_open (D-21: the controller
                          prices each level's reopens at stage 18's c_open)
   D-16                   config/admission_test.json: k
-  cost model 2 (D-23)    the learner arms only (prior, learned, turn): from a
-                         schema-6 prices file (stage 30; cost_model_v2's
-                         load_prices), c_cr c_job_<kind> c_st c_ib c_mt
-                         c_get0 c_sc0 c_put p_dev lambda n_win and every
-                         kappa_b_<type> and kappa_j_<type>_<kind>; hold and
-                         rules arms run under cost model 1
-  learner settings       LEARNER_SETTINGS_FILE (D-24 §2, exploratory):
-                         explore, push_interval_ms, weights_required; the
-                         seed and the weights path come from the arm
-  turn settings          the turn arms (turn, turn_vdn; controller/turn.h):
+  cost model 2 (D-23)    the turn_vdn arm only: from a schema-6 prices file
+                         (stage 30; cost_model_v2's load_prices), c_cr
+                         c_job_<kind> c_st c_ib c_mt c_get0 c_sc0 c_put p_dev
+                         lambda n_win and every kappa_b_<type> and
+                         kappa_j_<type>_<kind>; the hold arm runs under cost
+                         model 1
+  turn settings          the turn_vdn arm (controller/turn.h):
                          TURN_SETTINGS_FILE's "plugin" part, every turn_*
                          key but turn_arch (the arm's), push_interval_ms and
                          weights_required; no explore
@@ -71,14 +67,11 @@ from pathlib import Path
 
 import research_objective
 
-PLUGIN_MODES = {"hold": "hold-only", "rules": "rules", "prior": "prior-only",
-                "learned": "learned", "learned2": "learned2", "turn": "turn",
-                "turn_vdn": "turn"}
-LEARNER_ARMS = ("prior", "learned", "learned2", "turn", "turn_vdn")
-# The turn arms (controller/turn.h): one plugin mode, the arm picks the
-# value function; every other turn key comes from the "plugin" part of the
-# turn settings (config/turn_settings.json), with the weights keys.
-TURN_ARMS = {"turn": "factored", "turn_vdn": "vdn"}
+PLUGIN_MODES = {"hold": "hold-only", "turn_vdn": "turn"}
+# The turn arm (controller/turn.h): the plugin's turn mode with one agent per
+# level (turn_arch vdn); every other turn key comes from the "plugin" part of
+# the turn settings (config/turn_settings.json), with the weights keys.
+TURN_ARMS = {"turn_vdn": "vdn"}
 TURN_KEYS = ("turn_ops", "turn_acting", "turn_kappa", "turn_margin",
              "turn_sigma_max", "turn_glide_share", "turn_forecast_turns",
              "turn_guard_owed_bytes", "turn_guard_l0_flushes",
@@ -109,50 +102,23 @@ TURN_OPTIONAL_KEYS = ("turn_periods", "turn_slow_explore_decisions")
 # move never stepped scores hold's value; only the VDN arm (turn_vdn).
 TURN_OPTIONAL_FLAGS = ("turn_compact_step", "turn_guard_added", "turn_l0_explore_own",
                        "turn_deep_explore_trained", "turn_hold_ref")
-# learned2's own keys (controller/learned2.h; owner, 2026-11-05), from the
-# "plugin" part of its settings file (config/learner2_settings.json).
-LEARNED2_KEYS = ("window_ops", "ensemble", "vote_share", "settle_turnovers",
-                 "measure_turnovers", "min_decision_ops")
-# Its noise fix's keys (controller/config.h; owner, 2026-11-05 "merge cycle
-# aligned windows") and its input set (f2_inputs, from the
-# input study): optional, passed on only when the settings hold them
-# (absent: fixed windows, no minimum effect, no trials, level agents live,
-# the 12 inputs).
-LEARNED2_OPTIONAL_KEYS = ("window_cycles", "window_min_ops", "min_effect",
-                          "deep_frozen", "k_trials", "trial_block_ops",
-                          "trial_min_blocks", "trial_max_blocks",
-                          "trial_rest_ops", "trial_recent", "f2_inputs")
-LEARNER_KEYS = ("explore", "push_interval_ms", "weights_required")
 # The device prices controller/config.cc reads, c_open among them since
 # PREREGISTRATION D-21 (resolving D-20 §2g): measured by stage 18, never a
 # default; only the preflight's smoke runs fill a missing one.
 PLUGIN_PRICES = ("c_w", "c_f", "c_blk", "c_sk", "c_open")
 BOUND_KEYS = ("m_min", "m_max", "k0_min", "k0_cap", "epsilon", "phi_min",
               "alpha", "kappa_d", "kappa_a", "setoptions_min_interval_ms")
-# controller/config.cc's rule names and the threshold each one needs.
-RULE_THRESHOLDS = {
-    "k0_tracking": None,
-    "l0_early": "rule_l0_early_read_ratio",
-    "yield_slot": None,
-    "garbage_hold": "rule_garbage_drop",
-    "neighbour_release": "rule_release_fill",
-}
 # Smoke values only, never measured arms. Bounds are D-18's option A, k0_cap
-# its rule at the default base (16 MiB) and write buffer (2 MiB), q-bar and
-# the device prices are round numbers of the right order, and every rule is
-# on with thresholds that let each fire. The SetOptions cap must stay below
-# the fastest level's control interval or ACT-3 fails by design. On the
-# 2026-10-02 rules smoke L0 decided every 30-64 ms at 2.5 decisions per flush;
-# once per flush (G-iv as amended that day) its interval is about 2.5 times
-# that, and 10 ms leaves a wide margin.
+# its rule at the default base (16 MiB) and write buffer (2 MiB), and q-bar
+# and the device prices are round numbers of the right order. The SetOptions
+# cap must stay below the fastest level's control interval or ACT-3 fails by
+# design; 10 ms leaves a wide margin.
 PLACEHOLDERS = {
     "m_min": 0.5, "m_max": 2.0, "k0_min": 2, "k0_cap": 8, "epsilon": 0.1,
     "phi_min": 0.55, "alpha": 1.5, "kappa_d": 0.25, "kappa_a": 1.0,
     "setoptions_min_interval_ms": 10, "b_max": 1.0, "q_bar": 50000.0,
     "c_w": 1e-14, "c_f": 1e-12, "c_blk": 1e-11, "c_sk": 1e-11, "c_open": 1e-10,
-    "rules": ",".join(RULE_THRESHOLDS), "rule_l0_early_read_ratio": 1.0,
-    "rule_garbage_drop": 0.1, "rule_release_fill": 0.5,
-    "explore": 0.1, "push_interval_ms": 1000, "weights_required": 0,
+    "push_interval_ms": 1000, "weights_required": 0,
     "seed": 1,
 }
 
@@ -200,9 +166,9 @@ def compose(arm: str, objective_mode: str, family: str, *, bounds: dict,
             level_reads_ops: int | None = None) -> tuple[dict, list[str]]:
     """The config, and the keys filled from PLACEHOLDERS (only when asked;
     otherwise a missing value raises ValueError naming every one).
-    Provisional prices only for a diagnostic run (D-22 j). A learner arm
-    needs a schema-6 prices file (cost model 2), the learner settings, and,
-    for learned, the weights path; its seed is the arm's. beta_star other
+    Provisional prices only for a diagnostic run (D-22 j). The turn_vdn
+    arm needs a schema-6 prices file (cost model 2), the turn settings and
+    the weights path; its seed is the arm's. beta_star other
     than the headline only for a diagnostic run, and only one the contract
     reports (so that 04 scores the run at the beta* it ran under). A
     scheduled change (apply_at_op with apply_m, optionally apply_k0: the
@@ -273,7 +239,7 @@ def compose(arm: str, objective_mode: str, family: str, *, bounds: dict,
     config: dict = {"mode": PLUGIN_MODES[arm],
                     "decision_log": decision_log,
                     "transition_log": transition_log,
-                    "cost_model": 2 if arm in LEARNER_ARMS else 1,
+                    "cost_model": 2 if arm in TURN_ARMS else 1,
                     "level_reads": level_reads}
     if windowed:
         config["level_reads_ops"] = level_reads_ops
@@ -290,17 +256,6 @@ def compose(arm: str, objective_mode: str, family: str, *, bounds: dict,
         config["k0_cap"] = hold_k0_cap
         missing = [m for m in missing if not m.startswith("k0_cap ")]
     config["b_max"] = _value(settings, "b_max", "Gate N3 settings", missing)
-    if arm == "rules":
-        rules = _value(settings, "rules", "Gate N3 settings", missing)
-        if rules is not None:
-            config["rules"] = rules
-            for rule in str(rules).split(","):
-                if rule not in RULE_THRESHOLDS:
-                    raise ValueError(f"unknown rule {rule!r} in \"rules\"")
-                threshold = RULE_THRESHOLDS[rule]
-                if threshold:
-                    config[threshold] = _value(settings, threshold,
-                                               "Gate N3 settings", missing)
 
     headline = contract["objective"]["headline_beta_star"]
     if beta_star is not None and float(beta_star) != float(headline):
@@ -340,7 +295,7 @@ def compose(arm: str, objective_mode: str, family: str, *, bounds: dict,
             prices, contract, provisional_ok=diagnostic or placeholders)
         config.update({key: checked[key] for key in (*PLUGIN_PRICES, "c_s")})
     config["k"] = admission["k"]
-    if arm in LEARNER_ARMS:
+    if arm in TURN_ARMS:
         if prices is None:
             raise ValueError(f"the {arm} arm needs a schema-6 prices file "
                              "(cost model 2, stage 30)")
@@ -349,76 +304,59 @@ def compose(arm: str, objective_mode: str, family: str, *, bounds: dict,
                              f"schema 6, not {prices.get('schema')!r}")
         config.update(cost_model_2_keys(prices))
         learner = learner or {}
-        # The turn arms explore at their own rate (turn_explore_*).
-        if arm not in TURN_ARMS:
-            config["explore"] = _value(learner, "explore", "learner settings",
-                                       missing)
         if seed is None:
             missing.append("seed (the arm's)")
         config["seed"] = seed
-        if arm in ("learned", "learned2", *TURN_ARMS):
-            if not weights_path:
-                missing.append("weights_path (the arm's)")
-            config["weights_path"] = weights_path
-            for key in ("push_interval_ms", "weights_required"):
-                config[key] = _value(learner, key, "learner settings", missing)
-        if arm == "learned2":
-            for key in LEARNED2_KEYS:
-                config[key] = _value(learner, key, "learner2 settings", missing)
-            for key in LEARNED2_OPTIONAL_KEYS:
-                if learner.get(key) is not None:
-                    config[key] = learner[key]
-        if arm in TURN_ARMS:
-            config["turn_arch"] = TURN_ARMS[arm]
-            for key in TURN_KEYS:
-                config[key] = _value(learner, key, "turn settings", missing)
-            clock = [key for key in TURN_OPTIONAL_KEYS if (learner or {}).get(key) is not None]
-            if clock and len(clock) != len(TURN_OPTIONAL_KEYS):
-                raise ValueError("the turn settings need both or neither of "
-                                 f"{', '.join(TURN_OPTIONAL_KEYS)}; got {', '.join(clock)}")
-            for key in clock:
-                config[key] = learner[key]
-            for key in TURN_OPTIONAL_FLAGS:
-                flag = (learner or {}).get(key)
-                if flag is None:
-                    continue
-                if isinstance(flag, bool) or flag not in (0, 1):
-                    raise ValueError(f"the turn settings' {key} must be 0 or 1, got {flag!r}")
-                config[key] = int(flag)
-            if config.get("turn_l0_explore_own") == 1 and config.get("turn_acting") == 1:
-                raise ValueError("turn_l0_explore_own 1 (L0's own exploration) needs "
-                                 "turn_acting >= 2: with L0 alone there is no deep draw")
-            if config.get("turn_deep_explore_trained") == 1 and (
-                    config.get("turn_acting") == 1 or config["turn_arch"] != "vdn"):
-                raise ValueError("turn_deep_explore_trained 1 (no random tries for an untrained "
-                                 "deep level) needs turn_acting >= 2 and the turn_vdn arm: "
-                                 "only it has a net per level")
-            if config.get("turn_hold_ref") == 1 and config["turn_arch"] != "vdn":
-                raise ValueError("turn_hold_ref 1 (moves scored against hold) needs the "
-                                 "turn_vdn arm: only its outputs are per-level values")
-            if clock and decay != 0:
-                raise ValueError("turn_periods (the level clock) needs decay 0: "
-                                 "a held level keeps its setting")
-            if decay is None:
-                missing.append("turn_decay (the arm's DECAY: 1 or 0)")
-            config["turn_decay"] = decay
-            config["turn_prior"] = prior
-            config["turn_l0_bill"] = l0_bill
-            config["turn_compact_floor"] = compact_floor
-            # The L0 bill is L0's alone: deeper levels' bills are not built.
-            if l0_bill == 1 and config.get("turn_acting") is not None \
-                    and config["turn_acting"] != 1:
-                raise ValueError("l0_bill 1 (the L0 bill) needs turn_acting "
-                                 f"1 (L0 alone); the turn settings have "
-                                 f"{config['turn_acting']!r}")
+        if not weights_path:
+            missing.append("weights_path (the arm's)")
+        config["weights_path"] = weights_path
+        for key in ("push_interval_ms", "weights_required"):
+            config[key] = _value(learner, key, "turn settings", missing)
+        config["turn_arch"] = TURN_ARMS[arm]
+        for key in TURN_KEYS:
+            config[key] = _value(learner, key, "turn settings", missing)
+        clock = [key for key in TURN_OPTIONAL_KEYS if (learner or {}).get(key) is not None]
+        if clock and len(clock) != len(TURN_OPTIONAL_KEYS):
+            raise ValueError("the turn settings need both or neither of "
+                             f"{', '.join(TURN_OPTIONAL_KEYS)}; got {', '.join(clock)}")
+        for key in clock:
+            config[key] = learner[key]
+        for key in TURN_OPTIONAL_FLAGS:
+            flag = (learner or {}).get(key)
+            if flag is None:
+                continue
+            if isinstance(flag, bool) or flag not in (0, 1):
+                raise ValueError(f"the turn settings' {key} must be 0 or 1, got {flag!r}")
+            config[key] = int(flag)
+        if config.get("turn_l0_explore_own") == 1 and config.get("turn_acting") == 1:
+            raise ValueError("turn_l0_explore_own 1 (L0's own exploration) needs "
+                             "turn_acting >= 2: with L0 alone there is no deep draw")
+        if config.get("turn_deep_explore_trained") == 1 and (
+                config.get("turn_acting") == 1 or config["turn_arch"] != "vdn"):
+            raise ValueError("turn_deep_explore_trained 1 (no random tries for an untrained "
+                             "deep level) needs turn_acting >= 2 and the turn_vdn arm: "
+                             "only it has a net per level")
+        if config.get("turn_hold_ref") == 1 and config["turn_arch"] != "vdn":
+            raise ValueError("turn_hold_ref 1 (moves scored against hold) needs the "
+                             "turn_vdn arm: only its outputs are per-level values")
+        if clock and decay != 0:
+            raise ValueError("turn_periods (the level clock) needs decay 0: "
+                             "a held level keeps its setting")
+        if decay is None:
+            missing.append("turn_decay (the arm's DECAY: 1 or 0)")
+        config["turn_decay"] = decay
+        config["turn_prior"] = prior
+        config["turn_l0_bill"] = l0_bill
+        config["turn_compact_floor"] = compact_floor
+        # The L0 bill is L0's alone: deeper levels' bills are not built.
+        if l0_bill == 1 and config.get("turn_acting") is not None \
+                and config["turn_acting"] != 1:
+            raise ValueError("l0_bill 1 (the L0 bill) needs turn_acting "
+                             f"1 (L0 alone); the turn settings have "
+                             f"{config['turn_acting']!r}")
 
     filled: list[str] = []
     if missing and placeholders:
-        if arm == "rules" and "rules" not in config:
-            # Every rule on, so every threshold is needed.
-            config["rules"] = None
-            for threshold in filter(None, RULE_THRESHOLDS.values()):
-                config.setdefault(threshold, None)
         for key, value in list(config.items()):
             if value is None:
                 if key not in PLACEHOLDERS:
@@ -431,7 +369,7 @@ def compose(arm: str, objective_mode: str, family: str, *, bounds: dict,
                          "; ".join(missing))
     config.update(schedule)
     for key, value in config.items():
-        if key.endswith("_log") or key in ("mode", "rules", "weights_path",
+        if key.endswith("_log") or key in ("mode", "weights_path",
                                            "apply_m", "apply_schedule",
                                            *TURN_STRING_KEYS):
             if key in TURN_STRING_KEYS and not isinstance(value, str):
@@ -509,13 +447,9 @@ def scheduled_change(arm: str, diagnostic: bool, apply_at_op: int | None,
     return out
 
 
-def learner_values(settings: dict, phase: str) -> dict:
-    """The plugin's learner keys: "plugin", with "evaluation" over it for a
-    frozen arm."""
-    values = dict(settings.get("plugin") or {})
-    if phase == "evaluation":
-        values.update(settings.get("evaluation") or {})
-    return values
+def learner_values(settings: dict) -> dict:
+    """The plugin's turn keys: the turn settings' "plugin" part."""
+    return dict(settings.get("plugin") or {})
 
 
 def _load(path: Path | None, what: str) -> dict:
@@ -548,10 +482,10 @@ def main() -> int:
                         help="a run marked diagnostic: provisional prices "
                              "are accepted (D-22 j)")
     parser.add_argument("--learner-settings", type=Path,
-                        help="the learner arms' settings (explore, "
-                             "push_interval_ms, weights_required)")
-    parser.add_argument("--weights-path", help="the learned arm's weights file")
-    parser.add_argument("--seed", type=int, help="the learner arms' seed")
+                        help="the turn_vdn arm's turn settings (its \"plugin\" "
+                             "part: turn_*, push_interval_ms, weights_required)")
+    parser.add_argument("--weights-path", help="the turn_vdn arm's weights file")
+    parser.add_argument("--seed", type=int, help="the turn_vdn arm's seed")
     parser.add_argument("--beta-star", type=float,
                         help="the priority modes' beta* (default the "
                              "contract's headline); another reported beta* "
@@ -598,10 +532,6 @@ def main() -> int:
                         help="the hold arm with --level-reads 1, required "
                              "there: its window in operations (03's "
                              "LEVEL_READS_OPS)")
-    parser.add_argument("--learner-phase", choices=("training", "evaluation"),
-                        default="training",
-                        help="evaluation: the settings file's \"evaluation\" "
-                             "values over its \"plugin\" ones (a frozen arm)")
     args = parser.parse_args()
     try:
         learner_file = _load(args.learner_settings, "learner settings")
@@ -617,7 +547,7 @@ def main() -> int:
             decision_log=args.decision_log,
             transition_log=args.transition_log,
             placeholders=args.placeholders, diagnostic=args.diagnostic,
-            learner=learner_values(learner_file, args.learner_phase),
+            learner=learner_values(learner_file),
             weights_path=args.weights_path, seed=args.seed,
             beta_star=args.beta_star, q_bar_standin=args.q_bar_standin,
             apply_at_op=args.apply_at_op, apply_m=args.apply_m,

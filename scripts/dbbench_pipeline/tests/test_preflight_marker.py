@@ -39,7 +39,7 @@ class MarkerTest(unittest.TestCase):
     def write(self, passed=(1, 2, 3, 4, 5, 6), skipped=None):
         pm.write_marker(self.marker, self.hashes(), set(passed), skipped or {})
 
-    def problems(self, arms="regular"):
+    def problems(self, arms="native"):
         return pm.problems(pm.read_marker(self.marker), self.hashes(),
                            pm.required_steps(arms.split()))
 
@@ -106,23 +106,26 @@ class MarkerTest(unittest.TestCase):
         self.assertIn("db_bench_sha256", self.problems()[0])
 
     def test_required_steps_by_arm(self):
-        self.assertEqual(pm.required_steps(["regular", "native",
-                                            "static:uniform1"]), {1, 2, 3, 4})
-        self.assertEqual(pm.required_steps(["native", "rules"]),
+        self.assertEqual(pm.required_steps(["native", "static:uniform1"]),
+                         {1, 2, 3, 4})
+        self.assertEqual(pm.required_steps(["native", "hold"]),
                          {1, 2, 3, 4, 5})
-        self.assertEqual(pm.required_steps(["hold"]), {1, 2, 3, 4, 5})
-        self.assertEqual(pm.required_steps(["learned"]),
+        self.assertEqual(pm.required_steps(["turn_vdn"]), {1, 2, 3, 4, 5})
+        # A suite workload or a tree adds the suite step.
+        self.assertEqual(pm.required_steps(["native"], suite=True),
+                         {1, 2, 3, 4, 6})
+        self.assertEqual(pm.required_steps(["turn_vdn"], suite=True),
                          {1, 2, 3, 4, 5, 6})
-        # Old or unknown arms get the strictest set.
-        self.assertEqual(pm.required_steps(["oracle"]), {1, 2, 3, 4, 5, 6})
+        # Unknown arms get the controller step.
+        self.assertEqual(pm.required_steps(["oracle"]), {1, 2, 3, 4, 5})
 
     def test_skipped_step_refuses_a_run_that_needs_it(self):
         self.write(passed=(1, 2, 3, 4), skipped={5: "no plugin",
                                                  6: "no plugin"})
         self.assertEqual(self.problems("native static:uniform1"), [])
-        problems = self.problems("native learned")
+        problems = self.problems("native turn_vdn")
         self.assertEqual(len(problems), 1)
-        self.assertIn("[5, 6]", problems[0])
+        self.assertIn("[5]", problems[0])
 
     def test_missing_marker_is_refused(self):
         self.assertIn("no preflight marker",

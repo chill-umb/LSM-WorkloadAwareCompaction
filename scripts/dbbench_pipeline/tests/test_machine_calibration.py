@@ -670,7 +670,7 @@ class OncePerMachineShellTest(unittest.TestCase):
         self.assertEqual(seal(d, self.db).returncode, 0)
         cal_id = status(d, self.db).stdout.splitlines()[-1].split("=")[1]
         done = self.sh("36_rl_batch.sh", pipeline=pipe, cwd=repo, RL_WORKLOADS="W1 W3",
-                       RL_MODES="read write", RL_T="3", RL_ARMS="turn", NVME=str(self.db),
+                       RL_MODES="read write", RL_T="3", RL_ARMS="turn_vdn", NVME=str(self.db),
                        MACHINE_CAL_DIR=str(d), PYTHON_VENV=str(self.root / "venv"),
                        ALLOW_ROOT_DISK="1", MIN_FREE_GB="0", DBBENCH_CPUS="")
         self.assertEqual(done.returncode, 0, done.stdout[-2000:] + done.stderr[-2000:])
@@ -752,8 +752,8 @@ class FitToSealSandboxTest(unittest.TestCase):
             summary(base / "db" / f"machinecal-read-W{i}" / "graphs" / "summary.csv",
                     [native(rate, result_directory=str(base / "db" / f"arm-W{i}"))])
         smoke = repo / "build-dbbench" / "preflight" / "turn_smoke" / "results" / "2M" / "T2"
-        result, report = turn_result(smoke / "turn", [100, 300])
-        shutil.copy(report, repo / "build-dbbench" / "preflight" / "turn_smoke_turn_report.json")
+        result, report = turn_result(smoke / "turn_vdn", [100, 300])
+        shutil.copy(report, repo / "build-dbbench" / "preflight" / "turn_smoke_turn_vdn_report.json")
         self.env = {k: v for k, v in os.environ.items()
                     if not k.startswith(("CAL_", "PRICE", "DBBENCH_", "PREFLIGHT_"))}
         self.env.update(DBBENCH_CPUS="", CONTROLLER_CPUS="", PYTHON_VENV=str(base / "venv"),
