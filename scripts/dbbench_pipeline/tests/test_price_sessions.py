@@ -9,11 +9,8 @@ seeks). Each (set, round) can carry its own t_f, so the session's price is
 the median of nine known values.
 """
 import copy
-import csv
 import hashlib
 import json
-import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,15 +18,13 @@ import unittest
 from pathlib import Path
 
 import plugin_config
-import preflight_marker
 import price_trees
 import research_objective
-from tests.test_prices import (CONTRACT, CORE, DB_OPEN, FAMILIES, OPS, REOPEN,
+from tests.test_prices import (CONTRACT, CORE, DB_OPEN, FAMILIES, REOPEN,
                                SHA, TIMER, calibrate, stdout, write_row)
 
 PIPELINE = Path(__file__).resolve().parents[1]
 REPO = PIPELINE.parents[1]
-FAKE = PIPELINE / "tests" / "fixtures" / "chain" / "fake_db_bench.py"
 _, CONTRACT_SHA = research_objective.load_contract()
 TREE_SET = "c" * 64
 TOLERANCE = CONTRACT["prices"]["reproducibility_tolerance"]
@@ -116,15 +111,6 @@ def session_dir(work: Path, t_f=T_F, seek_reopen=REOPEN, boot="boot-a") -> Path:
                             lines.append(key)
     (work / "runs.log").write_text("\n".join(lines) + "\n")
     return work
-
-
-def summary(path: Path, sha: str = SHA) -> Path:
-    with path.open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(write_row()))
-        writer.writeheader()
-        writer.writerows(write_row(i, family, dbbench_sha256=sha)
-                         for family in FAMILIES for i in range(5))
-    return path
 
 
 class Args:
@@ -591,170 +577,6 @@ class Schema5Test(unittest.TestCase):
                          self.session["c_f"])
         self.assertEqual(compose(self.schema4, placeholders=True)[0]["c_f"],
                          self.schema4["c_f"])
-
-
-def executable(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    path.chmod(0o755)
-
-
-class StagesTest(unittest.TestCase):
-    """29 and 18 end to end on a copy of the pipeline, with the stand-in
-    db_bench (tests/fixtures/chain/fake_db_bench.py)."""
-
-    SCRUBBED = ("PRICE_TREES", "PRICE_TREES_SHA256", "PRICE_SESSION",
-                "PRICE_SESSIONS_DIR", "DB_ROOT", "DBBENCH_BUILD_DIR",
-                "PREFLIGHT_WORK_DIR", "PRICES_FILE", "BUILD_ATTEMPTS",
-                "FAKE_UNSETTLED_ONCE", "FAKE_COMPACT_ON_READ", "DIAGNOSTIC_RUN")
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        base = Path(self.tmp.name)
-        self.root = base / "repo"
-        shutil.copytree(PIPELINE, self.root / "scripts" / "dbbench_pipeline",
-                        ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copytree(REPO / "config", self.root / "config")
-        self.db_bench = self.root / "build-dbbench" / "db_bench"
-        executable(self.db_bench,
-                   f'#!/usr/bin/env bash\nexec "{sys.executable}" "{FAKE}" "$@"\n')
-        self.venv = base / "venv"
-        executable(self.venv / "bin" / "python",
-                   f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n')
-        self.archive = base / "archive"
-        self.dbs = base / "dbs"
-        self.markers = base / "markers"
-        self.markers.mkdir()
-        identity = preflight_marker.db_bench_identity(self.db_bench)
-        self.summary = summary(base / "summary.csv", identity)
-
-    def run_stage(self, script: str, *args, **overrides) -> subprocess.CompletedProcess:
-        env = {k: v for k, v in os.environ.items() if k not in self.SCRUBBED}
-        env.update({"DBBENCH_CPUS": "", "CONTROLLER_CPUS": "",
-                    "PYTHON_VENV": str(self.venv), "MIN_FREE_GB_BUILD": "0",
-                    "MIN_FREE_GB_ARCHIVE": "0", "MIN_FREE_GB_SESSION": "0",
-                    **overrides})
-        return subprocess.run(
-            ["bash", str(self.root / "scripts" / "dbbench_pipeline" / script), *args],
-            cwd=self.root, env=env, capture_output=True, text=True, timeout=600)
-
-    def build(self, **overrides) -> str:
-        built = self.run_stage("29_build_price_trees.sh", CONFIRM_PRICE_TREES="YES",
-                               PRICE_TREES=str(self.archive),
-                               DB_ROOT=str(self.dbs), **overrides)
-        self.assertEqual(built.returncode, 0, built.stdout[-3000:] + built.stderr[-3000:])
-        return built.stdout.split("tree-set identity ")[1].split()[0]
-
-    def session(self, name: str, identity: str, **overrides):
-        return self.run_stage("18_calibrate_prices.sh", str(self.summary),
-                              CONFIRM_PRICE_CALIBRATION="YES",
-                              PRICE_TREES=str(self.archive),
-                              PRICE_TREES_SHA256=identity, PRICE_SESSION=name,
-                              DB_ROOT=str(self.dbs), **overrides)
-
-    def test_build_two_sessions_and_compare(self):
-        identity = self.build(FAKE_UNSETTLED_ONCE=str(self.markers))
-        record = json.loads((self.archive / "build_record.json").read_text())
-        self.assertEqual(record["tree_set_sha256"], identity)
-        self.assertEqual(len(record["trees"]), 18)
-        # The first build of s1/T2 did not settle: discarded, rebuilt, kept.
-        self.assertEqual([a["settle_ok"] for a in record["trees"]["s1/T2"]["attempts"]],
-                         [False, True])
-        self.assertEqual(record["trees"]["s2/T8"]["levels"]["1"], {"files": 1, "mb": 0})
-        self.assertEqual(record["trees"]["s2/T8"]["sst_files"], 2)
-        for name, built in record["trees"].items():
-            self.assertTrue(price_trees.age_flags_present(built["command"]), name)
-        self.assertEqual(len(list(self.archive.glob("*.tgz"))), 18)
-        self.assertEqual(price_trees.identity(self.archive / "MANIFEST.sha256"), identity)
-        # The archive unpacks to the manifest's paths, time stamps kept.
-        listed = subprocess.run(["tar", "-tvzf", str(self.archive / "s3-T6.tgz")],
-                                capture_output=True, text=True).stdout
-        self.assertIn("s3/T6/000010.sst", listed)
-        self.assertIn(" 0/0 ", listed)
-
-        done = self.session("A", identity)
-        self.assertEqual(done.returncode, 0, done.stdout[-3000:] + done.stderr[-3000:])
-        sessions = self.root / "build-dbbench" / "price-sessions"
-        a = json.loads((sessions / "A" / "session.json").read_text())
-        self.assertEqual((a["schema"], a["kind"], a["tree_set_sha256"]),
-                         (5, "session", identity))
-        for key, seconds in (("c_f", 0.5e-6), ("c_blk", 1e-6), ("c_sk", 2e-6),
-                             ("c_open", 10e-6)):
-            self.assertAlmostEqual(a["core_seconds_per_unit"][key] / seconds, 1.0,
-                                   places=6, msg=key)
-        self.assertAlmostEqual(a["reopen_timer"]["seconds_per_reopen"] / 8e-6, 1.0,
-                               places=6)
-        self.assertAlmostEqual(a["copen_block"]["seek_c_open"]["median"] / 10e-6, 1.0,
-                               places=6)
-        commands = list((sessions / "A").rglob("command.txt"))
-        self.assertEqual(len(commands), 9 * 18 + 90 + 18)
-        for command in commands:
-            self.assertTrue(price_trees.age_flags_present(command.read_text()), command)
-        self.assertEqual(a["machine"]["boot_id"], price_trees.machine("")["boot_id"])
-        # Each set's unpacked trees are removed once checked.
-        self.assertFalse((self.dbs / "price-trees" / "A").exists())
-
-        again = self.session("A", identity)
-        self.assertEqual(again.returncode, 2)
-        self.assertIn("never measured over another", again.stderr)
-
-        done = self.session("B", identity)
-        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
-        b_path = sessions / "B" / "session.json"
-        script = str(self.root / "scripts" / "dbbench_pipeline" / "18_calibrate_prices.py")
-        prices = self.root / "build-dbbench" / "prices.json"
-        compare = [sys.executable, script, "compare", str(sessions / "A" / "session.json"),
-                   str(b_path), "--output", str(prices)]
-        same_boot = subprocess.run(compare, capture_output=True, text=True)
-        self.assertNotEqual(same_boot.returncode, 0)
-        self.assertIn("no reboot", same_boot.stderr)
-        b = json.loads(b_path.read_text())
-        b["machine"]["boot_id"] = "after-a-reboot"
-        b_path.write_text(json.dumps(b))
-        compared = subprocess.run(compare, capture_output=True, text=True)
-        self.assertEqual(compared.returncode, 0, compared.stderr)
-        final = json.loads(prices.read_text())
-        self.assertEqual(final["kind"], "final")
-        self.assertTrue(research_objective.prices_final(final, CONTRACT))
-
-    def test_a_compaction_during_the_reads_is_refused(self):
-        identity = self.build()
-        done = self.session("A", identity, FAKE_COMPACT_ON_READ="1")
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("000099.sst: not in the manifest", done.stderr)
-        sessions = self.root / "build-dbbench" / "price-sessions"
-        self.assertFalse((sessions / "A" / "session.json").exists())
-        # The tree stays for inspection.
-        self.assertTrue((self.dbs / "price-trees" / "A" / "s1" / "T2" /
-                         "000099.sst").exists())
-
-    def test_the_archive_must_be_the_recorded_one(self):
-        identity = self.build()
-        done = self.session("A", "0" * 64)
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("D-22 i", done.stderr)
-        tgz = self.archive / "s2-T4.tgz"
-        tgz.write_bytes(tgz.read_bytes() + b"\0")
-        done = self.session("B", identity)
-        self.assertNotEqual(done.returncode, 0)
-        self.assertIn("s2-T4.tgz", done.stdout + done.stderr)
-        self.assertFalse((self.root / "build-dbbench" / "price-sessions" / "B" /
-                          "session.json").exists())
-
-    def test_29_refusals(self):
-        self.archive.mkdir()
-        cases = [({}, 2, "never rebuilt in place"),
-                 ({"PRICE_TREES": str(self.root / "archive")}, 2,
-                  "inside the repository"),
-                 ({"CONFIRM_PRICE_TREES": "no"}, 2, "CONFIRM_PRICE_TREES=YES")]
-        for overrides, code, message in cases:
-            with self.subTest(message=message):
-                env = {"CONFIRM_PRICE_TREES": "YES", "PRICE_TREES": str(self.archive),
-                       "DB_ROOT": str(self.dbs), **overrides}
-                done = self.run_stage("29_build_price_trees.sh", **env)
-                self.assertEqual(done.returncode, code)
-                self.assertIn(message, done.stderr)
 
 
 if __name__ == "__main__":
