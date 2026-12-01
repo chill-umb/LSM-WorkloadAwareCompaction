@@ -61,8 +61,8 @@ start the plugin would refuse is caught here, not after the batch.
   also compared with it), and any number of `treatment`s. An arm is `native`, `hold`, `turn_vdn` or
   `static:<name>` (give the vector as `env` `STATIC_PROFILE_<name>`).
 - **Settings.** A `turn_vdn` arm's settings are its `base` file, then its `set` edits (dotted keys), then
-  the machine's measured `c_set`. They are written to `~/node_ops/<name>/settings/` and checked to differ
-  from the base in those keys only.
+  the machine's measured `c_set`, then its `unset` keys (a list of dotted keys) removed. They are written
+  to `~/node_ops/<name>/settings/` and checked to differ from the base in those keys only.
 - **Env.** The spec's `env` goes to every run (`run_experiment.sh` flags); an arm's `env` overrides it.
 - **Checks.** `checks` run after each of the arm's runs, `smoke_checks` after its smoke run. Placeholders:
   `{run}` the run folder, `{kit}` the spec's folder, `{py}` the venv's Python, `{prices}` the machine's

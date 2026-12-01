@@ -98,6 +98,21 @@ class QueueTest(unittest.TestCase):
             self.assertTrue(log.rstrip().endswith("EXIT=QUEUE_INVALID"))
             self.assertNotIn("STUB", log)
 
+    def test_an_unset_key_is_removed_and_a_missing_one_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = json.loads((kit(root, [{"T": 2, "L1": 128, "K": 4}]) / "spec.json").read_text())
+            spec["_dir"] = str(root / "kit")
+            cal = root / "home" / "node_ops" / "machine-cal" / "this-machine"
+            arm = {**spec["arms"][2], "unset": ["trainer.n_step", "plugin"]}
+            settings, problems = RB.settings_for(spec, arm, cal)
+            self.assertEqual(problems, [])
+            self.assertNotIn("n_step", settings["trainer"])
+            self.assertNotIn("plugin", settings)
+            self.assertEqual(settings["trainer"]["gamma"], 0.5)
+            _, problems = RB.settings_for(spec, {**arm, "unset": ["trainer.no_such_key"]}, cal)
+            self.assertEqual(problems, ["f: unset trainer.no_such_key is not in base.json"])
+
     def test_a_missing_q_bar_stops_the_queue(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -8,8 +8,9 @@
                 marker (PREFLIGHT_SHORT_RUN_MAX_M = the batch's operations)
   2 validate    the whole queue before any run: the machine's sealed calibration of every T (prices, q-bar of
                 every workload, c_set), every arm's settings (its base file, the spec's "set" edits, the machine's
-                c_set; written to ~/node_ops/<name>/settings/ and checked to differ from the base in those keys
-                only), every block's start K inside the plugin's [k0_min, k0_cap] (the spec's action bounds) and
+                c_set, the arm's "unset" keys removed; written to ~/node_ops/<name>/settings/ and checked to differ
+                from the base in those keys only), every block's start K inside the plugin's [k0_min, k0_cap] (the
+                spec's action bounds) and
                 on each turn_vdn arm's K ladder, every extra check's script. Any problem: EXIT=QUEUE_INVALID
   3 blocks      in order; a block starts only while minutes elapsed + its estimate <= time_limit_min and the
                 results disk has disk_floor_gb free. A block (lib/run_block.sh): the setting's tree, each
@@ -72,6 +73,17 @@ def set_key(d: dict, dotted: str, value) -> None:
     d[last] = value
 
 
+def del_key(d: dict, dotted: str) -> bool:
+    *path, last = dotted.split(".")
+    try:
+        for p in path:
+            d = d[p]
+        del d[last]
+    except (KeyError, TypeError):
+        return False
+    return True
+
+
 def flat(d: dict, prefix="") -> dict:
     out = {}
     for k, v in d.items():
@@ -83,7 +95,8 @@ def flat(d: dict, prefix="") -> dict:
 
 
 def settings_for(spec: dict, arm: dict, cal: Path, smoke: bool = False) -> tuple[dict, list[str]]:
-    """The arm's turn settings: its base file, the spec's edits (and the smoke's), the machine's c_set."""
+    """The arm's turn settings: its base file, the spec's edits (and the smoke's), the machine's c_set, then the
+    arm's "unset" keys removed."""
     base = json.loads((Path(spec["_dir"]) / arm["base"]).read_text())
     out = json.loads(json.dumps(base))
     edits = dict(arm.get("set", {}))
@@ -93,9 +106,12 @@ def settings_for(spec: dict, arm: dict, cal: Path, smoke: bool = False) -> tuple
     edits["trainer.c_set"] = c_set
     for k, v in edits.items():
         set_key(out, k, v)
+    unset = arm.get("unset", [])
+    problems = [f"{arm['tag']}: unset {k} is not in {arm['base']}" for k in unset if not del_key(out, k)]
     a, b = flat(base), flat(out)
     changed = {k for k in a.keys() | b.keys() if a.get(k) != b.get(k)}
-    problems = [f"{arm['tag']}: settings changed {k} beyond the spec's edits" for k in sorted(changed - set(edits))]
+    stray = {k for k in changed - set(edits) if not any(k == u or k.startswith(u + ".") for u in unset)}
+    problems += [f"{arm['tag']}: settings changed {k} beyond the spec's edits" for k in sorted(stray)]
     return out, problems
 
 

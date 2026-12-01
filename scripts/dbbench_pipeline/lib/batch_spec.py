@@ -19,7 +19,8 @@
                  "blocks": [{"T": 2, "L1": 128, "K": 4, "estimate_min": 179}]}]}
 
 action_bounds and controller_rules (files beside the spec) are the plugin's bounds and b_max, required with a
-controller arm; env holds run_experiment.sh flags for every run (an arm's own env overrides them).
+controller arm; env holds run_experiment.sh flags for every run (an arm's own env overrides them). A turn_vdn
+arm's "set" edits its base settings (dotted keys); its "unset" (a list of dotted keys) removes keys of the base.
 Roles: exactly one native (the twin every arm is compared with), at most one control (the treatments are also
 compared with it), any number of treatments. A block is one start setting on one machine: its tree, then each
 workload's native, then for each workload and priority the control and the treatments, one seed. A machine's
@@ -80,6 +81,11 @@ def check(spec: dict) -> list[str]:
             p.append(f"arm {a.get('tag')}: the native role is the native arm and only it")
         if a.get("arm") == "turn_vdn" and not a.get("base"):
             p.append(f"arm {a.get('tag')}: a turn_vdn arm needs its base settings file")
+        unset = a.get("unset", [])
+        if not isinstance(unset, list) or not all(isinstance(k, str) and k for k in unset):
+            p.append(f"arm {a.get('tag')}: unset is a list of dotted settings keys")
+        elif set(unset) & set(a.get("set") or {}):
+            p.append(f"arm {a.get('tag')}: a key both set and unset")
     if any(a.get("arm") in ("hold", "turn_vdn") for a in spec["arms"]):
         for key in ("action_bounds", "controller_rules"):
             if not isinstance(spec.get(key), str):
