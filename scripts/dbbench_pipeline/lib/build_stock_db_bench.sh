@@ -6,11 +6,12 @@
 # rebuild incrementally.
 set -Eeuo pipefail
 
-PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB="$PIPELINE_DIR/lib"
 PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
-source "$PIPELINE_DIR/config.sh"
+source "$LIB/config.sh"
 
 stamp="$STOCK_SOURCE_DIR/.stock_commit"
 if [[ -e "$STOCK_SOURCE_DIR" && ! -f "$stamp" ]]; then
@@ -30,11 +31,11 @@ if [[ ! -f "$stamp" ]]; then
 fi
 
 ROCKSDB_SOURCE_DIR="$STOCK_SOURCE_DIR" DBBENCH_BUILD_DIR="$STOCK_BUILD_DIR" \
-  SKIP_SUBMODULES=1 "$PIPELINE_DIR/01_build_rocksdb.sh"
-DBBENCH_BUILD_DIR="$STOCK_BUILD_DIR" "$PIPELINE_DIR/02_build_db_bench.sh"
+  SKIP_SUBMODULES=1 "$LIB/build_rocksdb.sh"
+DBBENCH_BUILD_DIR="$STOCK_BUILD_DIR" "$LIB/build_db_bench.sh"
 printf 'rocksdb_commit=%s\n' "$STOCK_ROCKSDB_COMMIT" \
   >> "$STOCK_BUILD_DIR/build_provenance.env"
 # The executable plus the stock librocksdb it loads (preflight_marker.py).
-stock_identity="$(python3 "$PIPELINE_DIR/preflight_marker.py" identity \
+stock_identity="$(python3 "$LIB/preflight_marker.py" identity \
   --db-bench "$STOCK_BUILD_DIR/db_bench" --explain)"
 echo "[stock] db_bench identity (executable + librocksdb): $stock_identity"

@@ -28,7 +28,7 @@ import research_objective
 PIPELINE = Path(__file__).resolve().parents[1]
 FIXTURE = PIPELINE / "tests" / "fixtures" / "evaluator"
 spec = importlib.util.spec_from_file_location(
-    "generate_graphs", PIPELINE / "04_generate_graphs.py")
+    "generate_graphs", PIPELINE / "lib" / "summarize_runs.py")
 graphs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(graphs)
 CONTRACT, CONTRACT_SHA = research_objective.load_contract()

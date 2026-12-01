@@ -35,7 +35,7 @@ SAMPLE = {
 
 
 def fingerprint_from_03(**overrides):
-    source = (PIPELINE / "03_run_experiments.sh").read_text()
+    source = (PIPELINE / "lib" / "run_experiment.sh").read_text()
     line = re.search(r'^\s*fingerprint="[^\n]*"$', source, re.M).group(0)
     values = {**SAMPLE, **overrides}
     script = "".join(f"{k}='{v}'\n" for k, v in values.items())

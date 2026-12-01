@@ -3,7 +3,7 @@ project(LSM-WorkloadAwareCompaction VERSION 1.0)
 
 # Configures lib/rocksdb only, so that this tree's compile_commands.json can
 # drive the local -fsyntax-only check (CLAUDE.md). The node builds with
-# scripts/dbbench_pipeline/01_build_rocksdb.sh instead.
+# scripts/dbbench_pipeline/lib/build_rocksdb.sh (01_preflight.sh runs it) instead.
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3")

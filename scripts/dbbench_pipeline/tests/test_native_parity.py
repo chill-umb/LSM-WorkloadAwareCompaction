@@ -1,4 +1,4 @@
-"""22_check_native_parity.py (ACT-4): parsing a run from instruments stock
+"""check_native_parity.py (ACT-4): parsing a run from instruments stock
 also has, and each check failing on the defect it names."""
 import importlib.util
 import json
@@ -13,7 +13,7 @@ import host_log as hostlog
 
 PIPELINE = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location(
-    "native_parity", PIPELINE / "22_check_native_parity.py")
+    "native_parity", PIPELINE / "lib" / "check_native_parity.py")
 act4 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(act4)
 
@@ -46,7 +46,7 @@ def host_log(probe, positive):
 def write_run(path: Path, *, fork=True, gets=57205, sst=41855600 * 2,
               useful=52968, positive=25162, probe=None, stall="00:00:0.074",
               l0_input=7989584, pending=1000, max_score=1.5, log=True):
-    """A run directory in 22_check_native_parity.sh's layout; the lines are
+    """A run directory in check_native_parity.sh's layout; the lines are
     copied from a real db_bench 11.1.1 run. A fork run also gets a host log
     unless `log` is False; a list replaces its records."""
     path.mkdir(parents=True)
@@ -200,7 +200,7 @@ class ParityTest(unittest.TestCase):
             write_run(work / f"pair-{pair:02d}" / "hold")
         output = work / "arch5_report.json"
         ran = subprocess.run(
-            [sys.executable, str(PIPELINE / "22_check_native_parity.py"),
+            [sys.executable, str(PIPELINE / "lib" / "check_native_parity.py"),
              str(work), "--arms", "native", "hold", "--criterion", "ARCH-5",
              "--stall-fraction-margin", "0.02", "--output", str(output)],
             capture_output=True, text=True,
@@ -213,7 +213,7 @@ class ParityTest(unittest.TestCase):
         # The tested arm's host log is checked as ACT-4's patched arm's is.
         (work / "pair-03" / "hold" / act4.HOST_LOG).unlink()
         ran = subprocess.run(
-            [sys.executable, str(PIPELINE / "22_check_native_parity.py"),
+            [sys.executable, str(PIPELINE / "lib" / "check_native_parity.py"),
              str(work), "--arms", "native", "hold", "--criterion", "ARCH-5",
              "--stall-fraction-margin", "0.02"],
             capture_output=True, text=True,

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Stage 38's fits: one machine's calibration (38_calibrate_machine.sh; owner,
+"""Stage 38's fits: one machine's calibration (02_calibrate_machine.sh; owner,
 2026-11-08: q-bar and every price that changes from machine to machine are
 measured once on each machine, every price refitted). Exploratory: the
 prices are provisional (D-24 §2), and q-bar is a stand-in where the
 contract's reference rate is open (D-29 §6).
 
   reads     the read prices of D-15 §3 (c_f, c_blk, c_sk) from one set of
-            price trees, every round fitted by 18_calibrate_prices.py's own
+            price trees, every round fitted by calibrate_prices.py's own
             round_record, the median over the rounds; written into a copy of
             the base prices file (stage 18's schema 4 or 5), which then
             serves calibration_v2.py foreground and stage 30 as their base.
@@ -41,18 +41,18 @@ contract's reference rate is open (D-29 §6).
             TURN_SETTINGS_FILE=, MACHINE_CAL_ID= (36 reads them). Exit 0
             yes, 3 nothing sealed, 4 another machine's, 6 a file changed
 
-  38_machine_calibration.py reads --runs DIR --base prices.json \\
+  machine_calibration.py reads --runs DIR --base prices.json \\
       --db-bench-sha256 SHA --out base.machine.json
-  38_machine_calibration.py arm-dirs --native W1=summary.csv ...
-  38_machine_calibration.py compose --native W1=summary.csv ... \\
+  machine_calibration.py arm-dirs --native W1=summary.csv ...
+  machine_calibration.py compose --native W1=summary.csv ... \\
       --prices prices.machine.json --reference prices.provisional.v5.json \\
       --turn-settings config/turn_settings.json \\
       --turn-result <preflight turn arm dir> ... --turn-report <37 report> ... \\
       [--jobs cal_jobs.json] --out-dir DIR
-  38_machine_calibration.py machine-key --db-root DIR
-  38_machine_calibration.py seal --dir DIR --db-root DIR --workload W1 ... \\
+  machine_calibration.py machine-key --db-root DIR
+  machine_calibration.py seal --dir DIR --db-root DIR --workload W1 ... \\
       --db-bench-sha256 SHA [--root-head H --fork-head H --setting S]
-  38_machine_calibration.py status --dir DIR --db-root DIR
+  machine_calibration.py status --dir DIR --db-root DIR
 """
 
 from __future__ import annotations
@@ -84,7 +84,7 @@ def _module(name: str, file: str):
     return module
 
 
-calibrate = _module("calibrate_prices_38", "18_calibrate_prices.py")
+calibrate = _module("calibrate_prices_38", "calibrate_prices.py")
 
 READ_PRICES = ("c_f", "c_blk", "c_sk")
 CARRIED = ("c_open", "reopen_timer", "c_s", "price_per_core_second", "c_w",
@@ -148,7 +148,7 @@ def machine_base(base: dict, fit: dict, db_bench_sha256: str) -> dict:
     record.update(
         core_seconds_per_unit=per_unit, core_seconds_spread=spread,
         measured_utc=now_utc(), db_bench_sha256=db_bench_sha256,
-        method="stage 38: D-15 §3's read fits (18_calibrate_prices.py "
+        method="stage 38: D-15 §3's read fits (calibrate_prices.py "
                "round_record) on one set of price trees, the median over "
                "its rounds; everything else carried from the base",
         machine_calibration={
@@ -230,7 +230,7 @@ def measure_c_set(results: list[Path], reports: list[Path], prices: dict,
     """37's c_set over every given turn arm's accepted calls, pooled; the
     OPTIONS bytes from the reports (their largest) unless given."""
     # 37 needs rl_agent/learner; loaded only here, so the fits need neither.
-    turn_check = _module("check_turn_run_38", "37_check_turn_run.py")
+    turn_check = _module("check_turn_run_38", "check_turn_run.py")
     decisions = []
     for result in results:
         decisions += turn_check.read_jsonl(result / "decisions.jsonl")

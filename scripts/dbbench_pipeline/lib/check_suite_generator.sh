@@ -3,7 +3,7 @@
 # step 7): end-to-end runs of the patched db_bench's suite options on small
 # trees, against stock RocksDB (01c) where the options are off.
 #
-#   32_check_suite_generator.sh <patched db_bench> <stock db_bench> <work dir>
+#   check_suite_generator.sh <patched db_bench> <stock db_bench> <work dir>
 #
 # 1. Off means unchanged: with every suite option off, the patched binary
 #    serves the same Gets, Puts, Seeks and found reads as stock on Assoc,
@@ -27,9 +27,10 @@ PATCHED="$1" STOCK="$2" OUT="$3"
 for binary in "$PATCHED" "$STOCK"; do
   [[ -x "$binary" ]] || { echo "Missing $binary" >&2; exit 2; }
 done
-PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB="$PIPELINE_DIR/lib"
 # shellcheck source=config.sh
-source "$PIPELINE_DIR/config.sh"
+source "$LIB/config.sh"
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 LAUNCHER=()
 [[ -z "$DBBENCH_CPUS" ]] || LAUNCHER=(taskset -c "$DBBENCH_CPUS")

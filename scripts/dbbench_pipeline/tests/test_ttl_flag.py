@@ -19,7 +19,7 @@ def shared_flags(**env):
               'printf "%s\\n" "${DBBENCH_COMMON[@]}"')
     base = {k: v for k, v in os.environ.items() if k != "DBBENCH_TTL_SECONDS"}
     base.update(PROJECT_ROOT=str(ROOT), **env)
-    out = subprocess.run(["bash", "-c", script, "flags", str(PIPELINE)], env=base, check=True,
+    out = subprocess.run(["bash", "-c", script, "flags", str(PIPELINE / "lib")], env=base, check=True,
                          capture_output=True, text=True).stdout
     return [x for x in out.splitlines() if x.startswith("--ttl_seconds")]
 
@@ -35,7 +35,7 @@ class TtlFlagTest(unittest.TestCase):
         self.assertEqual(shared_flags(DBBENCH_TTL_SECONDS="86400"), ["--ttl_seconds=86400"])
 
     def test_03_refuses_a_value_that_is_not_seconds(self):
-        source = (PIPELINE / "03_run_experiments.sh").read_text()
+        source = (PIPELINE / "lib" / "run_experiment.sh").read_text()
         start = source.index("# options.ttl (config.sh DBBENCH_TTL_SECONDS")
         block = source[start:source.index('TTL_FINGERPRINT=', start)]
         for value, code in (("0", 0), ("", 0), ("2592000", 0), ("1d", 1), ("-5", 1)):

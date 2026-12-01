@@ -18,7 +18,7 @@ fail() { echo "[$STAGE] $*" >&2; exit 1; }
 # a failed arm's database); none are checked under RESUME=1.
 node_checks() {
   local d free_gb recorded
-  [[ -x "$PY" ]] || fail "no Python at $PY; run 00_install_dependencies.sh"
+  [[ -x "$PY" ]] || fail "no Python at $PY; run 00_setup_machine.sh"
   mkdir -p "$NVME" && touch "$NVME/.write_test" && rm -f "$NVME/.write_test" ||
     fail "$NVME is not writable"
   [[ "$(stat -L -f -c %T "$NVME")" != tmpfs ]] || fail "$NVME is tmpfs; use the NVMe device"

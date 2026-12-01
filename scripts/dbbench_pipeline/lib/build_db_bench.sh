@@ -2,15 +2,16 @@
 # Build db_bench from the RocksDB configuration created by step 01.
 set -Eeuo pipefail
 
-PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB="$PIPELINE_DIR/lib"
 PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
-source "$PIPELINE_DIR/config.sh"
+source "$LIB/config.sh"
 
 if [[ ! -f "$DBBENCH_BUILD_DIR/CMakeCache.txt" ]]; then
   echo "Missing $DBBENCH_BUILD_DIR/CMakeCache.txt" >&2
-  echo "Run scripts/dbbench_pipeline/01_build_rocksdb.sh first." >&2
+  echo "Run scripts/dbbench_pipeline/lib/build_rocksdb.sh first." >&2
   exit 1
 fi
 
@@ -43,5 +44,5 @@ echo "[build] AVX-512 instructions in db_bench: $avx512_count"
 
 echo
 echo "db_bench built: $DBBENCH_BUILD_DIR/db_bench"
-echo "Next: scripts/dbbench_pipeline/03_run_experiments.sh"
+echo "Next: scripts/dbbench_pipeline/lib/run_experiment.sh"
 

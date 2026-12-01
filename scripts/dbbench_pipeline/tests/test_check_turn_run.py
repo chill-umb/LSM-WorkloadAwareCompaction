@@ -1,4 +1,4 @@
-"""37_check_turn_run.py on a synthetic turn arm: the pushes counted, the
+"""check_turn_run.py on a synthetic turn arm: the pushes counted, the
 plugin's logged scores recomputed from the archived weights of their version
 (ARCH-6), a changed score or greedy choice failing it, a score that is not
 finite failing ARCH-1, the L0 bill's records (turn_l0_bill) checked both
@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT / "rl_agent"))
 from learner import turn_weights as TW  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("check_turn_run",
-                                              PIPELINE / "37_check_turn_run.py")
+                                              PIPELINE / "lib" / "check_turn_run.py")
 check37 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check37)
 

@@ -7,7 +7,7 @@
 #
 # Once in the machine's life (owner, 2026-11-08, second ruling): the results
 # go to MACHINE_CAL_DIR (config.sh) and, when every part is done, are sealed
-# there to this machine (38_machine_calibration.py seal: host, machine id and
+# there to this machine (machine_calibration.py seal: host, machine id and
 # the drive under NVME, every output's sha256). Stage 36 then prices every
 # run with them. Run again on a sealed machine, 38 says so and exits 0 having
 # done nothing; a calibration sealed on another machine (a copied home) is
@@ -38,8 +38,8 @@
 #
 #   CONFIRM_MACHINE_CALIBRATION=YES NVME=<db root> CAL_T=<the machine's T> \
 #     BASE_PRICES_FILE=<stage 18's schema-4 base> PRICES_FILE=<schema-6 reference> \
-#     scripts/dbbench_pipeline/38_calibrate_machine.sh
-#   38_calibrate_machine.sh plan          the parts and runs; runs nothing
+#     scripts/dbbench_pipeline/02_calibrate_machine.sh
+#   02_calibrate_machine.sh plan          the parts and runs; runs nothing
 #
 # Knobs: MACHINE_CAL_DIR (config.sh; CAL_OUT is gone: one place per
 # machine), CAL_SETTING (128:4), CAL_OPS ("W1:40 W2:40 W3:40 W4:40 W5:40"),
@@ -50,10 +50,11 @@
 # done before, 5 a part failed or the calibration is not this machine's>.
 set -Eeuo pipefail
 PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIB="$PIPELINE_DIR/lib"
 PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
-source "$PIPELINE_DIR/config.sh"
+source "$LIB/config.sh"
 
 stamp() { echo "=== $(date -u '+%F %T') UTC $*"; }
 fail() { echo "[38] $*" >&2; echo "MACHINE_CAL_EXIT=5"; exit 5; }
@@ -124,7 +125,7 @@ NVME="$(realpath -m -- "$NVME")"
 DBS="$NVME/machine-cal-dbs"
 # Once in the machine's life: sealed here already, nothing to do.
 status=0
-"$PY" "$PIPELINE_DIR/38_machine_calibration.py" status --dir "$CAL_OUT" --db-root "$NVME" \
+"$PY" "$LIB/machine_calibration.py" status --dir "$CAL_OUT" --db-root "$NVME" \
   > /dev/null || status=$?
 case "$status" in
   0) stamp "this machine was calibrated already ($CAL_OUT, sealed" \
@@ -135,7 +136,7 @@ case "$status" in
   3) ;;
   4) fail "$CAL_OUT holds another machine's calibration (a copied home?): move it away" ;;
   6) fail "$CAL_OUT was sealed, then changed: inspect it; a machine is calibrated once" ;;
-  *) fail "38_machine_calibration.py status failed (exit $status)" ;;
+  *) fail "machine_calibration.py status failed (exit $status)" ;;
 esac
 [[ -f "$BASE_PRICES_FILE" ]] || fail "BASE_PRICES_FILE ($BASE_PRICES_FILE) is not a file"
 [[ -f "$PRICES_FILE" ]] || fail "PRICES_FILE ($PRICES_FILE) is not a file"
@@ -150,7 +151,7 @@ pgrep -x db_bench > /dev/null && fail "a db_bench is already running"
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 (( $(ulimit -n) >= 16384 )) || fail "open-file limit $(ulimit -n) is under 16384 (all-open reads)"
 mkdir -p "$CAL_OUT" "$DBS"
-DB_BENCH_SHA256="$("$PY" "$PIPELINE_DIR/preflight_marker.py" identity --db-bench "$DB_BENCH")"
+DB_BENCH_SHA256="$("$PY" "$LIB/preflight_marker.py" identity --db-bench "$DB_BENCH")"
 {
   echo "started_utc=$(date -u '+%F %T')"
   echo "host=$(hostname)"
@@ -161,10 +162,10 @@ DB_BENCH_SHA256="$("$PY" "$PIPELINE_DIR/preflight_marker.py" identity --db-bench
   echo "read_rounds=$CAL_READ_ROUNDS cost_repeats=$CAL_COST_REPEATS parts=$CAL_PARTS"
   echo "base_prices=$BASE_PRICES_FILE reference_prices=$PRICES_FILE"
 } >> "$CAL_OUT/setup.env"
-"$PY" "$PIPELINE_DIR/price_trees.py" machine --cpus "$DBBENCH_CPUS" > "$CAL_OUT/machine.json" ||
+"$PY" "$LIB/price_trees.py" machine --cpus "$DBBENCH_CPUS" > "$CAL_OUT/machine.json" ||
   fail "price_trees.py machine failed"
-"$PY" "$PIPELINE_DIR/38_machine_calibration.py" machine-key --db-root "$NVME" \
-  > "$CAL_OUT/machine_key.json" || fail "38_machine_calibration.py machine-key failed"
+"$PY" "$LIB/machine_calibration.py" machine-key --db-root "$NVME" \
+  > "$CAL_OUT/machine_key.json" || fail "machine_calibration.py machine-key failed"
 launcher=()
 [[ -z "$DBBENCH_CPUS" ]] || launcher=(taskset -c "$DBBENCH_CPUS")
 failed=()
@@ -184,7 +185,7 @@ if has_part natives; then
     env SUITE_RUN_OPERATIONS_M="${OPS[$w]}" NVME="$NVME" RESUME=1 RL_TAG="$CAL_TAG" \
       RL_T="$CAL_T" RL_SETTING="$CAL_SETTING" RL_MODES=read RL_WORKLOADS="$w" \
       RL_ARMS=native PRICES_FILE="$PRICES_FILE" MACHINE_CAL=off \
-      "$PIPELINE_DIR/36_rl_batch.sh" >> "$CAL_OUT/natives.log" 2>&1 || status=$?
+      "$LIB/run_block.sh" >> "$CAL_OUT/natives.log" 2>&1 || status=$?
     if (( status != 0 )) || [[ ! -f "$(summary_of "$w")" ]]; then
       stamp "natives: $w FAILED (36 exit $status; see $CAL_OUT/natives.log)"
       failed+=("natives $w")
@@ -231,7 +232,7 @@ if has_part reads; then
         --benchmarks=filluniquerandom,settle,levelstats --use_existing_db=0 \
         "${TREE[@]}" "${DBBENCH_COMMON[@]}" > "$out/stdout.txt" 2>&1 || status=$?
       if (( status == 0 )) && grep -q '^RL_SETTLED ok=1' "$out/stdout.txt" &&
-         "$PY" "$PIPELINE_DIR/price_trees.py" levels "$out/stdout.txt" > "$out/levels.txt"; then
+         "$PY" "$LIB/price_trees.py" levels "$out/stdout.txt" > "$out/levels.txt"; then
         touch "$out/BUILT"
       else
         stamp "reads: T$ratio did not build and settle (exit $status; $out)"
@@ -251,7 +252,7 @@ if has_part reads; then
         printf '%q ' "${command[@]}" > "$2/command.txt"
         "${command[@]}" > "$2/stdout.txt" 2>&1
       }
-      mapfile -t ROUND_ORDERS < <("$PY" "$PIPELINE_DIR/price_trees.py" rounds)
+      mapfile -t ROUND_ORDERS < <("$PY" "$LIB/price_trees.py" rounds)
       for ratio in "${RATIOS[@]}"; do
         read_run "$ratio" "$READS_DIR/warmup/T$ratio" readrandom || reads_ok=0
       done
@@ -287,7 +288,7 @@ if has_part cost; then
     status=0
     env OUT="$COST_DIR" DBS="$DBS/cost" CALIB_REPEATS="$CAL_COST_REPEATS" \
       CALIB_MT_WRITE_BUFFER="$SUITE_WRITE_BUFFER_SIZE" CALIB_MTFILL_KEYS="$mtfill" \
-      "$PIPELINE_DIR/38b_cost_model_runs.sh" > "$CAL_OUT/cost.log" 2>&1 || status=$?
+      "$LIB/cost_model_runs.sh" > "$CAL_OUT/cost.log" 2>&1 || status=$?
     if (( status == 0 )) && grep -q '^CALIB_RUNS_EXIT=0' "$CAL_OUT/cost.log"; then
       touch "$COST_DIR/DONE"
     else
@@ -303,17 +304,17 @@ if has_part fit; then
   fit_ok=1
   natives=()
   for w in "${WORKLOADS[@]}"; do natives+=(--native "$w=$(summary_of "$w")"); done
-  "$PY" "$PIPELINE_DIR/38_machine_calibration.py" reads --runs "$READS_DIR" \
+  "$PY" "$LIB/machine_calibration.py" reads --runs "$READS_DIR" \
     --base "$BASE_PRICES_FILE" --db-bench-sha256 "$DB_BENCH_SHA256" \
     --out "$CAL_OUT/base.machine.json" || fit_ok=0
   if (( fit_ok )); then
-    "$PY" "$PIPELINE_DIR/calibration_v2.py" rows --runs "$COST_DIR/runs" &&
-    "$PY" "$PIPELINE_DIR/calibration_v2.py" foreground --runs "$COST_DIR/runs" \
+    "$PY" "$LIB/calibration_v2.py" rows --runs "$COST_DIR/runs" &&
+    "$PY" "$LIB/calibration_v2.py" foreground --runs "$COST_DIR/runs" \
       --base "$CAL_OUT/base.machine.json" --out "$CAL_OUT/cal_fg.json" > "$CAL_OUT/fit_fg.log" 2>&1 ||
       fit_ok=0
   fi
   if (( fit_ok )); then
-    mapfile -t arm_dirs < <("$PY" "$PIPELINE_DIR/38_machine_calibration.py" arm-dirs "${natives[@]}")
+    mapfile -t arm_dirs < <("$PY" "$LIB/machine_calibration.py" arm-dirs "${natives[@]}")
     runs=()
     for d in "${arm_dirs[@]}"; do runs+=(--run "$d"); done
     neighbours=()
@@ -325,13 +326,13 @@ if has_part fit; then
       { stamp "fit: ${#arm_dirs[@]} native arm dirs for ${#WORKLOADS[@]} workloads"; fit_ok=0; }
     (( ${#neighbours[@]} )) || { stamp "fit: no garbage neighbour's host log"; fit_ok=0; }
     if (( fit_ok )); then
-      "$PY" "$PIPELINE_DIR/calibration_v2.py" jobs "${runs[@]}" "${neighbours[@]}" \
+      "$PY" "$LIB/calibration_v2.py" jobs "${runs[@]}" "${neighbours[@]}" \
         --out "$CAL_OUT/cal_jobs.json" > "$CAL_OUT/fit_jobs.log" 2>&1 || fit_ok=0
     fi
   fi
   if (( fit_ok )); then
     n_win="$("$PY" -c 'import json, sys; print(json.load(open(sys.argv[1]))["n_win"])' "$PRICES_FILE")"
-    "$PY" "$PIPELINE_DIR/30_provisional_prices_v2.py" --base "$CAL_OUT/base.machine.json" \
+    "$PY" "$LIB/provisional_prices_v2.py" --base "$CAL_OUT/base.machine.json" \
       --calibration "$CAL_OUT/cal_jobs.json" --calibration "$CAL_OUT/cal_fg.json" \
       --n-win "$n_win" --out "$CAL_OUT/prices.machine.json" || fit_ok=0
   fi
@@ -345,7 +346,7 @@ if has_part fit; then
     done
     [[ " ${turn[*]} " == *" --turn-result "* ]] ||
       stamp "fit: no preflight turn smoke under $PREFLIGHT_WORK_DIR; c_set not measured"
-    "$PY" "$PIPELINE_DIR/38_machine_calibration.py" compose "${natives[@]}" \
+    "$PY" "$LIB/machine_calibration.py" compose "${natives[@]}" \
       --prices "$CAL_OUT/prices.machine.json" --reference "$PRICES_FILE" \
       --turn-settings "$TURN_SETTINGS_FILE" ${turn[@]+"${turn[@]}"} \
       --jobs "$CAL_OUT/cal_jobs.json" --setting "T$CAL_T $CAL_SETTING" \
@@ -372,7 +373,7 @@ if (( ${#missing[@]} )); then
 fi
 seal_workloads=()
 for w in "${WORKLOADS[@]}"; do seal_workloads+=(--workload "$w"); done
-"$PY" "$PIPELINE_DIR/38_machine_calibration.py" seal --dir "$CAL_OUT" --db-root "$NVME" \
+"$PY" "$LIB/machine_calibration.py" seal --dir "$CAL_OUT" --db-root "$NVME" \
   "${seal_workloads[@]}" --db-bench-sha256 "$DB_BENCH_SHA256" \
   --root-head "$(git rev-parse HEAD 2>/dev/null || echo unknown)" \
   --fork-head "$(git -C lib/rocksdb rev-parse HEAD 2>/dev/null || echo unknown)" \

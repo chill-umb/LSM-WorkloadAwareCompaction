@@ -63,7 +63,7 @@ def run31(root: Path, **overrides) -> subprocess.CompletedProcess:
            "MAX_BYTES_FOR_LEVEL_BASE": "16777216", "L0_COMPACTION_TRIGGER": "4",
            "PRELOAD_KEYS": "1000", "NUM_LEVELS": "4", "DBBENCH_CPUS": "",
            "RUN_MEMORY_MAX": "", "ALLOW_CONCURRENT_RUNS": "1", **overrides}
-    return subprocess.run(["bash", str(PIPELINE / "31_preload_tree.sh")],
+    return subprocess.run(["bash", str(PIPELINE / "lib" / "preload_tree.sh")],
                           env=env, capture_output=True, text=True)
 
 

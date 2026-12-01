@@ -2,7 +2,7 @@
 """Cost model 2's one-session calibrations (PREREGISTRATION D-24 §2, the
 exploratory track; designs from D-23 §4 and D-24 §1 items 1, 10, 11): the
 fits that turn calibration runs into a calibration file for stage 30
-(30_provisional_prices_v2.py). The runs come from the operator's runner
+(provisional_prices_v2.py). The runs come from the operator's runner
 (~/node_ops/diag/calib_v2.sh); every price here is core-seconds.
 
     calibration_v2.py jobs --run DIR [--run DIR ...] --out cal_jobs.json

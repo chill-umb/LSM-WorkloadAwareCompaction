@@ -16,10 +16,10 @@ import json
 import math
 from pathlib import Path
 
-DEFAULT_CONTRACT = (Path(__file__).resolve().parents[2] / "config" /
+DEFAULT_CONTRACT = (Path(__file__).resolve().parents[3] / "config" /
                     "research_objective_contract.json")
 MODES = ("balanced", "read", "write", "space")
-# Device prices 18_calibrate_prices.py measures, USD per unit: per byte
+# Device prices calibrate_prices.py measures, USD per unit: per byte
 # written, per filter probe, per block-reading probe, per run seek, per
 # table reopen (core-seconds per unit times the price per core-second,
 # D-15 §3 as amended by D-20).

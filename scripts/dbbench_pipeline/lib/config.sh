@@ -252,7 +252,7 @@ ROCKSDB_PORTABLE="${ROCKSDB_PORTABLE:-znver5}"
 # and 8-15 are separate L3 domains. Both sets apply to every arm, including
 # `native`, which starts no controller: an arm that had the controller's cores
 # to itself would not be comparable with one that did not. Empty disables
-# pinning. 03_run_experiments.sh validates the sets and records them per arm.
+# pinning. run_experiment.sh validates the sets and records them per arm.
 DBBENCH_CPUS="${DBBENCH_CPUS-0-7}"
 CONTROLLER_CPUS="${CONTROLLER_CPUS-8}"
 DBBENCH_BUILD_DIR="${DBBENCH_BUILD_DIR:-build-dbbench}"
@@ -385,7 +385,7 @@ RL_HOST_LOG_STRIDE="${RL_HOST_LOG_STRIDE:-100}"
 # controller arms only: natives run without it, since the sampling is a fork addition and its
 # cost belongs to the controller. 0 samples none. The fingerprint carries scanstride<N> when it is passed.
 RL_SCAN_SAMPLE_STRIDE="${RL_SCAN_SAMPLE_STRIDE:-0}"
-# Money prices (OBJ-2), written by "18_calibrate_prices.py compare" from two
+# Money prices (OBJ-2), written by "calibrate_prices.py compare" from two
 # of 18's sessions (D-22 f). 03 copies the file into every arm and records
 # its hash in the fingerprint; an arm run before it exists is scored without
 # J (04: "no prices").
@@ -427,7 +427,7 @@ ssd_trim() {  # $1 = a path on the filesystem to trim; prints one line, non-zero
 # 18's read benchmarks (D-15 §3): operations per process.
 PRICE_READS="${PRICE_READS:-1000000}"
 # 18's sessions (PREREGISTRATION D-22 c): each its own folder, never
-# overwritten; "18_calibrate_prices.py compare" turns two into PRICES_FILE.
+# overwritten; "calibrate_prices.py compare" turns two into PRICES_FILE.
 PRICE_SESSIONS_DIR="${PRICE_SESSIONS_DIR:-$DBBENCH_BUILD_DIR/price-sessions}"
 # A run marked diagnostic (D-22 j) may be priced with provisional prices: a
 # schema-4 file, or a schema-5 file of one session or of a failed test. 04

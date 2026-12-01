@@ -13,8 +13,12 @@ A test module run on its own (python tests/test_x.py) skips this; run them
 through run_python_tests.sh or "python -m unittest discover -s tests -t ."."""
 
 import os
+import sys
 import tempfile
 from pathlib import Path
+
+# The pipeline's modules live in lib/; tests import them by name.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 
 os.environ["SSD_TRIM_COMMAND"] = (
     f"bash {Path(__file__).resolve().parent / 'fixtures' / 'fake_fstrim.sh'}")

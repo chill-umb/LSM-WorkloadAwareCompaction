@@ -2,11 +2,12 @@
 # Configure the modified RocksDB tree and build its static/shared libraries.
 set -Eeuo pipefail
 
-PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB="$PIPELINE_DIR/lib"
 PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
-source "$PIPELINE_DIR/config.sh"
+source "$LIB/config.sh"
 
 BUILD_CXX="${CXX:-c++}"
 if [[ "$ROCKSDB_PORTABLE" != "0" && "$ROCKSDB_PORTABLE" != "1" ]]; then
@@ -40,7 +41,7 @@ cmake -S "$ROCKSDB_SOURCE_DIR" -B "$DBBENCH_BUILD_DIR" \
   -DFAIL_ON_WARNINGS=OFF \
   -DPORTABLE="$ROCKSDB_PORTABLE"
 
-# Consumed by 03_run_experiments.sh so every arm records the architecture its
+# Consumed by run_experiment.sh so every arm records the architecture its
 # binary was compiled for, not merely the binary's hash.
 {
   printf 'rocksdb_portable=%s\n' "$ROCKSDB_PORTABLE"
@@ -55,5 +56,5 @@ cmake --build "$DBBENCH_BUILD_DIR" \
   --parallel "$BUILD_JOBS"
 
 echo
-echo "RocksDB built. Next: scripts/dbbench_pipeline/02_build_db_bench.sh"
+echo "RocksDB built. Next: scripts/dbbench_pipeline/lib/build_db_bench.sh"
 

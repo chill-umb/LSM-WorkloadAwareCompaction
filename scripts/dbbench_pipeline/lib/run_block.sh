@@ -5,8 +5,8 @@
 # A failed run is logged and the batch goes on (the owner's rule for long
 # chains); a missing preflight stops it.
 #
-#   NVME=/mnt/nvme PRICES_FILE=<schema-6 prices> scripts/dbbench_pipeline/36_rl_batch.sh
-#   36_rl_batch.sh plan        the runs, in order; runs nothing
+#   NVME=/mnt/nvme PRICES_FILE=<schema-6 prices> scripts/dbbench_pipeline/lib/run_block.sh
+#   run_block.sh plan        the runs, in order; runs nothing
 #
 #   RL_T="2"                    the size ratios, one node per T as a rule
 #   RL_SETTING="128:4"          <L1 MiB>:<K>, the start setting
@@ -46,14 +46,15 @@ CALLER_FILES=()
 for name in PRICES_FILE TURN_SETTINGS_FILE RL_QBAR_FILE RL_QBAR_STANDIN; do
   [[ -z "${!name:-}" ]] || CALLER_FILES+=("$name")
 done
-PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB="$PIPELINE_DIR/lib"
 PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
-source "$PIPELINE_DIR/config.sh"
+source "$LIB/config.sh"
 STAGE=36
 # shellcheck source=chain_common.sh
-source "$PIPELINE_DIR/chain_common.sh"
+source "$LIB/chain_common.sh"
 NVME="$(realpath -m -- "$NVME")"
 RL_T="${RL_T:-2}"
 RL_SETTING="${RL_SETTING:-128:4}"
@@ -80,11 +81,11 @@ case "$MACHINE_CAL" in
       fail "${CALLER_FILES[*]} given, but MACHINE_CAL=on prices every run with this" \
            "machine's calibration ($MACHINE_CAL_DIR): drop them, or set MACHINE_CAL=off"
     status=0
-    cal_env="$("$PY" "$PIPELINE_DIR/38_machine_calibration.py" status \
+    cal_env="$("$PY" "$LIB/machine_calibration.py" status \
       --dir "$MACHINE_CAL_DIR" --db-root "$NVME")" || status=$?
     (( status == 0 )) ||
       fail "no usable calibration of this machine in $MACHINE_CAL_DIR (status $status):" \
-           "run 38_calibrate_machine.sh once on this machine first, or set MACHINE_CAL=off"
+           "run 02_calibrate_machine.sh once on this machine first, or set MACHINE_CAL=off"
     PRICES_FILE="$(sed -n 's/^PRICES_FILE=//p' <<< "$cal_env")"
     TURN_SETTINGS_FILE="$(sed -n 's/^TURN_SETTINGS_FILE=//p' <<< "$cal_env")"
     RL_QBAR_FILE="$(sed -n 's/^QBAR_FILE=//p' <<< "$cal_env")"
@@ -165,7 +166,7 @@ for T in $RL_T; do
   tree_line="$(env "${GEOMETRY[@]}" CONFIRM_PRELOAD=YES SIZE_RATIOS="$T" \
     MAX_BYTES_FOR_LEVEL_BASE="$(( l1 * 1048576 ))" L0_COMPACTION_TRIGGER="$k" \
     PRELOAD_KEYS="$SUITE_PRELOAD_KEYS" TREE_ROOT="$NVME/suite-trees" \
-    "$PIPELINE_DIR/31_preload_tree.sh" | tail -n 1)" || status=$?
+    "$LIB/preload_tree.sh" | tail -n 1)" || status=$?
   (( status != 7 )) || fail "31 found no matching preflight; run 13 first"
   if (( status != 0 )) || [[ "$tree_line" != TREE_DIR=* ]]; then
     stamp "$id: tree FAILED (exit $status); its runs are skipped"
@@ -195,7 +196,7 @@ for T in $RL_T; do
         L0_BILL="$L0_BILL" COMPACT_FLOOR="$COMPACT_FLOOR" \
         LEVEL_READS="$LEVEL_READS" LEVEL_READS_OPS="$LEVEL_READS_OPS" \
         RESUME=1 SESSION_ID="$RL_TAG-$mode-$w" RESULTS_ROOT="$NVME/$RL_TAG-$mode-$w/$id" \
-        DB_ROOT="$NVME/suite-dbs/$w/$id-$RL_TAG-$mode" "$PIPELINE_DIR/03_run_experiments.sh" ||
+        DB_ROOT="$NVME/suite-dbs/$w/$id-$RL_TAG-$mode" "$LIB/run_experiment.sh" ||
         status=$?
       (( status != 7 )) || fail "03 found no matching preflight; run 13 first"
       (( status != 9 )) || fail "03 could not TRIM the SSD before a run; see above"
@@ -211,7 +212,7 @@ for mode in $RL_MODES; do
   for w in $RL_WORKLOADS; do
     [[ -d "$NVME/$RL_TAG-$mode-$w" ]] || continue
     status=0
-    "$PY" "$PIPELINE_DIR/04_generate_graphs.py" --results "$NVME/$RL_TAG-$mode-$w" \
+    "$PY" "$LIB/summarize_runs.py" --results "$NVME/$RL_TAG-$mode-$w" \
       --summary-only || status=$?
     if (( status == 3 )); then
       stamp "$RL_TAG-$mode-$w: 04 refused arms; see its graphs/refused_arms.json"

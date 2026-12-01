@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tier 3, the preflight (plan §6.4; CLAUDE.md "Tests"). Runs the checks in
 # order and writes the marker PREFLIGHT_PASSED, bound to the db_bench, plugin
-# and code hashes, which 03_run_experiments.sh requires before any long run.
+# and code hashes, which run_experiment.sh requires before any long run.
 #
 #   1 rebuild the Release db_bench (and the plugin)   4 parity, ACT-4 and ARCH-5,
 #   2 tier 1 and tier 2 suites                          and the evaluator smoke
@@ -16,10 +16,11 @@
 set -Eeuo pipefail
 
 PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIB="$PIPELINE_DIR/lib"
 PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
-source "$PIPELINE_DIR/config.sh"
+source "$LIB/config.sh"
 
 if [[ "${CONFIRM_PREFLIGHT_VERIFICATION:-}" != "YES" ]]; then
   echo "This rebuilds db_bench, builds the Debug test tree and runs the" >&2
@@ -50,10 +51,10 @@ unwired() {
 rm -f "$PREFLIGHT_MARKER"
 
 echo "=== step 1: rebuild the Release db_bench and the plugin ==="
-"$PIPELINE_DIR/01_build_rocksdb.sh"
-"$PIPELINE_DIR/02_build_db_bench.sh"
+"$LIB/build_rocksdb.sh"
+"$LIB/build_db_bench.sh"
 # The identity 03 and the marker bind: the executable plus its librocksdb.
-DB_BENCH_IDENTITY="$("$PYTHON" "$PIPELINE_DIR/preflight_marker.py" identity \
+DB_BENCH_IDENTITY="$("$PYTHON" "$LIB/preflight_marker.py" identity \
   --db-bench "$DB_BENCH" --explain)"
 echo "db_bench identity (executable + librocksdb): $DB_BENCH_IDENTITY"
 if [[ -d controller ]]; then
@@ -67,12 +68,12 @@ fi
 pass 1
 
 echo "=== step 2: tier 1 and tier 2 suites ==="
-"$PIPELINE_DIR/run_python_tests.sh"
-"$PIPELINE_DIR/01b_build_test_trees.sh"
+"$LIB/run_python_tests.sh"
+"$LIB/build_test_trees.sh"
 pass 2
 
 echo "=== step 3: ACT-1 on the real binary ==="
-"$PYTHON" "$PIPELINE_DIR/20_check_actuation.py" --db-bench "$DB_BENCH" \
+"$PYTHON" "$LIB/check_actuation.py" --db-bench "$DB_BENCH" \
   --work-dir "$PREFLIGHT_WORK_DIR/act1" \
   --output "$PREFLIGHT_WORK_DIR/act1_report.json"
 pass 3
@@ -81,12 +82,12 @@ echo "=== step 4: parity at 1M, T=2 ==="
 # ACT-4: the patched binary at m = 1 against stock RocksDB. ARCH-5: the
 # plugin in hold-only mode against the patched binary's native arm, the same
 # pairs and checks (22 with PARITY_CHECK=arch5).
-"$PIPELINE_DIR/01c_build_stock_db_bench.sh"
+"$LIB/build_stock_db_bench.sh"
 parity_checks=(act4)
 [[ ! -d controller ]] || parity_checks+=(arch5)
 for check in "${parity_checks[@]}"; do
   parity=0
-  PARITY_CHECK="$check" "$PIPELINE_DIR/22_check_native_parity.sh" || parity=$?
+  PARITY_CHECK="$check" "$LIB/check_native_parity.sh" || parity=$?
   if (( parity == 2 )); then
     echo "[step 4] FAIL: $check undecided; the paired spread needs more pairs" \
          "than PARITY_PAIRS=$PARITY_PAIRS (see required_pairs in" \
@@ -101,8 +102,8 @@ EVALUATOR_RESULTS="$PREFLIGHT_WORK_DIR/evaluator"
 rm -rf "$EVALUATOR_RESULTS" "$DB_ROOT/preflight-evaluator"
 CONFIRM_EXPERIMENTS=YES EXPERIMENT_ARMS=native WORKLOAD_SIZES_M=1 \
   SIZE_RATIOS=2 REPEATS=1 RESUME=0 RESULTS_ROOT="$EVALUATOR_RESULTS" \
-  DB_ROOT="$DB_ROOT/preflight-evaluator" "$PIPELINE_DIR/03_run_experiments.sh"
-"$PYTHON" "$PIPELINE_DIR/04_generate_graphs.py" \
+  DB_ROOT="$DB_ROOT/preflight-evaluator" "$LIB/run_experiment.sh"
+"$PYTHON" "$LIB/summarize_runs.py" \
   --results "$EVALUATOR_RESULTS" --summary-only
 "$PYTHON" - "$EVALUATOR_RESULTS/graphs/summary.csv" <<'PY'
 import csv, sys
@@ -155,21 +156,21 @@ PY
     TURN_SETTINGS_FILE="$turn_settings" KEEP_DATABASES=1 \
     RESULTS_ROOT="$TURN_RESULTS/results" \
     DB_ROOT="$DB_ROOT/preflight-turn-smoke" \
-    "$PIPELINE_DIR/03_run_experiments.sh"
+    "$LIB/run_experiment.sh"
   turn_arm="$TURN_RESULTS/results/2M/T2/turn_vdn"
-  "$PYTHON" "$PIPELINE_DIR/28_check_plugin_run.py" \
+  "$PYTHON" "$LIB/check_plugin_run.py" \
     --stdout "$turn_arm/run.log" --decisions "$turn_arm/decisions.jsonl" \
     --transitions "$turn_arm/transitions.jsonl" --mode turn --min-changes 1 \
     --output "$PREFLIGHT_WORK_DIR/turn_smoke_changes_report.json"
   options_bytes="$(find "$DB_ROOT/preflight-turn-smoke/2M/T2/turn_vdn" -maxdepth 1 \
     -name 'OPTIONS-*' -printf '%T@ %s\n' 2>/dev/null | sort -n | tail -n 1 |
     awk '{print $2}')"
-  "$PYTHON" "$PIPELINE_DIR/37_check_turn_run.py" \
+  "$PYTHON" "$LIB/check_turn_run.py" \
     --result "$turn_arm" --prices "$LEARNER_PRICES" \
     ${options_bytes:+--options-bytes "$options_bytes"} --min-pushes 3 --strict \
     --output "$PREFLIGHT_WORK_DIR/turn_smoke_turn_vdn_report.json"
   rm -rf "$DB_ROOT/preflight-turn-smoke"
-  "$PYTHON" "$PIPELINE_DIR/04_generate_graphs.py" \
+  "$PYTHON" "$LIB/summarize_runs.py" \
     --results "$TURN_RESULTS/results" --summary-only
   "$PYTHON" - "$TURN_RESULTS/results/graphs/summary.csv" <<'PY'
 import csv, sys
@@ -202,14 +203,14 @@ PY
       DIAGNOSTIC_RUN=1 CONTROLLER_OBJECTIVE_MODE=balanced \
       PRICES_FILE="$LEARNER_PRICES" RESULTS_ROOT="$FALLBACK/results" \
       DB_ROOT="$DB_ROOT/preflight-fallback-$case" \
-      "$PIPELINE_DIR/03_run_experiments.sh" || fallback=$?
+      "$LIB/run_experiment.sh" || fallback=$?
     (( fallback == 8 )) || {
       echo "[step 5] FAIL: the $case fallback arm ended with exit $fallback," \
            "not 03's plugin-check refusal (8)" >&2
       exit 1
     }
     fallback_arm="$FALLBACK/results/1M/T2/turn_vdn"
-    "$PYTHON" "$PIPELINE_DIR/28_check_plugin_run.py" \
+    "$PYTHON" "$LIB/check_plugin_run.py" \
       --stdout "$fallback_arm/run.log" \
       --decisions "$fallback_arm/decisions.jsonl" \
       --transitions "$fallback_arm/transitions.jsonl" --mode turn \
@@ -229,7 +230,7 @@ echo "=== step 6: the workload suite (PREREGISTRATION D-29) ==="
 # W4's inserts counted, W5's three phases in phases.csv adding up to the run.
 SUITE_WORK="$PREFLIGHT_WORK_DIR/suite"
 rm -rf "$SUITE_WORK" "$DB_ROOT/preflight-suite"
-"$PIPELINE_DIR/32_check_suite_generator.sh" "$DB_BENCH" \
+"$LIB/check_suite_generator.sh" "$DB_BENCH" \
   "$STOCK_BUILD_DIR/db_bench" "$SUITE_WORK/generator"
 suite_env=(WRITE_BUFFER_SIZE="$SUITE_WRITE_BUFFER_SIZE"
            TARGET_FILE_SIZE="$SUITE_TARGET_FILE_SIZE"
@@ -238,7 +239,7 @@ suite_env=(WRITE_BUFFER_SIZE="$SUITE_WRITE_BUFFER_SIZE"
            SIZE_RATIOS=4 MAX_BYTES_FOR_LEVEL_BASE=67108864
            L0_COMPACTION_TRIGGER=4)
 tree_line="$(env "${suite_env[@]}" CONFIRM_PRELOAD=YES PRELOAD_KEYS=500000 \
-  TREE_ROOT="$SUITE_WORK/trees" "$PIPELINE_DIR/31_preload_tree.sh" | tail -n 1)"
+  TREE_ROOT="$SUITE_WORK/trees" "$LIB/preload_tree.sh" | tail -n 1)"
 [[ "$tree_line" == TREE_DIR=* ]] || {
   echo "[step 6] FAIL: 31 built no tree" >&2
   exit 1
@@ -251,8 +252,8 @@ for workload in W1 W2 W3 W4 W5; do
     PLUGIN_PLACEHOLDERS=1 WORKLOAD_SIZES_M=1 REPEATS=1 RESUME=0 \
     RESULTS_ROOT="$SUITE_WORK/$workload" \
     DB_ROOT="$DB_ROOT/preflight-suite/$workload" \
-    "$PIPELINE_DIR/03_run_experiments.sh"
-  "$PYTHON" "$PIPELINE_DIR/04_generate_graphs.py" \
+    "$LIB/run_experiment.sh"
+  "$PYTHON" "$LIB/summarize_runs.py" \
     --results "$SUITE_WORK/$workload" --summary-only
 done
 "$PYTHON" - "$SUITE_WORK" "$([[ -d controller ]] && echo 1 || echo 0)" <<'PY'
@@ -295,7 +296,7 @@ echo "=== step 7: write the marker ==="
 # without controller/ the marker records it as absent, as before.
 plugin_args=()
 if [[ -d controller ]]; then plugin_args=(--plugin "$CONTROLLER_PLUGIN"); fi
-"$PYTHON" "$PIPELINE_DIR/preflight_marker.py" write \
+"$PYTHON" "$LIB/preflight_marker.py" write \
   --marker "$PREFLIGHT_MARKER" --db-bench "$DB_BENCH" "${plugin_args[@]}" \
   --passed "${passed[@]}" --skipped "${skipped[@]}"
 echo "passed: ${passed[*]}"

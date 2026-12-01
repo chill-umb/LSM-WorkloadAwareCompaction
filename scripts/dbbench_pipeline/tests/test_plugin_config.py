@@ -14,7 +14,7 @@ import research_objective
 PIPELINE = Path(__file__).resolve().parents[1]
 ROOT = PIPELINE.parents[1]
 spec = importlib.util.spec_from_file_location(
-    "plugin_config", PIPELINE / "plugin_config.py")
+    "plugin_config", PIPELINE / "lib" / "plugin_config.py")
 pc = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pc)
 CONTRACT, _ = research_objective.load_contract()

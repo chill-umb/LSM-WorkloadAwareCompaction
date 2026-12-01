@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """ACT-4: the patched db_bench at m = 1 against stock RocksDB (PATHWAYS
-Pathway A §6; plan §6.4 step 4). Reads the runs 22_check_native_parity.sh
+Pathway A §6; plan §6.4 step 4). Reads the runs check_native_parity.sh
 wrote, <work>/pair-NN/{stock,patched}/.
 
 "Stock" is upstream RocksDB with none of the fork's changes (config.sh

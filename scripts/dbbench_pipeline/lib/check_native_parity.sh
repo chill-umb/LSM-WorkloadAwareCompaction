@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ACT-4 (PATHWAYS Pathway A §6; plan §6.4 step 4): PARITY_PAIRS pairs of runs
 # at 1M operations, T=2, of stock RocksDB (01c) and the patched db_bench with
-# every level target multiplier set to 1, then 22_check_native_parity.py.
+# every level target multiplier set to 1, then check_native_parity.py.
 # Both arms run the same flags as 03 (dbbench_shared_flags), native leveled
 # compaction, and the same upstream benchmark sequence; the explicit flush
 # makes the fork's waitforcompaction (which flushes) and stock's (which does
@@ -13,17 +13,18 @@
 # PARITY_CHECK=arch5 runs ARCH-5 (PATHWAYS H §9) the same way on the patched
 # binary alone: the native arm (the patched arm above) against the controller
 # plugin in hold-only mode from n_w to the drain, judged by the same checks.
-# Each hold run must also pass 28_check_plugin_run.py: the plugin started,
+# Each hold run must also pass check_plugin_run.py: the plugin started,
 # logged completely and never called SetOptions. Its config is composed with
 # smoke placeholders and no prices file, since hold-only only logs those
 # values, so a prices file it does not need cannot fail the check.
 set -Eeuo pipefail
 
-PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB="$PIPELINE_DIR/lib"
 PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
-source "$PIPELINE_DIR/config.sh"
+source "$LIB/config.sh"
 
 if [[ "$PYTHON_VENV" = /* ]]; then
   PYTHON="$PYTHON_VENV/bin/python"
@@ -53,7 +54,7 @@ done
 # stock build loads the stock library from its build directory).
 declare -A IDENTITY=()
 for arm in "${ARMS[@]}"; do
-  IDENTITY[$arm]="$("$PYTHON" "$PIPELINE_DIR/preflight_marker.py" identity \
+  IDENTITY[$arm]="$("$PYTHON" "$LIB/preflight_marker.py" identity \
     --db-bench "${BINARY[$arm]}")"
 done
 if [[ "$PARITY_CHECK" == arch5 ]]; then
@@ -97,7 +98,7 @@ for (( pair = 1; pair <= PARITY_PAIRS; pair++ )); do
     [[ "$arm" == stock ]] || extra=(--level_target_multipliers="$ones"
                                     --rl_host_log="$dir/host_log.jsonl")
     if [[ "$arm" == hold ]]; then
-      "$PYTHON" "$PIPELINE_DIR/plugin_config.py" --arm hold \
+      "$PYTHON" "$LIB/plugin_config.py" --arm hold \
         --objective-mode read --family assoc \
         --bounds "$ACTION_BOUNDS_FILE" --settings "$CONTROLLER_RULES_FILE" \
         --prices "$WORK/no_prices.json" --admission config/admission_test.json \
@@ -141,7 +142,7 @@ for (( pair = 1; pair <= PARITY_PAIRS; pair++ )); do
       exit 1
     }
     if [[ "$arm" == hold ]]; then
-      "$PYTHON" "$PIPELINE_DIR/28_check_plugin_run.py" \
+      "$PYTHON" "$LIB/check_plugin_run.py" \
         --stdout "$dir/stdout.txt" --decisions "$dir/decisions.jsonl" \
         --transitions "$dir/transitions.jsonl" --mode hold-only \
         --output "$dir/plugin_check.json" || exit 1
@@ -149,7 +150,7 @@ for (( pair = 1; pair <= PARITY_PAIRS; pair++ )); do
   done
 done
 
-"$PYTHON" "$PIPELINE_DIR/22_check_native_parity.py" "$WORK" \
+"$PYTHON" "$LIB/check_native_parity.py" "$WORK" \
   --arms "${ARMS[@]}" --criterion "$CRITERION" \
   --stall-fraction-margin "$PARITY_STALL_FRACTION_MARGIN" \
   --output "$WORK/${PARITY_CHECK}_report.json"

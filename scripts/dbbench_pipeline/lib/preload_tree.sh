@@ -6,7 +6,7 @@
 # workload, repeat and arm, then opens a checked copy (TREE_DIR).
 #
 #   CONFIRM_PRELOAD=YES SIZE_RATIOS=4 MAX_BYTES_FOR_LEVEL_BASE=134217728 \
-#     L0_COMPACTION_TRIGGER=4 scripts/dbbench_pipeline/31_preload_tree.sh
+#     L0_COMPACTION_TRIGGER=4 scripts/dbbench_pipeline/lib/preload_tree.sh
 #
 # The setting is SIZE_RATIOS (one T), MAX_BYTES_FOR_LEVEL_BASE and
 # L0_COMPACTION_TRIGGER; the geometry, keys, seed and memory cap are
@@ -22,11 +22,12 @@
 # <folder>.failed-<UTC time>, with its evidence, and the stage exits 1.
 set -Eeuo pipefail
 
-PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB="$PIPELINE_DIR/lib"
 PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
-source "$PIPELINE_DIR/config.sh"
+source "$LIB/config.sh"
 
 [[ $# -eq 0 ]] || { echo "Unexpected argument: $1" >&2; exit 2; }
 if [[ "${CONFIRM_PRELOAD:-}" != "YES" ]]; then
@@ -85,22 +86,22 @@ if (( LONG_TREE )); then
   done
   plugin_args=()
   [[ ! -d controller ]] || plugin_args=(--plugin "$CONTROLLER_PLUGIN")
-  "$PYTHON" "$PIPELINE_DIR/preflight_marker.py" check --marker "$PREFLIGHT_MARKER" \
+  "$PYTHON" "$LIB/preflight_marker.py" check --marker "$PREFLIGHT_MARKER" \
     --db-bench "$DB_BENCH" ${plugin_args[@]+"${plugin_args[@]}"} --arms native \
     --suite || {
     echo "Refusing a ${PRELOAD_KEYS}-key tree without a matching preflight;" \
-         "run 13_run_preflight_verification.sh first." >&2
+         "run 01_preflight.sh first." >&2
     exit 7
   }
 fi
 
-DBBENCH_SHA256="$("$PYTHON" "$PIPELINE_DIR/preflight_marker.py" identity --db-bench "$DB_BENCH")"
+DBBENCH_SHA256="$("$PYTHON" "$LIB/preflight_marker.py" identity --db-bench "$DB_BENCH")"
 [[ "$TREE_ROOT" = /* ]] || TREE_ROOT="$PROJECT_ROOT/$TREE_ROOT"
 TREE="$TREE_ROOT/T${T}-l1${L1_MIB}-k${K}-n${PRELOAD_KEYS}-s${PRELOAD_SEED}"
 if [[ -f "$TREE/COMPLETED" ]]; then
   # A completed tree is reused only by the binary that built it (03 checks
   # the rest when a run opens it).
-  "$PYTHON" "$PIPELINE_DIR/tree_identity.py" match "$TREE" \
+  "$PYTHON" "$LIB/tree_identity.py" match "$TREE" \
     --dbbench-sha256 "$DBBENCH_SHA256" > /dev/null ||
     refuse "$TREE exists and does not fit this db_bench; move it away."
   echo "[tree] reusing $TREE"
@@ -179,7 +180,7 @@ grep -q '^RL_SETTLED ok=1' "$TREE/load.out" || failed "the load did not settle"
 mv "$TREE/db/LOG" "$TREE/LOG.load" 2>/dev/null || true
 rm -f "$TREE"/db/LOG.old.*
 seconds="$(awk -v a="$start_ns" -v b="$end_ns" 'BEGIN { printf "%.3f", (b - a) / 1e9 }')"
-"$PYTHON" "$PIPELINE_DIR/tree_identity.py" record "$TREE" \
+"$PYTHON" "$LIB/tree_identity.py" record "$TREE" \
   --keys "$PRELOAD_KEYS" --seed "$PRELOAD_SEED" \
   --dbbench-sha256 "$DBBENCH_SHA256" --seconds "$seconds" \
   --host-log "$TREE/host_log_load.jsonl" --load-out "$TREE/load.out" \

@@ -1,4 +1,4 @@
-"""28_check_plugin_run.py on synthetic plugin logs, each check failing on the
+"""check_plugin_run.py on synthetic plugin logs, each check failing on the
 defect it names; and 03's hold and turn_vdn arms end to end with a stub
 db_bench that writes those logs: the config composed and passed, the
 fingerprint's plugin segment parsing in fingerprint.py, the arm checked and scored, and
@@ -17,7 +17,7 @@ from tests.test_run_experiments import (FIXTURE, STUB, run03, run04, select,
 
 PIPELINE = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location(
-    "check_plugin_run", PIPELINE / "28_check_plugin_run.py")
+    "check_plugin_run", PIPELINE / "lib" / "check_plugin_run.py")
 check28 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check28)
 

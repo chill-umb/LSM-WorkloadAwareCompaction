@@ -3,18 +3,19 @@
 # controller plugin's hold and turn_vdn arms. db_bench generates every workload.
 set -Eeuo pipefail
 
-PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB="$PIPELINE_DIR/lib"
 PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
-source "$PIPELINE_DIR/config.sh"
+source "$LIB/config.sh"
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   cat <<'USAGE'
 Usage:
-  CONFIRM_EXPERIMENTS=YES scripts/dbbench_pipeline/03_run_experiments.sh
+  CONFIRM_EXPERIMENTS=YES scripts/dbbench_pipeline/lib/run_experiment.sh
 
-Configuration is read from scripts/dbbench_pipeline/config.sh and can be
+Configuration is read from scripts/dbbench_pipeline/lib/config.sh and can be
 overridden with environment variables.
 
 Arms (each settles after the load and is scored from the first mixgraph
@@ -40,7 +41,7 @@ operation to the end of the drain; PATHWAYS H §5):
                      in the fingerprint.
 Each controller arm's config is composed by plugin_config.py, priced for
 CONTROLLER_OBJECTIVE_MODE, and refused while a value it needs is
-undecided; every controller run is checked by 28_check_plugin_run.py.
+undecided; every controller run is checked by check_plugin_run.py.
 USAGE
   exit 0
 fi
@@ -106,8 +107,8 @@ fi
 # The binary's identity (metadata dbbench_sha256, fingerprint binary<sha>):
 # db_bench as loaded, i.e. the executable plus the librocksdb it loads, where
 # all the fork's code is. A file hash of db_bench alone misses a fork change.
-DBBENCH_SHA256="$("$PYTHON" "$PIPELINE_DIR/preflight_marker.py" identity --db-bench "$DB_BENCH")"
-# Written by 01_build_rocksdb.sh. A build directory predating it records the
+DBBENCH_SHA256="$("$PYTHON" "$LIB/preflight_marker.py" identity --db-bench "$DB_BENCH")"
+# Written by build_rocksdb.sh. A build directory predating it records the
 # architecture as unrecorded rather than blocking the run.
 BUILD_PROVENANCE="$(dirname "$DB_BENCH")/build_provenance.env"
 ROCKSDB_PORTABLE_BUILT="unrecorded"
@@ -439,7 +440,7 @@ if (( CONTROLLER_MATRIX )) && [[ "$PLUGIN_PLACEHOLDERS" == 1 ]]; then
 fi
 PRICES_STATUS=""
 if [[ -n "$PRICES_SHA256" ]]; then
-  PRICES_STATUS="$(PYTHONPATH="$PIPELINE_DIR" "$PYTHON" - "$PRICES_FILE" <<'PY'
+  PRICES_STATUS="$(PYTHONPATH="$LIB" "$PYTHON" - "$PRICES_FILE" <<'PY'
 import json, sys
 import research_objective
 try:
@@ -558,7 +559,7 @@ compose_plugin_config() {  # $1=arm, $2=output, $3=learner seed
   if [[ "$1" == hold && -n "$HOLD_K0_CAP" ]]; then
     learner_flag+=(--hold-k0-cap "$HOLD_K0_CAP")
   fi
-  "$PYTHON" "$PIPELINE_DIR/plugin_config.py" --arm "$1" \
+  "$PYTHON" "$LIB/plugin_config.py" --arm "$1" \
     --objective-mode "$CONTROLLER_OBJECTIVE_MODE" --family "$WORKLOAD_FAMILY" \
     --bounds "$ACTION_BOUNDS_FILE" --settings "$CONTROLLER_RULES_FILE" \
     --prices "$PRICES_FILE" --admission config/admission_test.json \
@@ -631,7 +632,7 @@ if [[ -n "$TREE_DIR" ]]; then
     echo "A tree has one T; give SIZE_RATIOS one value." >&2
     exit 1
   }
-  mapfile -t tree_values < <("$PYTHON" "$PIPELINE_DIR/tree_identity.py" match \
+  mapfile -t tree_values < <("$PYTHON" "$LIB/tree_identity.py" match \
     "$TREE_DIR" --dbbench-sha256 "$DBBENCH_SHA256" \
     --option size_ratio="$SIZE_RATIOS" \
     --option write_buffer_size="$WRITE_BUFFER_SIZE" \
@@ -651,7 +652,7 @@ if [[ -n "$TREE_DIR" ]]; then
   LOAD_PERCENT=0
 elif [[ -n "$SUITE_WORKLOAD" ]] && (( LONG_MATRIX )); then
   echo "A long suite run starts from its setting's preloaded tree (D-27):" \
-       "set TREE_DIR (31_preload_tree.sh builds it)." >&2
+       "set TREE_DIR (preload_tree.sh builds it)." >&2
   exit 1
 fi
 if (( ! TREE_MODE )); then
@@ -735,7 +736,7 @@ fi
 # and D-29 §6: a long suite run needs the contract edit that lists its
 # family as a suite workload (decoupled query and sizes), unless diagnostic.
 if [[ -n "$SUITE_WORKLOAD" ]]; then
-  PYTHONPATH="$PIPELINE_DIR" "$PYTHON" - config/research_objective_contract.json "$WORKLOAD_FAMILY" \
+  PYTHONPATH="$LIB" "$PYTHON" - config/research_objective_contract.json "$WORKLOAD_FAMILY" \
     "$LONG_MATRIX" "$DIAGNOSTIC_RUN" "$MIX_GET_RATIO" "$MIX_PUT_RATIO" \
     "$MIX_SEEK_RATIO" "$MIX_INSERT_RATIO" "$MIX_PHASE_MIXES" "$WORKLOAD_SKEW" \
     "$KEYRANGE_NUM" "$KEYRANGE_DIST_A" "$KEYRANGE_DIST_B" "$KEYRANGE_DIST_C" \
@@ -854,12 +855,12 @@ if [[ -d controller ]]; then plugin_args=(--plugin "$CONTROLLER_PLUGIN"); fi
 [[ -z "$SUITE_WORKLOAD" ]] || plugin_args+=(--suite)
 for size_m in $WORKLOAD_SIZES_M; do
   if (( size_m > PREFLIGHT_SHORT_RUN_MAX_M )); then
-    "$PYTHON" "$PIPELINE_DIR/preflight_marker.py" check \
+    "$PYTHON" "$LIB/preflight_marker.py" check \
       --marker "$PREFLIGHT_MARKER" --db-bench "$DB_BENCH" \
       ${plugin_args[@]+"${plugin_args[@]}"} \
       --arms "$EXPERIMENT_ARMS" || {
       echo "Refusing a ${size_m}M run without a matching preflight;" \
-           "run 13_run_preflight_verification.sh first." >&2
+           "run 01_preflight.sh first." >&2
       exit 7
     }
     break
@@ -949,7 +950,7 @@ for name in SUITE_WORKLOAD TREE_SHA256; do
   fi
 done
 
-cp "$PIPELINE_DIR/config.sh" "$RESULTS_ROOT/config.sh"
+cp "$LIB/config.sh" "$RESULTS_ROOT/config.sh"
 {
   printf 'WORKLOAD_SIZES_M=%q\n' "$WORKLOAD_SIZES_M"
   printf 'WORKLOAD_PROFILE=%q\n' "$WORKLOAD_PROFILE"
@@ -1198,7 +1199,7 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
     keys="$TREE_KEYS" existing_db=1
     local script='cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5" && shift 5 && exec "$@"'
     copy_and_check=(bash -c "$script" copy-and-check "$TREE_DIR/db" "$db_dir"
-                    "$PYTHON" "$PIPELINE_DIR/tree_identity.py" "$TREE_SHA256")
+                    "$PYTHON" "$LIB/tree_identity.py" "$TREE_SHA256")
   fi
   [[ -z "$mix_phases" ]] || phases_flag=(--mix_phases="$mix_phases")
   command=(
@@ -1389,7 +1390,7 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
   if is_controller_arm "$arm"; then
     local plugin_mode=hold-only
     ! is_turn_arm "$arm" || plugin_mode=turn
-    "$PYTHON" "$PIPELINE_DIR/28_check_plugin_run.py" \
+    "$PYTHON" "$LIB/check_plugin_run.py" \
       --stdout "$result_dir/run.log" \
       --decisions "$result_dir/decisions.jsonl" \
       --transitions "$result_dir/transitions.jsonl" --mode "$plugin_mode" \
@@ -1407,7 +1408,7 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
   keep_run_manifest "$db_dir" "$result_dir"
   # The prices the run is recorded under (OBJ-2); 04 prices it with these.
   [[ -z "$PRICES_SHA256" ]] || cp "$PRICES_FILE" "$result_dir/prices.json"
-  "$PYTHON" "$PIPELINE_DIR/compaction_measurements.py" \
+  "$PYTHON" "$LIB/compaction_measurements.py" \
     "$result_dir/host_log.jsonl" --num-levels "$NUM_LEVELS" \
     --output "$result_dir/compaction_measurements.json" || {
       echo "Incomplete compaction measurements; keeping database and logs: $result_dir" >&2
@@ -1473,4 +1474,4 @@ done
 echo
 echo "Experiments complete: $RESULTS_ROOT"
 echo "Generate graphs with:"
-echo "  $PYTHON scripts/dbbench_pipeline/04_generate_graphs.py --results '$RESULTS_ROOT'"
+echo "  $PYTHON scripts/dbbench_pipeline/lib/summarize_runs.py --results '$RESULTS_ROOT'"

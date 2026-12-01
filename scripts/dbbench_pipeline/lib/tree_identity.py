@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A preloaded tree's identity and record (PREREGISTRATION D-27 §4).
 
-31_preload_tree.sh builds one tree per setting and records it here; every run
+preload_tree.sh builds one tree per setting and records it here; every run
 of 03 on that tree opens a copy, checked against the identity first.
 
 The identity is the sha256 of the tree's file list with sizes and of the

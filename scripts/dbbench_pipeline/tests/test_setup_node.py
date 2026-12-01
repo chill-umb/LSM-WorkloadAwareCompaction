@@ -1,4 +1,4 @@
-"""00_install_dependencies.sh on a fake node: a sysfs and /etc tree in a
+"""00_setup_machine.sh on a fake node: a sysfs and /etc tree in a
 temporary folder, and stand-ins for sudo, apt, dpkg-query, the compiler,
 systemd, loginctl, git and python3 that record what they are asked and keep
 the node's state in files. Checks that `check` changes nothing and names
@@ -16,7 +16,7 @@ import unittest
 from pathlib import Path
 
 PIPELINE = Path(__file__).resolve().parents[1]
-SCRIPT = PIPELINE / "00_install_dependencies.sh"
+SCRIPT = PIPELINE / "00_setup_machine.sh"
 
 # One stand-in, dispatched on its own name. $STATE holds the node's state,
 # $CALLS every call, $SUDO_CALLS what ran as root.
@@ -188,7 +188,7 @@ class SetupNodeTest(unittest.TestCase):
         self.assertEqual(self.thp.read_text().strip(), "madvise")
         # The same at every boot: the helper is node_tuning.sh, the unit runs it.
         helper = self.root / "sbin" / "lsm-node-tuning"
-        self.assertEqual(helper.read_bytes(), (PIPELINE / "node_tuning.sh").read_bytes())
+        self.assertEqual(helper.read_bytes(), (PIPELINE / "lib" / "node_tuning.sh").read_bytes())
         self.assertTrue(os.access(helper, os.X_OK))
         unit = (self.root / "etc" / "systemd" / "system" / "lsm-node-tuning.service").read_text()
         self.assertIn(f"ExecStart={helper}", unit)
@@ -229,7 +229,7 @@ class SetupNodeTest(unittest.TestCase):
         self.assertEqual(ran.returncode, 1)
         self.assertIn("[boot tuning] NOT READY", ran.stdout)
         self.assertEqual(self.setup_node().returncode, 0)
-        self.assertEqual(helper.read_bytes(), (PIPELINE / "node_tuning.sh").read_bytes())
+        self.assertEqual(helper.read_bytes(), (PIPELINE / "lib" / "node_tuning.sh").read_bytes())
 
     def test_setting_up_refuses_while_a_db_bench_runs(self):
         fake = self.root / "db_bench"
@@ -276,7 +276,7 @@ class SetupNodeTest(unittest.TestCase):
         (cpu / "smt" / "control").write_text("notsupported\n")
         for n in range(4):
             shutil.rmtree(cpu / f"cpu{n}" / "cpufreq")
-        ran = subprocess.run(["bash", str(PIPELINE / "node_tuning.sh")],
+        ran = subprocess.run(["bash", str(PIPELINE / "lib" / "node_tuning.sh")],
                              env={**self.env}, capture_output=True, text=True)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertEqual(ran.stdout.strip(),
@@ -294,7 +294,7 @@ class SetupNodeTest(unittest.TestCase):
             governor = cpu / f"cpu{n}" / "cpufreq" / "scaling_governor"
             governor.unlink()
             governor.mkdir()
-        ran = subprocess.run(["bash", str(PIPELINE / "node_tuning.sh")],
+        ran = subprocess.run(["bash", str(PIPELINE / "lib" / "node_tuning.sh")],
                              env={**self.env}, capture_output=True, text=True)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertEqual(ran.stderr, "")

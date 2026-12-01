@@ -182,7 +182,7 @@ class PhaseTest(unittest.TestCase):
 
     def test_04_writes_phases_csv(self):
         ran = subprocess.run(
-            ["python3", str(PIPELINE / "04_generate_graphs.py"), "--results",
+            ["python3", str(PIPELINE / "lib" / "summarize_runs.py"), "--results",
              str(self.run.root), "--summary-only"], capture_output=True, text=True)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         with (self.run.root / "graphs" / "phases.csv").open() as handle:
@@ -194,7 +194,7 @@ class PhaseTest(unittest.TestCase):
 
     def test_compaction_measurements_read_a_phased_log(self):
         ran = subprocess.run(
-            ["python3", str(PIPELINE / "compaction_measurements.py"),
+            ["python3", str(PIPELINE / "lib" / "compaction_measurements.py"),
              str(self.run.dir / "host_log.jsonl"), "--num-levels", "2",
              "--output", str(self.run.root / "cm.json")],
             capture_output=True, text=True)

@@ -1,5 +1,5 @@
 """Stage 38, one machine's calibration (owner, 2026-11-08):
-38_machine_calibration.py's fits (the read prices through stage 18's own
+machine_calibration.py's fits (the read prices through stage 18's own
 round_record, q-bar from 04's summaries, c_set through 37's c_set, the
 compose outputs), the machine base through stage 30, 36's per-workload
 q-bar file, and the two shell stages' refusals and dry runs."""
@@ -32,8 +32,8 @@ def _module(name, file):
     return module
 
 
-m38 = _module("machine_calibration", "38_machine_calibration.py")
-stage30 = _module("provisional_prices_v2_38", "30_provisional_prices_v2.py")
+m38 = _module("machine_calibration", "lib/machine_calibration.py")
+stage30 = _module("provisional_prices_v2_38", "lib/provisional_prices_v2.py")
 CORE = 1.5e-5
 # Three rounds' t_f: median 0.5 us. tree() reads blocks at 1 us each and
 # seeks at t_sk = 2 us per run.
@@ -172,7 +172,7 @@ class ReadsTest(unittest.TestCase):
     def test_the_reads_command(self):
         write_rounds(self.root / "reads")
         (self.root / "base.json").write_text(json.dumps(base_record()))
-        args = [str(PIPELINE / "38_machine_calibration.py"), "reads",
+        args = [str(PIPELINE / "lib" / "machine_calibration.py"), "reads",
                 "--runs", str(self.root / "reads"), "--base", str(self.root / "base.json"),
                 "--db-bench-sha256", "c" * 64, "--out", str(self.root / "out.json")]
         done = subprocess.run(["python3", *args], capture_output=True, text=True)
@@ -269,7 +269,7 @@ class ComposeTest(unittest.TestCase):
 
     def run38(self, *extra):
         r = self.root
-        args = ["python3", str(PIPELINE / "38_machine_calibration.py"), "compose"]
+        args = ["python3", str(PIPELINE / "lib" / "machine_calibration.py"), "compose"]
         for s in self.summaries:
             args += ["--native", s]
         args += ["--prices", str(r / "prices.json"), "--reference", str(r / "ref.json"),
@@ -337,7 +337,7 @@ class ShellStagesTest(unittest.TestCase):
                               text=True, env=full, cwd=REPO)
 
     def test_38_plan_and_refusals(self):
-        done = self.sh("38_calibrate_machine.sh", "plan", CAL_T="4",
+        done = self.sh("02_calibrate_machine.sh", "plan", CAL_T="4",
                        CAL_OPS="W1:20 W4:12", MACHINE_CAL_DIR=str(self.root / "cal"))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("W1 native, T4 setting 128:4, 20M operations", done.stdout)
@@ -347,18 +347,18 @@ class ShellStagesTest(unittest.TestCase):
         for env, msg in (({}, "CAL_T"), ({"CAL_T": "4", "CAL_OPS": "W7:5"}, "CAL_OPS"),
                          ({"CAL_T": "4", "CAL_PARTS": "natives sing"}, "unknown part"),
                          ({"CAL_T": "4", "CAL_READ_ROUNDS": "4"}, "CAL_READ_ROUNDS")):
-            done = self.sh("38_calibrate_machine.sh", "plan", **env)
+            done = self.sh("02_calibrate_machine.sh", "plan", **env)
             self.assertEqual(done.returncode, 5, (env, done.stderr))
             self.assertIn(msg, done.stderr)
-        done = self.sh("38_calibrate_machine.sh", "plan", CAL_T="4",
+        done = self.sh("02_calibrate_machine.sh", "plan", CAL_T="4",
                        CAL_OUT=str(self.root / "cal"))
         self.assertEqual(done.returncode, 5)
         self.assertIn("CAL_OUT is gone", done.stderr)
-        done = self.sh("38_calibrate_machine.sh", CAL_T="4",
+        done = self.sh("02_calibrate_machine.sh", CAL_T="4",
                        MACHINE_CAL_DIR=str(self.root / "cal"))
         self.assertEqual(done.returncode, 2)
         self.assertIn("CONFIRM_MACHINE_CALIBRATION", done.stderr)
-        done = self.sh("38_calibrate_machine.sh", CAL_T="4", CONFIRM_MACHINE_CALIBRATION="YES",
+        done = self.sh("02_calibrate_machine.sh", CAL_T="4", CONFIRM_MACHINE_CALIBRATION="YES",
                        NVME=str(self.root / "db"), BASE_PRICES_FILE=str(self.root / "none"),
                        MACHINE_CAL_DIR=str(self.root / "cal"))
         self.assertEqual(done.returncode, 5)
@@ -367,7 +367,7 @@ class ShellStagesTest(unittest.TestCase):
     def test_38b_dry_run_puts_the_suite_memtable_on_the_memtable_runs_only(self):
         build = stub_db_bench(self.root)
         out = self.root / "cost"
-        done = self.sh("38b_cost_model_runs.sh", CALIB_DRY_RUN="1", OUT=str(out),
+        done = self.sh("lib/cost_model_runs.sh", CALIB_DRY_RUN="1", OUT=str(out),
                        DBS=str(self.root / "dbs"), CALIB_REPEATS="1",
                        DBBENCH_BUILD_DIR=str(build),
                        CALIB_MT_WRITE_BUFFER="16777216", CALIB_MTFILL_KEYS="7680")
@@ -384,7 +384,7 @@ class ShellStagesTest(unittest.TestCase):
         self.assertIn("--writes=7680", flags("r1-quiet-mtfill"))
         self.assertEqual(flags("r1-quiet-mtempty")[-1], "--write_buffer_size=16777216")
         self.assertEqual(flags("r1-quiet-hit"), ["--write_buffer_size=2097152"])
-        done = self.sh("38b_cost_model_runs.sh", CALIB_DRY_RUN="1", OUT=str(self.root / "c2"),
+        done = self.sh("lib/cost_model_runs.sh", CALIB_DRY_RUN="1", OUT=str(self.root / "c2"),
                        DBS=str(self.root / "dbs"), DBBENCH_BUILD_DIR=str(build),
                        CALIB_MT_WRITE_BUFFER="16M")
         self.assertNotEqual(done.returncode, 0)
@@ -393,15 +393,15 @@ class ShellStagesTest(unittest.TestCase):
     def test_36_takes_each_workloads_q_bar_from_the_file(self):
         q = self.root / "qbar.json"
         q.write_text(json.dumps({"W1": 61000.5, "W3": 95000}))
-        done = self.sh("36_rl_batch.sh", "plan", RL_QBAR_FILE=str(q), MACHINE_CAL="off",
+        done = self.sh("lib/run_block.sh", "plan", RL_QBAR_FILE=str(q), MACHINE_CAL="off",
                        RL_WORKLOADS="W1 W3", RL_MODES="write", RL_T="3")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("q-bar 61000.5 W1 T3", done.stdout)
         self.assertIn("q-bar 95000.0 W3 T3", done.stdout)
-        done = self.sh("36_rl_batch.sh", "plan", RL_WORKLOADS="W1", RL_T="3",
+        done = self.sh("lib/run_block.sh", "plan", RL_WORKLOADS="W1", RL_T="3",
                        MACHINE_CAL="off")
         self.assertIn("q-bar 50000 W1", done.stdout)
-        done = self.sh("36_rl_batch.sh", RL_QBAR_FILE=str(q), RL_WORKLOADS="W1 W2",
+        done = self.sh("lib/run_block.sh", RL_QBAR_FILE=str(q), RL_WORKLOADS="W1 W2",
                        NVME=str(self.root / "db"), MACHINE_CAL="off")
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("no q-bar for W2", done.stderr + done.stdout)
@@ -444,7 +444,7 @@ class SandboxTest(unittest.TestCase):
                    CAL_OPS="W1:25", BASE_PRICES_FILE=str(self.base / "base.json"),
                    PRICES_FILE=str(self.base / "ref.json"))
         done = subprocess.run(
-            ["bash", str(self.repo / "scripts" / "dbbench_pipeline" / "38_calibrate_machine.sh")],
+            ["bash", str(self.repo / "scripts" / "dbbench_pipeline" / "02_calibrate_machine.sh")],
             cwd=self.repo, env=env, capture_output=True, text=True, timeout=600)
         cal = self.base / "cal"
         # The cost part was not asked for, so the fit stops at the foreground
@@ -479,7 +479,7 @@ class SandboxTest(unittest.TestCase):
         # the parts still missing instead of sealing a partial calibration.
         env["CAL_PARTS"] = "reads"
         done = subprocess.run(
-            ["bash", str(self.repo / "scripts" / "dbbench_pipeline" / "38_calibrate_machine.sh")],
+            ["bash", str(self.repo / "scripts" / "dbbench_pipeline" / "02_calibrate_machine.sh")],
             cwd=self.repo, env=env, capture_output=True, text=True, timeout=600)
         self.assertEqual(done.returncode, 5, done.stdout[-3000:] + done.stderr[-3000:])
         self.assertIn("reads: done before; skipped", done.stdout)
@@ -506,7 +506,7 @@ def calibration_dir(root: Path, qbar=None, c_set=0.0042) -> Path:
 
 
 def seal(d: Path, db_root: Path, workloads=("W1", "W2", "W3", "W4", "W5")):
-    args = ["python3", str(PIPELINE / "38_machine_calibration.py"), "seal",
+    args = ["python3", str(PIPELINE / "lib" / "machine_calibration.py"), "seal",
             "--dir", str(d), "--db-root", str(db_root), "--db-bench-sha256", "b" * 64,
             "--setting", "T3 128:4"]
     for w in workloads:
@@ -515,7 +515,7 @@ def seal(d: Path, db_root: Path, workloads=("W1", "W2", "W3", "W4", "W5")):
 
 
 def status(d: Path, db_root: Path):
-    return subprocess.run(["python3", str(PIPELINE / "38_machine_calibration.py"), "status",
+    return subprocess.run(["python3", str(PIPELINE / "lib" / "machine_calibration.py"), "status",
                            "--dir", str(d), "--db-root", str(db_root)],
                           capture_output=True, text=True)
 
@@ -607,10 +607,10 @@ class OncePerMachineShellTest(unittest.TestCase):
     def test_38_on_a_sealed_machine_does_nothing(self):
         d = calibration_dir(self.root)
         self.assertEqual(seal(d, self.db).returncode, 0)
-        done = self.sh("38_calibrate_machine.sh", "plan", CAL_T="3", MACHINE_CAL_DIR=str(d))
+        done = self.sh("02_calibrate_machine.sh", "plan", CAL_T="3", MACHINE_CAL_DIR=str(d))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("SEALED already", done.stdout)
-        done = self.sh("38_calibrate_machine.sh", CAL_T="3", CONFIRM_MACHINE_CALIBRATION="YES",
+        done = self.sh("02_calibrate_machine.sh", CAL_T="3", CONFIRM_MACHINE_CALIBRATION="YES",
                        NVME=str(self.db), MACHINE_CAL_DIR=str(d))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("calibrated already", done.stdout)
@@ -619,14 +619,14 @@ class OncePerMachineShellTest(unittest.TestCase):
         record = json.loads((d / "MACHINE_CALIBRATED").read_text())
         record["machine"]["machine_id"] = "another"
         (d / "MACHINE_CALIBRATED").write_text(json.dumps(record))
-        done = self.sh("38_calibrate_machine.sh", CAL_T="3", CONFIRM_MACHINE_CALIBRATION="YES",
+        done = self.sh("02_calibrate_machine.sh", CAL_T="3", CONFIRM_MACHINE_CALIBRATION="YES",
                        NVME=str(self.db), MACHINE_CAL_DIR=str(d))
         self.assertEqual(done.returncode, 5)
         self.assertIn("another machine's calibration", done.stderr)
         self.assertFalse(self.db.exists())
 
     def test_36_refuses_without_a_calibration_or_beside_given_files(self):
-        done = self.sh("36_rl_batch.sh", "plan", RL_WORKLOADS="W1", RL_T="3",
+        done = self.sh("lib/run_block.sh", "plan", RL_WORKLOADS="W1", RL_T="3",
                        NVME=str(self.db), MACHINE_CAL_DIR=str(self.root / "none"))
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("no usable calibration of this machine", done.stderr)
@@ -634,16 +634,16 @@ class OncePerMachineShellTest(unittest.TestCase):
         self.assertEqual(seal(d, self.db).returncode, 0)
         for name, value in (("PRICES_FILE", "p.json"), ("RL_QBAR_FILE", "q.json"),
                             ("TURN_SETTINGS_FILE", "t.json"), ("RL_QBAR_STANDIN", "50000")):
-            done = self.sh("36_rl_batch.sh", "plan", RL_WORKLOADS="W1", RL_T="3",
+            done = self.sh("lib/run_block.sh", "plan", RL_WORKLOADS="W1", RL_T="3",
                            NVME=str(self.db), MACHINE_CAL_DIR=str(d), **{name: value})
             self.assertNotEqual(done.returncode, 0, name)
             self.assertIn(f"{name} given, but MACHINE_CAL=on", done.stderr)
-        done = self.sh("36_rl_batch.sh", "plan", RL_WORKLOADS="W1 W4", RL_T="3",
+        done = self.sh("lib/run_block.sh", "plan", RL_WORKLOADS="W1 W4", RL_T="3",
                        NVME=str(self.db), MACHINE_CAL_DIR=str(d))
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("q-bar 61000.5 W1", done.stdout)
         self.assertIn("q-bar 45000.0 W4", done.stdout)
-        done = self.sh("36_rl_batch.sh", "plan", RL_WORKLOADS="W1", RL_T="3",
+        done = self.sh("lib/run_block.sh", "plan", RL_WORKLOADS="W1", RL_T="3",
                        NVME=str(self.db), MACHINE_CAL_DIR=str(d), MACHINE_CAL="maybe")
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("on or off", done.stderr)
@@ -656,9 +656,9 @@ class OncePerMachineShellTest(unittest.TestCase):
         shutil.copytree(PIPELINE, pipe, ignore=shutil.ignore_patterns("__pycache__", "tests"))
         shutil.copytree(REPO / "config", repo / "config")
         log = self.root / "runs.txt"
-        (pipe / "31_preload_tree.sh").write_text(
+        (pipe / "lib" / "preload_tree.sh").write_text(
             f"#!/usr/bin/env bash\necho TREE_DIR={self.root / 'tree'}\n")
-        (pipe / "03_run_experiments.sh").write_text(
+        (pipe / "lib" / "run_experiment.sh").write_text(
             "#!/usr/bin/env bash\n"
             f'echo "$SUITE_WORKLOAD $CONTROLLER_OBJECTIVE_MODE $CONTROLLER_QBAR_STANDIN '
             f'$PRICES_FILE $TURN_SETTINGS_FILE $MACHINE_CAL_ID" >> {log}\n')
@@ -669,7 +669,7 @@ class OncePerMachineShellTest(unittest.TestCase):
         d = calibration_dir(self.root)
         self.assertEqual(seal(d, self.db).returncode, 0)
         cal_id = status(d, self.db).stdout.splitlines()[-1].split("=")[1]
-        done = self.sh("36_rl_batch.sh", pipeline=pipe, cwd=repo, RL_WORKLOADS="W1 W3",
+        done = self.sh("lib/run_block.sh", pipeline=pipe, cwd=repo, RL_WORKLOADS="W1 W3",
                        RL_MODES="read write", RL_T="3", RL_ARMS="turn_vdn", NVME=str(self.db),
                        MACHINE_CAL_DIR=str(d), PYTHON_VENV=str(self.root / "venv"),
                        ALLOW_ROOT_DISK="1", MIN_FREE_GB="0", DBBENCH_CPUS="")
@@ -691,7 +691,7 @@ class TrimIn38bTest(unittest.TestCase):
             root = Path(tmp)
             build = stub_db_bench(root)
             done = subprocess.run(
-                [str(PIPELINE / "38b_cost_model_runs.sh")], capture_output=True, text=True,
+                [str(PIPELINE / "lib" / "cost_model_runs.sh")], capture_output=True, text=True,
                 cwd=REPO, env={**os.environ, "OUT": str(root / "cost"),
                                "DBS": str(root / "dbs"), "DBBENCH_BUILD_DIR": str(build),
                                "SSD_TRIM": "1", "SSD_TRIM_FAIL": "1"})
@@ -720,7 +720,7 @@ class FitToSealSandboxTest(unittest.TestCase):
         shutil.copytree(REPO / "rl_agent", repo / "rl_agent",
                         ignore=shutil.ignore_patterns("__pycache__", "tests"))
         self.log = base / "stub_calls.txt"
-        (pipe / "calibration_v2.py").write_text(
+        (pipe / "lib" / "calibration_v2.py").write_text(
             "import json, sys\n"
             f"open({str(self.log)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
             "args = sys.argv[1:]\n"
@@ -729,7 +729,7 @@ class FitToSealSandboxTest(unittest.TestCase):
             "    json.dump({'l0_merge_span_ops_percentiles': {'50': 9000.0},\n"
             "               'c_cr_combined': False}, open(out, 'w'))\n")
         (base / "fitted.json").write_text(json.dumps(priced6({"c_f": 2e-7})))
-        (pipe / "30_provisional_prices_v2.py").write_text(
+        (pipe / "lib" / "provisional_prices_v2.py").write_text(
             "import shutil, sys\n"
             f"shutil.copy({str(base / 'fitted.json')!r}, sys.argv[sys.argv.index('--out') + 1])\n")
         for path, text in (
@@ -764,7 +764,7 @@ class FitToSealSandboxTest(unittest.TestCase):
 
     def run38(self):
         return subprocess.run(
-            ["bash", str(self.repo / "scripts" / "dbbench_pipeline" / "38_calibrate_machine.sh")],
+            ["bash", str(self.repo / "scripts" / "dbbench_pipeline" / "02_calibrate_machine.sh")],
             cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=600)
 
     def test_the_fit_reaches_the_seal_with_one_folder_per_workload(self):

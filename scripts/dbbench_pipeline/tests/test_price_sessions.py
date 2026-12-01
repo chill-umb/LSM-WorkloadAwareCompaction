@@ -178,7 +178,7 @@ class TreesTest(unittest.TestCase):
                                               (8, 10, 2, 3, 4, 6)))
         for order in price_trees.ROUNDS:
             self.assertEqual(sorted(order), list(price_trees.SIZE_RATIOS))
-        done = subprocess.run([sys.executable, str(PIPELINE / "price_trees.py"),
+        done = subprocess.run([sys.executable, str(PIPELINE / "lib" / "price_trees.py"),
                                "rounds"], capture_output=True, text=True)
         self.assertEqual(done.stdout.splitlines(),
                          ["2 3 4 6 8 10", "4 6 8 10 2 3", "8 10 2 3 4 6"])
@@ -246,7 +246,7 @@ class TreesTest(unittest.TestCase):
         report = self.root / "report.json"
         (self.build / "s1/T4/000077.sst").write_text("x")
         done = subprocess.run(
-            [sys.executable, str(PIPELINE / "price_trees.py"), "check",
+            [sys.executable, str(PIPELINE / "lib" / "price_trees.py"), "check",
              "--manifest", str(self.archive / price_trees.MANIFEST),
              "--root", str(self.build), "--tree", "s1/T4", "--after",
              "--report", str(report)], capture_output=True, text=True)
@@ -495,7 +495,7 @@ class CompareTest(Ratio):
             (root / "b.json").write_text(json.dumps(other_session(self.a)))
             (root / "c.json").write_text(json.dumps(
                 scaled(other_session(self.a), "c_blk", 1.05)))
-            script = str(PIPELINE / "18_calibrate_prices.py")
+            script = str(PIPELINE / "lib" / "calibrate_prices.py")
             out = root / "prices.json"
 
             def run(b, *extra):

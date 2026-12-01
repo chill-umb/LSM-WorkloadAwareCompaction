@@ -3,8 +3,8 @@
 # runs need, and the node settings the pinned runs assume. Ubuntu/Debian only;
 # written against the Chameleon CHI@NCAR EPYC 4545P nodes on Ubuntu 24.04.
 #
-#   00_install_dependencies.sh          set the node up
-#   00_install_dependencies.sh check    change nothing: report every item and
+#   00_setup_machine.sh          set the node up
+#   00_setup_machine.sh check    change nothing: report every item and
 #                                       exit 1 if one is not ready (after a
 #                                       reboot, or before a long run)
 #
@@ -68,10 +68,11 @@ case "$MODE" in
 esac
 
 PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIB="$PIPELINE_DIR/lib"
 PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
-source "$PIPELINE_DIR/config.sh"
+source "$LIB/config.sh"
 
 if ! command -v apt-get >/dev/null 2>&1; then
   echo "This script supports Ubuntu/Debian (apt-get) only." >&2
@@ -167,6 +168,8 @@ missing_packages() {
   done
 }
 
+# Compared byte for byte with the installed unit, so it keeps the text of the
+# machines set up before 2026-12-01 (this script's old name).
 unit_text() {
   cat <<EOF
 [Unit]
@@ -182,6 +185,9 @@ WantedBy=multi-user.target
 EOF
 }
 
+# The exact line machines set up before 2026-12-01 carry (the check matches it
+# byte for byte), so it keeps this script's old name; lib/node_tuning.sh is
+# likewise compared byte for byte with its installed copy.
 BASHRC_LINE='ulimit -n "$(ulimit -Hn)" 2>/dev/null  # 00_install_dependencies.sh: open files -1 (D-29 §1)'
 
 # --- items: check_<item> prints what it found and fails when not ready;
@@ -267,11 +273,11 @@ check_tuning() {
   (( ${#bad[@]} == 0 ))
 }
 fix_tuning() {
-  "${SUDO[@]}" env SETUP_SYSFS="$SYSFS" bash "$PIPELINE_DIR/node_tuning.sh"
+  "${SUDO[@]}" env SETUP_SYSFS="$SYSFS" bash "$LIB/node_tuning.sh"
 }
 
 check_boot_tuning() {
-  cmp -s "$PIPELINE_DIR/node_tuning.sh" "$SBIN/lsm-node-tuning" ||
+  cmp -s "$LIB/node_tuning.sh" "$SBIN/lsm-node-tuning" ||
     { echo "$SBIN/lsm-node-tuning missing or not this node_tuning.sh"; return 1; }
   cmp -s <(unit_text) "$ETC/systemd/system/$UNIT" ||
     { echo "$ETC/systemd/system/$UNIT missing or different"; return 1; }
@@ -280,7 +286,7 @@ check_boot_tuning() {
   echo "$UNIT enabled"
 }
 fix_boot_tuning() {
-  "${SUDO[@]}" install -D -m 0755 "$PIPELINE_DIR/node_tuning.sh" "$SBIN/lsm-node-tuning"
+  "${SUDO[@]}" install -D -m 0755 "$LIB/node_tuning.sh" "$SBIN/lsm-node-tuning"
   "${SUDO[@]}" mkdir -p "$ETC/systemd/system"
   unit_text | "${SUDO[@]}" tee "$ETC/systemd/system/$UNIT" >/dev/null
   "${SUDO[@]}" systemctl daemon-reload
@@ -480,6 +486,6 @@ if (( ${#NOT_READY[@]} )); then
   exit 1
 fi
 echo
-echo "Node ready. Next: 01_build_rocksdb.sh, 02_build_db_bench.sh,"
-echo "01b_build_test_trees.sh, then the preflight (13): README's node runbook."
+echo "Node ready. Next: build_rocksdb.sh, build_db_bench.sh,"
+echo "build_test_trees.sh, then the preflight (13): README's node runbook."
 echo "SETUP_EXIT=0"

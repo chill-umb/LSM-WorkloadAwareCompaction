@@ -16,7 +16,7 @@ from tests.test_evaluator import Run, graphs
 
 PIPELINE = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location(
-    "provisional_prices_v2", PIPELINE / "30_provisional_prices_v2.py")
+    "provisional_prices_v2", PIPELINE / "lib" / "provisional_prices_v2.py")
 stage30 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(stage30)
 

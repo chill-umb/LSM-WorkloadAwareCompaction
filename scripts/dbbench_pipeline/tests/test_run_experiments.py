@@ -75,13 +75,13 @@ def run03(root: Path, pipeline: Path = PIPELINE,
            # A fixed profile, as any static arm now names its own vector.
            "STATIC_PROFILE_uniform_0_75": "1:0.75:0.75:0.75",
            **overrides}
-    return subprocess.run(["bash", str(pipeline / "03_run_experiments.sh")],
+    return subprocess.run(["bash", str(pipeline / "lib" / "run_experiment.sh")],
                           env=env, capture_output=True, text=True)
 
 
 def run04(results: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["python3", str(PIPELINE / "04_generate_graphs.py"), "--results",
+        ["python3", str(PIPELINE / "lib" / "summarize_runs.py"), "--results",
          str(results), "--summary-only"], capture_output=True, text=True)
 
 

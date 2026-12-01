@@ -1,4 +1,4 @@
-"""18_calibrate_prices.py (PREREGISTRATION D-15 §3 as amended by D-20):
+"""calibrate_prices.py (PREREGISTRATION D-15 §3 as amended by D-20):
 marginal read times from three trees' all-open runs, the reopen time from
 the two arms, the write time from the q-bar native arms, money prices at the
 price per core-second, and every refusal. D-22's sessions on six ratios and
@@ -23,7 +23,7 @@ import research_objective
 
 PIPELINE = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location(
-    "calibrate_prices", PIPELINE / "18_calibrate_prices.py")
+    "calibrate_prices", PIPELINE / "lib" / "calibrate_prices.py")
 calibrate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(calibrate)
 CONTRACT, _ = research_objective.load_contract()
@@ -346,14 +346,14 @@ class PricesTest(unittest.TestCase):
                     write_row(i, family, sst_write_seconds=str(i + 1))
                     for family in FAMILIES for i in range(5))
             check = subprocess.run(
-                [sys.executable, str(PIPELINE / "18_calibrate_prices.py"),
+                [sys.executable, str(PIPELINE / "lib" / "calibrate_prices.py"),
                  "check-writes", "--write-summary", str(summary),
                  "--db-bench-sha256", SHA],
                 capture_output=True, text=True, cwd=PIPELINE)
             self.assertEqual(check.returncode, 0, check.stderr)
             self.assertIn("10 runs, median 3e-09 s/B", check.stdout)
             wrong = subprocess.run(
-                [sys.executable, str(PIPELINE / "18_calibrate_prices.py"),
+                [sys.executable, str(PIPELINE / "lib" / "calibrate_prices.py"),
                  "check-writes", "--write-summary", str(summary),
                  "--db-bench-sha256", "c" * 64],
                 capture_output=True, text=True, cwd=PIPELINE)

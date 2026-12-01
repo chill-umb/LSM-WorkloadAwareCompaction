@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Bind a passed preflight to the exact binaries and code (plan §6.4).
 
-`13_run_preflight_verification.sh` writes the marker once its steps pass;
-`03_run_experiments.sh` checks it before any long run and refuses to start
+`01_preflight.sh` writes the marker once its steps pass;
+`run_experiment.sh` checks it before any long run and refuses to start
 when the db_bench binary, the plugin or the code under `CODE_DIRS` has changed
 since, or when a step the run's arms depend on was skipped.
 
@@ -237,7 +237,7 @@ def main(argv=None):
     parser.add_argument("action", choices=("write", "check", "identity"),
                         help="identity: print db_bench's identity as loaded "
                              "(executable plus its librocksdb) and exit")
-    parser.add_argument("--root", default=Path(__file__).resolve().parents[2])
+    parser.add_argument("--root", default=Path(__file__).resolve().parents[3])
     parser.add_argument("--marker", help="required by write and check")
     parser.add_argument("--db-bench", required=True)
     parser.add_argument("--explain", action="store_true",

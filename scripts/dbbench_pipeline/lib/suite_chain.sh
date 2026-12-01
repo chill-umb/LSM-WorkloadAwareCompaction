@@ -5,8 +5,8 @@
 # next setting. A failed tree or workload is logged and the chain goes on
 # (the owner's rule for overnight chains); a missing preflight stops it.
 #
-#   NVME=/mnt/nvme scripts/dbbench_pipeline/33_suite_chain.sh
-#   33_suite_chain.sh plan        the steps, in order; runs nothing
+#   NVME=/mnt/nvme scripts/dbbench_pipeline/lib/suite_chain.sh
+#   suite_chain.sh plan        the steps, in order; runs nothing
 #
 # From config.sh, all overridable: SUITE_T and SUITE_SETTINGS (D-29 §3's
 # grid; one node per T: SUITE_T=4), SUITE_WORKLOADS (the owner's plan of
@@ -34,14 +34,15 @@
 # SUITE_CHAIN_EXIT=<0 everything ran, 5 something failed>.
 set -Eeuo pipefail
 
-PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LIB="$PIPELINE_DIR/lib"
 PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
-source "$PIPELINE_DIR/config.sh"
+source "$LIB/config.sh"
 STAGE=33
 # shellcheck source=chain_common.sh
-source "$PIPELINE_DIR/chain_common.sh"
+source "$LIB/chain_common.sh"
 NVME="$(realpath -m -- "$NVME")"
 REPEATS_EACH="${SUITE_REPEATS:-3}"
 ARMS="${SUITE_ARMS:-native}"
@@ -106,7 +107,7 @@ done
 # D-29 §6: a long run of a family the contract does not list yet is refused
 # by 03; refuse it here, before the first tree.
 if (( SUITE_RUN_OPERATIONS_M > PREFLIGHT_SHORT_RUN_MAX_M )) && [[ "$DIAGNOSTIC_RUN" != 1 ]]; then
-  PYTHONPATH="$PIPELINE_DIR" "$PY" - "${families[@]}" <<'PY' || fail "refusing to start"
+  PYTHONPATH="$LIB" "$PY" - "${families[@]}" <<'PY' || fail "refusing to start"
 import sys
 import research_objective
 contract, _ = research_objective.load_contract()
@@ -144,7 +145,7 @@ for T in $SUITE_T; do
     tree_line="$(env "${GEOMETRY[@]}" CONFIRM_PRELOAD=YES SIZE_RATIOS="$T" \
       MAX_BYTES_FOR_LEVEL_BASE="$(( l1 * 1048576 ))" L0_COMPACTION_TRIGGER="$k" \
       PRELOAD_KEYS="$SUITE_PRELOAD_KEYS" TREE_ROOT="$NVME/suite-trees" \
-      "$PIPELINE_DIR/31_preload_tree.sh" | tail -n 1)" || status=$?
+      "$LIB/preload_tree.sh" | tail -n 1)" || status=$?
     (( status != 7 )) || fail "31 found no matching preflight; run 13 first"
     if (( status != 0 )) || [[ "$tree_line" != TREE_DIR=* ]]; then
       stamp "$id: tree FAILED (exit $status); its runs are skipped"
@@ -161,7 +162,7 @@ for T in $SUITE_T; do
         MAX_BYTES_FOR_LEVEL_BASE="$(( l1 * 1048576 ))" L0_COMPACTION_TRIGGER="$k" \
         WORKLOAD_SIZES_M="$SUITE_RUN_OPERATIONS_M" REPEATS="$REPEATS_EACH" \
         RESUME=1 SESSION_ID="suite-$w" RESULTS_ROOT="$NVME/suite-$w/$id" \
-        DB_ROOT="$NVME/suite-dbs/$w/$id" "$PIPELINE_DIR/03_run_experiments.sh" ||
+        DB_ROOT="$NVME/suite-dbs/$w/$id" "$LIB/run_experiment.sh" ||
         status=$?
       (( status != 7 )) || fail "03 found no matching preflight; run 13 first"
       if (( status != 0 )); then
@@ -182,7 +183,7 @@ done
 for w in $SUITE_WORKLOADS; do
   [[ -d "$NVME/suite-$w" ]] || continue
   status=0
-  "$PY" "$PIPELINE_DIR/04_generate_graphs.py" --results "$NVME/suite-$w" \
+  "$PY" "$LIB/summarize_runs.py" --results "$NVME/suite-$w" \
     --summary-only || status=$?
   if (( status == 3 )); then
     stamp "$w: 04 refused arms; see $NVME/suite-$w/graphs/refused_arms.json"

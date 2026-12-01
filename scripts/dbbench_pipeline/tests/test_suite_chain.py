@@ -1,4 +1,4 @@
-"""33_suite_chain.sh end to end with the real 31, 03 and 04 and one stand-in
+"""suite_chain.sh end to end with the real 31, 03 and 04 and one stand-in
 db_bench: it loads a tiny tree when asked to fill, and otherwise replays the
 evaluator fixture as test_run_experiments' stub does. Checks the order (each
 setting's tree, then each workload's repeats on it), the folders and
@@ -94,7 +94,7 @@ class SuiteChainTest(unittest.TestCase):
 
     def chain(self, *args, **overrides):
         return subprocess.run(
-            ["bash", str(PIPELINE / "33_suite_chain.sh"), *args],
+            ["bash", str(PIPELINE / "lib" / "suite_chain.sh"), *args],
             env={**self.env, **overrides}, capture_output=True, text=True)
 
     def tree(self, setting):
@@ -111,7 +111,7 @@ class SuiteChainTest(unittest.TestCase):
         # Owner, 2026-10-20: every tree is kept while the law is developed.
         env = {k: v for k, v in self.env.items() if k != "SUITE_KEEP_TREES"}
         planned = subprocess.run(
-            ["bash", str(PIPELINE / "33_suite_chain.sh"), "plan"],
+            ["bash", str(PIPELINE / "lib" / "suite_chain.sh"), "plan"],
             env=env, capture_output=True, text=True)
         self.assertEqual(planned.returncode, 0, planned.stderr)
         trees = [line for line in planned.stdout.splitlines() if line.startswith("tree ")]
@@ -170,7 +170,7 @@ class SuiteChainTest(unittest.TestCase):
         # workloads, a long chain is refused before its first tree.
         copy = unlisted_pipeline(self.root)
         ran = subprocess.run(
-            ["bash", str(copy / "33_suite_chain.sh")],
+            ["bash", str(copy / "lib" / "suite_chain.sh")],
             env={**self.env, "SUITE_RUN_OPERATIONS_M": "40"},
             capture_output=True, text=True)
         self.assertNotEqual(ran.returncode, 0)

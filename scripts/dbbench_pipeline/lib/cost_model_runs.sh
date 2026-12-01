@@ -52,11 +52,11 @@
 #   calibration_v2.py rows --runs OUT
 #   calibration_v2.py foreground --runs OUT --base <prices.json> --out OUT/cal_fg.json
 #   calibration_v2.py jobs --run <reference arms> --neighbour-log OUT/.../nbgarb.../neighbour_host_log.jsonl --out OUT/cal_jobs.json
-#   30_provisional_prices_v2.py --base <prices.json> --calibration OUT/cal_jobs.json --calibration OUT/cal_fg.json [--placeholders] --out <file>
+#   provisional_prices_v2.py --base <prices.json> --calibration OUT/cal_jobs.json --calibration OUT/cal_fg.json [--placeholders] --out <file>
 #
 # Usage (nothing in the repository may change while it runs):
-#   OUT=<dir> DBS=<dir> scripts/dbbench_pipeline/38b_cost_model_runs.sh 2>&1 | tee <log>
-#   CALIB_DRY_RUN=1 scripts/dbbench_pipeline/38b_cost_model_runs.sh   # print the commands only
+#   OUT=<dir> DBS=<dir> scripts/dbbench_pipeline/lib/cost_model_runs.sh 2>&1 | tee <log>
+#   CALIB_DRY_RUN=1 scripts/dbbench_pipeline/lib/cost_model_runs.sh   # print the commands only
 # Knobs (prefixed, see memory diag-config-sh-name-clash): CALIB_REPEATS (2),
 # CALIB_DURATION (20), CALIB_LEAD (10), CALIB_RATES ("4 8 16 32"), CALIB_MID
 # (16), CALIB_HIGH (32), CALIB_NEXTS ("0 16 64"), CALIB_OVERWRITES
@@ -67,7 +67,7 @@
 
 set -Eeuo pipefail
 PIPE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$PIPE/../.." && pwd)"
+ROOT="$(cd "$PIPE/../../.." && pwd)"
 PROJECT_ROOT="$ROOT"
 cd "$ROOT"
 # shellcheck source=/dev/null
@@ -392,6 +392,6 @@ Next (exploratory track; prices provisional):
   $PYTHON $PIPE/calibration_v2.py foreground --runs $OUT/runs --base $PRICES_FILE --out $OUT/cal_fg.json
   $PYTHON $PIPE/calibration_v2.py jobs --run <reference arm dirs> \\
       $(printf -- '--neighbour-log %s ' "$OUT"/runs/r*-nbgarb-*/neighbour_host_log.jsonl) --out $OUT/cal_jobs.json
-  $PYTHON $PIPE/30_provisional_prices_v2.py --base $PRICES_FILE --calibration $OUT/cal_jobs.json --calibration $OUT/cal_fg.json --out <prices.provisional.v2.json>
+  $PYTHON $PIPE/provisional_prices_v2.py --base $PRICES_FILE --calibration $OUT/cal_jobs.json --calibration $OUT/cal_fg.json --out <prices.provisional.v2.json>
 EOF
 echo "CALIB_RUNS_EXIT=0"

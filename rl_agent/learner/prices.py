@@ -1,7 +1,7 @@
 """Prices for the reward, from the plugin's own config (the flat JSON
-scripts/dbbench_pipeline/plugin_config.py writes), so the plugin and the
+scripts/dbbench_pipeline/lib/plugin_config.py writes), so the plugin and the
 trainer price with the same values; the per-job formulas are the evaluator's
-(scripts/dbbench_pipeline/cost_model_v2.py), so the trainer and 04 use one
+(scripts/dbbench_pipeline/lib/cost_model_v2.py), so the trainer and 04 use one
 estimator (ARCH-7)."""
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-PIPELINE = Path(__file__).resolve().parents[2] / "scripts" / "dbbench_pipeline"
+PIPELINE = Path(__file__).resolve().parents[2] / "scripts" / "dbbench_pipeline" / "lib"
 if str(PIPELINE) not in sys.path:
     sys.path.insert(0, str(PIPELINE))
 

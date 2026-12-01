@@ -1,4 +1,4 @@
-"""20_check_actuation.py (ACT-1 on the Release db_bench): parsers, the
+"""check_actuation.py (ACT-1 on the Release db_bench): parsers, the
 score and pending models, and that each check fails on the defect it names."""
 import copy
 import importlib.util
@@ -8,7 +8,7 @@ from pathlib import Path
 
 PIPELINE = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location(
-    "check_actuation", PIPELINE / "20_check_actuation.py")
+    "check_actuation", PIPELINE / "lib" / "check_actuation.py")
 act = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(act)
 

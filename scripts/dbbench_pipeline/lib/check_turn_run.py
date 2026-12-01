@@ -51,7 +51,7 @@ from its result directory:
 --strict (the preflight) exits 1 when pushes, ARCH-1, ARCH-6, l0_bill or
 level_reads fails.
 
-  37_check_turn_run.py --result <arm dir> --prices <schema-6 prices> \\
+  check_turn_run.py --result <arm dir> --prices <schema-6 prices> \\
       [--options-bytes N] [--min-pushes 3] [--strict] [--output report.json]
 """
 
@@ -64,7 +64,7 @@ import statistics
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "rl_agent"))
 
 from learner import turn_weights as TW  # noqa: E402

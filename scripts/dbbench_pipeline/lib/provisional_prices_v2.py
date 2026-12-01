@@ -23,7 +23,7 @@ Every price is money: core-seconds times the contract's price per
 core-second, which the base file carries (D-15 §3a). The result is checked
 by cost_model_v2.load_prices before it is written, atomically.
 
-    30_provisional_prices_v2.py --base build-dbbench/prices.json \\
+    provisional_prices_v2.py --base build-dbbench/prices.json \\
         --calibration a6_calibration_assoc.json [--calibration ...] \\
         [--placeholders] --out build-dbbench/prices.provisional.json
 """
