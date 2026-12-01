@@ -214,6 +214,9 @@ def summarize(run: Path, prices: dict, qbar: dict, beta_star: float, modes: list
     out["metrics"] = {k: row.get(k) for k in METRICS}
     out["identity"] = {k: meta.get(k) for k in ("dbbench_sha256", "plugin_sha256", "dbbench_seed", "learner_seed",
                                                "session_id", "suite_workload")}
+    for key, name in (("root_commit", "git_revision.txt"), ("fork_commit", "rocksdb_revision.txt")):
+        f = run / name
+        out["identity"][key] = f.read_text().strip() if f.exists() else None
     contract, _ = research_objective.load_contract()
     own = json.loads((run / "plugin_config.json").read_text()) if (run / "plugin_config.json").exists() else None
     out["priced"] = {}
