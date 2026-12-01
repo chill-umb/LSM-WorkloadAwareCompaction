@@ -14,6 +14,7 @@ import batch_spec
 
 PIPELINE = Path(__file__).resolve().parents[1]
 SPEC = {"name": "t1", "ops_m": 40, "beta_star": 10, "workloads": ["W1"], "priorities": ["read"],
+        "action_bounds": "b.json", "controller_rules": "r.json",
         "arms": [{"tag": "tn", "role": "native", "arm": "native", "about": "RocksDB as shipped"},
                  {"tag": "tc", "role": "control", "arm": "turn_vdn", "base": "c.json", "about": "L0 only"},
                  {"tag": "tf", "role": "treatment", "arm": "turn_vdn", "base": "f.json", "about": "deep levels"}],

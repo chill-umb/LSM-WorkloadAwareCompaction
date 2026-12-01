@@ -57,7 +57,7 @@ METRICS = ("point_read_amplification", "write_amplification", "space_amplificati
            "get_latency_avg_us", "write_latency_avg_us", "scan_latency_avg_us", "throughput_ops_per_second",
            "measured_operations", "settle_ok")
 CELL = re.compile(r"(?P<tag>[a-z][a-z0-9]*)-(?P<mode>[a-z]+)-(?P<w>W\d+)/T(?P<T>\d+)-l1(?P<L1>\d+)-k(?P<K>\d+)/"
-                  r"(?P<ops>\d+)M/T\d+/(?P<arm>[a-z_]+)$")
+                  r"(?P<ops>\d+)M/T\d+/(?P<arm>[a-z_]+(?::[A-Za-z0-9_]+)?)$")
 
 
 def rows(path: Path) -> list[dict]:

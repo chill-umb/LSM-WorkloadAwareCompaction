@@ -5,6 +5,8 @@
    "ops_m": 40, "beta_star": 10, "ttl": 0,
    "workloads": ["W1", "W2"], "priorities": ["write", "read"],
    "time_limit_min": 620, "disk_floor_gb": 100,
+   "action_bounds": "action_bounds.json", "controller_rules": "controller_rules.json",
+   "env": {"DECAY": 0, "COMPACT_FLOOR": 1, "LEVEL_READS": 1},
    "arms": [
      {"tag": "v3n", "role": "native",    "arm": "native",   "about": "RocksDB as shipped"},
      {"tag": "v3c", "role": "control",   "arm": "turn_vdn", "about": "L0-only controller",
@@ -16,6 +18,8 @@
    "machines": [{"name": "pr", "ip": "172.20.0.241", "seed_base": 10000,
                  "blocks": [{"T": 2, "L1": 128, "K": 4, "estimate_min": 179}]}]}
 
+action_bounds and controller_rules (files beside the spec) are the plugin's bounds and b_max, required with a
+controller arm; env holds run_experiment.sh flags for every run (an arm's own env overrides them).
 Roles: exactly one native (the twin every arm is compared with), at most one control (the treatments are also
 compared with it), any number of treatments. A block is one start setting on one machine: its tree, then each
 workload's native, then for each workload and priority the control and the treatments, one seed. A machine's
@@ -76,6 +80,10 @@ def check(spec: dict) -> list[str]:
             p.append(f"arm {a.get('tag')}: the native role is the native arm and only it")
         if a.get("arm") == "turn_vdn" and not a.get("base"):
             p.append(f"arm {a.get('tag')}: a turn_vdn arm needs its base settings file")
+    if any(a.get("arm") in ("hold", "turn_vdn") for a in spec["arms"]):
+        for key in ("action_bounds", "controller_rules"):
+            if not isinstance(spec.get(key), str):
+                p.append(f"{key} (a file beside the spec) is needed with a controller arm")
     if len(set(tags)) != len(tags):
         p.append("arm tags repeat")
     if roles.count("native") != 1 or roles.count("control") > 1:
