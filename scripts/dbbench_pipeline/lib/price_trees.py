@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The archived price trees of PREREGISTRATION D-22 (a), (b), (c) and (i),
-shared by 29_build_price_trees.sh, which builds and archives them, and
-18_calibrate_prices.sh, which measures the read prices on them.
+built and measured by the retired stages 29 and 18 (2026-10; deleted
+2026-12-01); lib/machine_calibration.py uses its rounds and level checks.
 
 18 trees: T in SIZE_RATIOS, three builds of each; build b of every T forms
 set b. Tree "s<b>/T<T>" is archived as "s<b>-T<T>.tgz", which unpacks to the

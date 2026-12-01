@@ -6,7 +6,7 @@
 #   cmake --build build-controller --target rl_controller
 #
 # -DRL_CONTROLLER_TESTS=ON adds rl_controller_tests (gtest from the fork's
-# bundled copy); 01b_build_test_trees.sh builds it in Debug on the node, and
+# bundled copy); lib/build_test_trees.sh builds it in Debug on the node, and
 # controller/tests/run_local.sh builds the same sources with g++ directly.
 cmake_minimum_required(VERSION 3.16)
 project(rl_controller CXX)

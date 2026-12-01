@@ -2,7 +2,7 @@
 # The controller's unit tests on this machine (plan §6.2; owner-approved
 # 2026-10-01). Compiles only controller/ and the fork's bundled gtest against
 # the fork's headers: it never builds or links RocksDB. The node builds the
-# same tests in a Debug CMake tree (01b_build_test_trees.sh).
+# same tests in a Debug CMake tree (scripts/dbbench_pipeline/lib/build_test_trees.sh).
 #
 #   controller/tests/run_local.sh [gtest flags, e.g. --gtest_filter=Masks*]
 #

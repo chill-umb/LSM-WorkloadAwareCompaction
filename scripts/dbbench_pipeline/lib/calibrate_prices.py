@@ -6,10 +6,10 @@ take, times the contract's price per core-second, with c_s from the
 contract's storage price.
 
   check-writes  only the write runs, before the node time
-  session       one session's record from 18_calibrate_prices.sh's runs
+  session       one session's record from a session folder's runs
   compare A B   D-22 (f)'s test of two sessions, and the prices file
 
-Reads, one session (18_calibrate_prices.sh wrote them, D-22 c): 29's 18
+Reads, one session (the retired stage 18's shell wrote them, D-22 c): the 18
 archived trees, T in price_trees.SIZE_RATIOS, sets 1 to 3, each run one
 db_bench process so its tickers are its own. Under <work>/:
   s<b>/round<k>/T<T>/<benchmark>/   three rounds per set, all-open
@@ -679,7 +679,7 @@ def main() -> int:
                             "value 03 records as each arm's dbbench_sha256")
     s = sub.choices["session"]
     s.add_argument("work", type=Path,
-                   help="the session's folder, as 18_calibrate_prices.sh writes it")
+                   help="the session's folder, as the retired stage 18 wrote it")
     s.add_argument("--tree-set-sha256", required=True)
     s.add_argument("--session", required=True)
     s.add_argument("--output", type=Path, required=True)

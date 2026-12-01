@@ -78,7 +78,7 @@ def put(work: Path, key: str, text: str, open_files: int, age: str = AGE) -> Non
 
 
 def session_dir(work: Path, t_f=T_F, seek_reopen=REOPEN, boot="boot-a") -> Path:
-    """A session's folder as 18_calibrate_prices.sh writes it."""
+    """A session's folder as the retired stage 18 wrote it."""
     (work).mkdir(parents=True)
     (work / "archive.json").write_text(json.dumps(
         {"archive": "/archive", "tree_set_sha256": TREE_SET}))

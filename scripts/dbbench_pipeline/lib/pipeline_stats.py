@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Shared paired-difference statistics for the db_bench pipeline evaluators.
 
-`07_evaluate_paired.py` (the research acceptance criterion) and
-`check_native_parity.py` (the ACT-4 and ARCH-5 parity gates) must
+The retired paired evaluator (07, deleted 2026-12-01) and
+`check_native_parity.py` (the ACT-4 and ARCH-5 parity gates) had to
 judge paired differences with the same instrument. The gate has no business
 using a weaker statistical test than the criterion it gates, and two
 implementations of the same interval would eventually disagree.

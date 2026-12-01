@@ -53,22 +53,23 @@ g++ -fsyntax-only $(...flags from build/compile_commands.json...) lib/rocksdb/db
 
 Check every changed fork file with both the Debug flags and the Release flags (`-fno-rtti -DNDEBUG`, because 01 builds with `USE_RTTI=AUTO`). `controller/tests/run_local.sh` builds and runs the plugin's own tests locally (owner exception, 2026-10-01); RocksDB itself is never built here.
 
-The numbered pipeline is the supported build path when you are on the node (Ubuntu/Debian only, run from the repo root):
+On the node (Ubuntu/Debian only, run from the repo root), the pipeline's steps build everything:
 
 ```bash
 git submodule update --init --recursive
-scripts/dbbench_pipeline/00_install_dependencies.sh  # node setup: apt deps, GCC 14, CPU settings (kept across reboots), linger, venv; `check` changes nothing
-scripts/dbbench_pipeline/01_build_rocksdb.sh         # CMake-configure lib/rocksdb (Release, tests off), build librocksdb
-scripts/dbbench_pipeline/02_build_db_bench.sh        # build db_bench in the same build dir
+scripts/dbbench_pipeline/00_setup_machine.sh   # once: apt deps, GCC 14, CPU settings (kept across reboots), linger, venv; `check` changes nothing
+CONFIRM_PREFLIGHT_VERIFICATION=YES scripts/dbbench_pipeline/01_preflight.sh   # rebuilds librocksdb, db_bench and the plugin, then the checks
 ```
 
-**Config and this checkout.** `scripts/dbbench_pipeline/config.sh` holds every default; all are overridable from the environment.
+The builds themselves are `scripts/dbbench_pipeline/lib/build_rocksdb.sh` and `build_db_bench.sh` (CMake, Release, tests off).
+
+**Config and this checkout.** `scripts/dbbench_pipeline/lib/config.sh` holds every default; all are overridable from the environment.
 - Defaults are `DBBENCH_BUILD_DIR=build-dbbench` and `PYTHON_VENV=.venv-dbbench`. **This checkout has `.venv/` and `build-bench/` instead** — a CMake tree of `lib/rocksdb` containing `db_bench`.
 - `ROCKSDB_PORTABLE=znver5` pins the march; it needs GCC 14.1+ or Clang 19+ and has a toolchain preflight.
 - `DBBENCH_CPUS=0-7` and `CONTROLLER_CPUS=8` pin the engine and the controller to disjoint cores.
-- `LEVEL_TARGET_MULTIPLIERS` (":"-separated, one per level, entry 0 = 1) becomes db_bench's `--level_target_multipliers`, the fork's `level_target_multipliers` option (WP1; empty = all 1).
+- Fixed multipliers are an arm, `static:<name>`, with the vector in `STATIC_PROFILE_<name>` (":"-separated, one per level, entry 0 = 1); it becomes db_bench's `--level_target_multipliers`, the fork's `level_target_multipliers` option (WP1).
 
-**Rebuilding.** The experiment runners never build anything. After editing fork C++ or `controller/`, rebuild on the node and rerun the preflight.
+**Rebuilding.** `lib/run_experiment.sh` never builds anything; `10_run_batch.py` runs the preflight first, which rebuilds (a new identity every time). After editing fork C++ or `controller/`, the next preflight rebuilds them.
 
 RocksDB's own conventions are in `lib/rocksdb/CLAUDE.md`: registering new `.cc` files in `src.mk`, `CMakeLists.txt`, `Makefile` and BUCK; make targets; `make format-auto`. Its test-writing guidance applies to the fork's own test files (see Tests below).
 
@@ -85,14 +86,15 @@ they exist.
 
 1. **Local, seconds, before every commit.**
    - Python `unittest` suites, stdlib only, in a `tests/` folder beside the
-     code they cover (`rl_agent/tests/`, `scripts/dbbench_pipeline/tests/`).
+     code they cover (`rl_agent/tests/`, `scripts/dbbench_pipeline/tests/`);
+     `scripts/dbbench_pipeline/lib/run_python_tests.sh` runs both.
    - `-fsyntax-only` for every changed C++ file.
 2. **Node, build.**
    - The fork's own gtest files and the controller plugin's tests.
    - Built in a separate Debug tree, so RocksDB's `assert`s fire.
 3. **Node, preflight.**
    - A short end-to-end run: build, plugin, trainer, logs and evaluator
-     (stage 13, reworked).
+     (`01_preflight.sh`).
    - It writes a marker bound to the `db_bench`, plugin and code hashes.
    - Every long-run driver checks for a matching marker and refuses to start
      without one.
@@ -110,21 +112,20 @@ are required.
 
 ## Running experiments
 
-`scripts/dbbench_pipeline/README.md` gives the exact commands (its node runbook). Programme 1's node order:
-1. Preflight (`13`): tiers 1–2, ACT-1, ACT-4, the evaluator smoke, ARCH-5 and the rules smoke. It writes the `PREFLIGHT_PASSED` marker.
-2. Gate N1 (`24_gate_n1_chain.sh`): pilot native arms, the admission test (`19`), the q̄ arms and the prices (`18`).
-3. Gate N2 (`25_gate_n2_chain.sh`): the static comparator Θ_s. `26` records q̄; `27` simulates the D-17 screen.
-4. Gates N3 onward, in the order PATHWAYS' execution order gives.
+`scripts/dbbench_pipeline/README.md` gives the exact commands. The top level of `scripts/dbbench_pipeline/` is the research loop; everything it calls is in `lib/`:
+1. Once per machine: `00_setup_machine.sh`, then `01_preflight.sh` (tiers 1–2, ACT-1, ACT-4 and ARCH-5, the evaluator smoke, the turn_vdn smoke with the plugin's fallbacks, the workload suite; it writes the `PREFLIGHT_PASSED` marker), then `02_calibrate_machine.sh` (the machine's prices, q̄ and `c_set`, sealed).
+2. Every batch: a kit in `~/node_ops/workers/<date>-<name>/` with `RULES.md` and `spec.json` (arms, settings edits, workloads, priorities, per-machine blocks); from the prime `11_machines.py <spec> deploy`, `start`, `status`, `collect`. Each machine runs `10_run_batch.py` (preflight, the queue checked whole, the blocks, the checks, the run summaries).
+3. Every batch ends in `12_report.py`'s standard report, `~/node_ops/reports/<name>/report.md` (summary, problems, the per-workload and priority tables, appendix). Report results in that format.
 
 **Starting and resuming**
 - Every runner requires `CONFIRM_*=YES` before it will start.
 - `RESUME=1` skips only arms that have a `COMPLETED` marker. Partial result directories are never deleted automatically.
-- `03` refuses to start while a stray `db_bench` or `rl_agent/server.py` process is running, and refuses runs above 2M operations without a matching preflight marker (exit 7).
+- `lib/run_experiment.sh` refuses to start while a stray `db_bench` is running, and refuses runs above 2M operations without a matching preflight marker (exit 7).
 - Never pull or edit on the node while a long run is going: the marker hashes `rl_agent/`, `controller/` and `scripts/dbbench_pipeline/`.
 
 **Arms and workloads**
-- Programme 1 arms: `native`, `static:<profile>` (Θ_s), `hold` and `rules` (the plugin). The old arms (`regular`, `oracle`, `prior_only`, `rl`, `unconstrained_rl`, `unconstrained_prior_only`) stay in `03` until plan step 12.
-- The workloads are UDB `Assoc` (D-1) and a 95/5 power-law mix (D-13; never call it Zipfian).
+- Arms: `native`, `static:<name>`, `hold` and `turn_vdn` (the plugin). The old arms (`regular`, `oracle`, the socket-server DQN arms, `rules`, `prior`, `learned`, `learned2`, the factored `turn`) were removed from the pipeline on 2026-12-01; the plugin's C++ modes and `rl_agent/` keep their code.
+- The workloads are the D-29 suite W1–W5 (W1 UDB `Assoc`, D-1; W2 a 95/5 power-law mix, D-13, never call it Zipfian; W2 has no scans).
 - Direct I/O is pinned **off** (`dio0`): 2,750 ops/s direct against 58,332 buffered at 10M/T=2 on the node, a 21× penalty.
 
 **Disk**
@@ -144,14 +145,14 @@ db_bench --rl_plugin=<librl_controller.so> --rl_host_log=<path>
 
 - **The controller only moves scores.** It sets multipliers and the L0 trigger and never names a file. RocksDB's native leveled picker keeps its score ordering, file choice, clean-cut expansion and overlap checks. File-level control (the old protocol v3) was rejected; don't bring it back.
 - **Nothing slow runs under the DB mutex.** No inference runs while it is held; the plugin decides on its own thread.
-- **Plugin modes:** hold-only (parity, ARCH-5) and rules (Gate N3) are built; prior-only, learned and remote come with plan step 10.
+- **Plugin modes:** the pipeline runs hold-only (parity, ARCH-5) and turn (the `turn_vdn` arm); the plugin's rules, prior-only, learned and learned2 modes are no longer run.
 - **Level target multipliers are applied in `PrepareForVersionAppend`.** Every new version copies the `level_target_multipliers` option into `capacity_scales_`, which `MaxBytesForLevel` multiplies in; L0 is never scaled (A-Impl-1). `ColumnFamilyData::ValidateOptions` rejects bad vectors at open and in `SetOptions`, and `db/level_target_multipliers_test.cc` covers it.
 - **Tickers are cumulative since open.** db_bench's `resetstats` does not reset them (D-11). The evaluator differences them between host-log stamps; never read a raw ticker as a measured-phase figure.
 
 ### Python
 
 - `rl_agent/` is still the retired protocol-v2 DQN (`server.py`, `multilevel.py`, `lagrange.py`, `agent.py`). Plan step 10 replaces it with `trainer.py`, `reward.py`, `model.py` and `membership.py`, and deletes `server.py`, `multilevel.py` and `lagrange.py` (plan §4). Its reward and mask history is PREREGISTRATION D-9..D-12.
-- The evaluator is `scripts/dbbench_pipeline/`: `04_generate_graphs.py` (`collect_arm`, measured phase from the host log), `host_log.py`, `compaction_measurements.py`, `frontier_analysis.py` (hull, θ*_β), `07_evaluate_paired.py` with `pipeline_stats.py` (paired Student-t), `18` (prices), `19` (admission), and `research_objective.py`, which loads the frozen contract.
+- The evaluator is `scripts/dbbench_pipeline/lib/`: `run_summary.py` (one run priced in 64,000-operation windows, its cost parts, clean-up and time view), `summarize_runs.py` (`collect_arm`: db_bench's RA, WA, SA, latency, throughput over the measured phase), `host_log.py`, `compaction_measurements.py`, and `research_objective.py`, which loads the frozen contract; `12_report.py` compares the runs.
 - **Before adding any priced or constrained term, check that its value and its limit are the same quantity, from the same instrument, over the same phase.** Seven instruments failed that test in the old programme (history 14.21–14.24).
 
 ## Repo gotchas
@@ -163,11 +164,12 @@ db_bench --rl_plugin=<librl_controller.so> --rl_host_log=<path>
   - Commit inside the submodule first, then bump the submodule pointer in the root repo.
   - The research contract pins the RocksDB base at `7ea2d73`, and later commits must record their parent.
   - The `*.cc.d` files next to the sources are make dependency outputs.
-- **The fingerprint string in `03` and the regex in `scripts/dbbench_pipeline/fingerprint.py` must stay in lockstep.** `parse_fingerprint_options` is anchored with `fullmatch` and rejects unknown trailing fields. Any new fingerprint field needs the parser updated; emit the segment conditionally if existing runs must stay poolable (this is why the `ltm` segment appears only when multipliers are set; `tests/test_fingerprint.py` checks the pair).
-- **RocksDB's `JSONWriter` has no bool overload**, so `status.ok()` and `rl_drain` reach the event log as `1`/`0`. Never test `is True` against an event-log field; use the tolerant form `in (True, 1, "true", "1")` that `04_generate_graphs.py` already uses.
+- **The fingerprint string in `lib/run_experiment.sh` and the regex in `scripts/dbbench_pipeline/lib/fingerprint.py` must stay in lockstep.** `parse_fingerprint_options` is anchored with `fullmatch` and rejects unknown trailing fields. Any new fingerprint field needs the parser updated; emit the segment conditionally if existing runs must stay poolable (this is why the `ltm` segment appears only when multipliers are set; `tests/test_fingerprint.py` checks the pair).
+- **RocksDB's `JSONWriter` has no bool overload**, so `status.ok()` and `rl_drain` reach the event log as `1`/`0`. Never test `is True` against an event-log field; use the tolerant form `in (True, 1, "true", "1")` that `lib/summarize_runs.py` already uses.
 - **Result layout has a `repeat-NN/` level only when `REPEATS > 1`.**
 - **The hull is bound to its binary.** The evaluator refuses to pool across `dbbench_sha256`. Any criterion comparing a policy against the hull needs the hull re-measured on whatever binary finally runs that policy.
-- **Put repeated pipeline logic in a numbered stage, not a pasted heredoc**, as `24` and `25` do.
+- **Put repeated pipeline logic in `lib/` or a step script, not a pasted heredoc or a per-batch kit script**: a batch's kit holds only its rules, spec, settings and any feature-specific check.
+- **Text a machine compares byte for byte keeps its old wording:** `00_setup_machine.sh`'s boot unit and bashrc line, and `lib/node_tuning.sh` (installed as `/usr/local/sbin/lsm-node-tuning`). Changing them fails `00`'s check on every machine set up before until it is set up again.
 
 ## graphify
 
