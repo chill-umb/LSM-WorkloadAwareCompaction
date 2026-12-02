@@ -265,6 +265,23 @@ class TurnTrainer:
         self.arch = plugin_cfg["turn_arch"]
         self.acting = int(plugin_cfg["turn_acting"])
         self.names = TW.feature_names(self.acting)
+        # Bootstrapped heads for the deep levels (the plugin's turn_heads; absent
+        # 1): each level from 1 on gets heads and fixed random priors scaled by
+        # the setting head_prior_scale (required then). Only the level-bills
+        # trainer (turn_periods) trains them (level_bills.py).
+        self.heads = plugin_cfg.get("turn_heads", 1)
+        prior_scale = settings.get("head_prior_scale")
+        if type(self.heads) is not int or self.heads < 1:
+            raise ValueError(f"turn_heads is a whole number >= 1, not {self.heads!r}")
+        if self.heads > 1:
+            if plugin_cfg.get("turn_periods") is None:
+                raise ValueError("turn_heads above 1 are trained by the level bills: they need turn_periods")
+            if (isinstance(prior_scale, bool) or not isinstance(prior_scale, (int, float))
+                    or not math.isfinite(prior_scale) or prior_scale < 0):
+                raise ValueError(f"turn_heads above 1 need head_prior_scale, a number >= 0, not {prior_scale!r}")
+        elif prior_scale is not None:
+            raise ValueError("head_prior_scale is a setting of turn_heads above 1")
+        self.prior_scale = float(prior_scale or 0.0)
         self.pricer = L2.HostLogPricer(from_plugin_config(plugin_cfg))
         self.decisions = LogTail(args.decisions)
         self.host = LogTail(args.host_log)
@@ -276,7 +293,8 @@ class TurnTrainer:
         self.hold_ref = int(plugin_cfg.get("turn_hold_ref", 0)) == 1
         self.model = TM.make(self.arch, self.acting, int(settings["hidden_factored"]),
                              int(settings["hidden_vdn"]), int(settings["layers"]),
-                             hold_ref=self.hold_ref)
+                             hold_ref=self.hold_ref, heads=self.heads,
+                             prior_scale=self.prior_scale)
         self.target = copy.deepcopy(self.model)
         for param in self.target.parameters():
             param.requires_grad_(False)
@@ -396,6 +414,8 @@ class TurnTrainer:
                     raise SystemExit("the plugin's arch or acting levels differ")
                 if (int(r.get("hold_ref", 0)) == 1) != self.hold_ref:
                     raise SystemExit("the plugin's turn_hold_ref differs from the trainer's")
+                if int(r.get("heads", 1)) != self.heads:
+                    raise SystemExit("the plugin's turn_heads differs from the trainer's")
                 self.started = True
             elif t == "turn":
                 self.pending.append(parse_turn(r, self.names, self.acting))

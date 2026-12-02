@@ -666,7 +666,7 @@ TurnLoad PeekTurnVersion(const std::string& path, uint64_t* version,
 }
 
 TurnLoad LoadTurnNet(const std::string& path, int arch, int acting,
-                     TurnNet* out, std::string* error) {
+                     TurnNet* out, std::string* error, int heads) {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     *error = "cannot open " + path;
@@ -712,7 +712,12 @@ TurnLoad LoadTurnNet(const std::string& path, int arch, int acting,
     if (!(s > 0)) return bad("scale must be > 0");
   }
   if (!r.Read(&n_nets)) return bad("truncated");
-  const uint32_t want_nets = arch == 0 ? 1u : static_cast<uint32_t>(acting);
+  if (heads < 1 || (heads > 1 && (arch != 1 || acting < 2))) {
+    return bad("heads above 1 need vdn and two acting levels");
+  }
+  net.heads = heads;
+  const uint32_t want_nets =
+      arch == 0 ? 1u : static_cast<uint32_t>(1 + (acting - 1) * heads);
   if (n_nets != want_nets) return bad("net count");
   for (uint32_t k = 0; k < n_nets; ++k) {
     TurnNet::Net n;
@@ -749,50 +754,145 @@ TurnLoad LoadTurnNet(const std::string& path, int arch, int acting,
   return TurnLoad::kOk;
 }
 
+namespace {
+
+// The inputs scaled and clipped as the weights say.
+std::vector<double> ScaledInputs(const TurnNet& net,
+                                 const std::vector<double>& inputs) {
+  std::vector<double> x(net.n_in, 0.0);
+  for (uint32_t i = 0; i < net.n_in && i < inputs.size(); ++i) {
+    double v = std::isfinite(inputs[i]) ? (inputs[i] - net.mean[i]) / net.scale[i]
+                                        : 0.0;
+    x[i] = Clamp(v, -net.clip, net.clip);
+  }
+  return x;
+}
+
+// One net's outputs on the scaled inputs: ReLU between layers.
+std::vector<double> Forward(const TurnNet::Net& n, const std::vector<double>& x) {
+  std::vector<double> h(n.view.size());
+  for (size_t j = 0; j < n.view.size(); ++j) {
+    h[j] = n.view[j] < 0 ? 0.0 : x[n.view[j]];
+  }
+  for (size_t k = 0; k < n.layers.size(); ++k) {
+    const TurnNet::Layer& l = n.layers[k];
+    std::vector<double> o(l.out);
+    for (uint32_t r = 0; r < l.out; ++r) {
+      double sum = l.b[r];
+      const double* w = &l.w[static_cast<size_t>(r) * l.in];
+      for (uint32_t c = 0; c < l.in; ++c) sum += w[c] * h[c];
+      o[r] = k + 1 < n.layers.size() ? std::max(0.0, sum) : sum;
+    }
+    h.swap(o);
+  }
+  return h;
+}
+
+// A VDN agent's four scores from its outputs.
+std::array<double, kNumActions> VdnScores(const std::vector<double>& o,
+                                          bool hold_ref) {
+  std::array<double, kNumActions> s{};
+  for (int a = 0; a < kNumActions; ++a) {
+    s[a] = hold_ref && a > 0 ? o[0] + o[a] : o[a];
+  }
+  return s;
+}
+
+// The VDN net of `head` at `level`: L0's is first, then each deeper level's
+// heads (one per level with a single head).
+size_t NetIndex(const TurnNet& net, int level, int head) {
+  return level == 0 ? 0
+                    : static_cast<size_t>(1 + (level - 1) * net.heads + head);
+}
+
+}  // namespace
+
 std::vector<std::array<double, kNumActions>> TurnScores(
     const TurnNet* net, const std::vector<double>& inputs, int acting,
     bool hold_ref) {
   std::vector<std::array<double, kNumActions>> scores(
       acting, std::array<double, kNumActions>{0, 0, 0, 0});
   if (net == nullptr || net->nets.empty()) return scores;
-  std::vector<double> x(net->n_in, 0.0);
-  for (uint32_t i = 0; i < net->n_in && i < inputs.size(); ++i) {
-    double v = std::isfinite(inputs[i]) ? (inputs[i] - net->mean[i]) / net->scale[i]
-                                        : 0.0;
-    x[i] = Clamp(v, -net->clip, net->clip);
-  }
-  const auto forward = [&](const TurnNet::Net& n) {
-    std::vector<double> h(n.view.size());
-    for (size_t j = 0; j < n.view.size(); ++j) {
-      h[j] = n.view[j] < 0 ? 0.0 : x[n.view[j]];
-    }
-    for (size_t k = 0; k < n.layers.size(); ++k) {
-      const TurnNet::Layer& l = n.layers[k];
-      std::vector<double> o(l.out);
-      for (uint32_t r = 0; r < l.out; ++r) {
-        double sum = l.b[r];
-        const double* w = &l.w[static_cast<size_t>(r) * l.in];
-        for (uint32_t c = 0; c < l.in; ++c) sum += w[c] * h[c];
-        o[r] = k + 1 < n.layers.size() ? std::max(0.0, sum) : sum;
-      }
-      h.swap(o);
-    }
-    return h;
-  };
+  const std::vector<double> x = ScaledInputs(*net, inputs);
   if (net->arch == 0) {
-    const std::vector<double> o = forward(net->nets[0]);
+    const std::vector<double> o = Forward(net->nets[0], x);
     for (int i = 0; i < acting; ++i) {
       for (int a = 0; a < kNumActions; ++a) scores[i][a] = o[1 + 4 * i + a];
     }
   } else {
-    for (int i = 0; i < acting && i < static_cast<int>(net->nets.size()); ++i) {
-      const std::vector<double> o = forward(net->nets[i]);
-      for (int a = 0; a < kNumActions; ++a) {
-        scores[i][a] = hold_ref && a > 0 ? o[0] + o[a] : o[a];
-      }
+    for (int i = 0; i < acting; ++i) {
+      const size_t k = NetIndex(*net, i, 0);
+      if (k >= net->nets.size()) break;
+      scores[i] = VdnScores(Forward(net->nets[k], x), hold_ref);
     }
   }
   return scores;
+}
+
+HeadScores TurnHeadScores(const TurnNet* net, const std::vector<double>& inputs,
+                          int acting, int heads, bool hold_ref) {
+  const bool have = net != nullptr && !net->nets.empty() && net->arch == 1;
+  const int h = have ? net->heads : heads;
+  HeadScores all(acting);
+  const std::vector<double> x =
+      have ? ScaledInputs(*net, inputs) : std::vector<double>();
+  for (int i = 0; i < acting; ++i) {
+    const int n = i == 0 ? 1 : h;
+    all[i].assign(n, std::array<double, kNumActions>{0, 0, 0, 0});
+    if (!have) continue;
+    for (int k = 0; k < n; ++k) {
+      const size_t j = NetIndex(*net, i, k);
+      if (j < net->nets.size()) {
+        all[i][k] = VdnScores(Forward(net->nets[j], x), hold_ref);
+      }
+    }
+  }
+  return all;
+}
+
+std::vector<std::array<double, kNumActions>> ActiveScores(
+    const HeadScores& all, const std::vector<int>& active) {
+  std::vector<std::array<double, kNumActions>> scores(all.size());
+  for (size_t i = 0; i < all.size(); ++i) {
+    const int k = i == 0 || i >= active.size() ? 0 : active[i];
+    scores[i] = all[i][k >= 0 && k < static_cast<int>(all[i].size()) ? k : 0];
+  }
+  return scores;
+}
+
+bool RedrawHead(const TurnConfig& cfg, uint64_t turn, int current) {
+  return current < 0 ||
+         (cfg.head_turns > 0 &&
+          turn % static_cast<uint64_t>(cfg.head_turns) == 0);
+}
+
+std::vector<TurnMask> HeadedMasks(const TurnConfig& cfg,
+                                  std::vector<TurnMask> masks) {
+  if (cfg.heads <= 1) return masks;
+  for (size_t i = 1; i < masks.size(); ++i) {
+    masks[i] = TurnMask{};
+    masks[i][static_cast<int>(Action::kHold)] = true;
+  }
+  return masks;
+}
+
+std::vector<double> AgreeHeads(const HeadScores& all, double q,
+                               std::vector<Action>* actions,
+                               std::vector<bool>* blocked) {
+  std::vector<double> share(all.size(), -1.0);
+  blocked->assign(actions->size(), false);
+  for (size_t i = 1; i < all.size() && i < actions->size(); ++i) {
+    const int a = static_cast<int>((*actions)[i]);
+    if (a == static_cast<int>(Action::kHold) || all[i].empty()) continue;
+    int agree = 0;
+    for (const auto& s : all[i]) agree += s[a] > s[0] ? 1 : 0;
+    share[i] = static_cast<double>(agree) / static_cast<double>(all[i].size());
+    if (q > 0 && share[i] < q) {
+      (*actions)[i] = Action::kHold;
+      (*blocked)[i] = true;
+    }
+  }
+  return share;
 }
 
 std::vector<Action> Greedy(
@@ -855,11 +955,11 @@ double ExploreRate(const TurnConfig& cfg, double turn) {
 
 bool TurnLevelTrained(const TurnNet* net, int level) {
   if (net == nullptr || net->arch != 1 || level < 0 ||
-      level >= static_cast<int>(net->nets.size()) ||
-      net->nets[level].layers.empty()) {
+      NetIndex(*net, level, 0) >= net->nets.size() ||
+      net->nets[NetIndex(*net, level, 0)].layers.empty()) {
     return false;
   }
-  const TurnNet::Layer& out = net->nets[level].layers.back();
+  const TurnNet::Layer& out = net->nets[NetIndex(*net, level, 0)].layers.back();
   for (double w : out.w) {
     if (w != 0) return true;
   }

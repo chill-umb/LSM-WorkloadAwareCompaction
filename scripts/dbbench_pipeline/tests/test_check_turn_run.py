@@ -250,6 +250,82 @@ class CheckTurnRunTest(unittest.TestCase):
             self.assertFalse(off["passed"])
             self.assertIn("scores differ", " ".join(off["problems"]))
 
+    def test_heads_are_recomputed_and_their_schedule_checked(self):
+        """turn_heads above 1: ARCH-6 recomputes every head's logged scores and
+        the active heads' "scores" from the archived file; the heads check
+        wants a valid active head per level, changes only at multiples of
+        turn_head_turns, no random try below L0, and every blocked move held
+        (none with the rule off). One head: no heads check."""
+        acting, heads, every = 3, 2, 4
+        n_in = len(TW.feature_names(acting))
+
+        def v(i, j):
+            return round(math.sin(0.9 * (3 * i + 7 * j + 1)) * 0.3, 6)
+
+        def agent(level, k):
+            view = TW.vdn_view(level, acting)
+            s = 10 * level + k
+            return TW.Net(view, [([[v(r + s, c) for c in range(len(view))] for r in range(3)],
+                                  [v(r, 99 + s) for r in range(3)]),
+                                 ([[v(r + 50 + s, c) for c in range(3)] for r in range(4)],
+                                  [v(r, 77 + s) for r in range(4)])])
+        nets = [agent(0, 0)] + [agent(level, k) for level in (1, 2) for k in range(heads)]
+        w = TW.TurnWeights(version=1, arch=1, acting=acting, clip=5.0, mean=[0.0] * n_in,
+                           scale=[1.0] * n_in, nets=nets, spread=1.0, heads=heads)
+        names = TW.feature_names(acting)
+        masks = [[1, 1, 1, 1], [1, 1, 0, 1], [1, 1, 0, 1]]
+        config = {"turn_acting": acting, "turn_heads": heads, "turn_head_turns": every}
+
+        def lines():
+            out = []
+            for t in range(1, 13):
+                x = [0.1 * ((i * 5 + t) % 9) - 0.3 for i in range(n_in)]
+                head = [0, (t // every) % 2, (t // every + 1) % 2]
+                all_scores = TW.head_forward(w, x, hold_ref=True)
+                scores = [all_scores[i][head[i]] for i in range(acting)]
+                greedy = check37.greedy(scores, masks)
+                out.append({"type": "turn", "t": t, "final": 0, "weights": 1,
+                            "x": dict(zip(names, x)), "masks": masks, "scores": scores,
+                            "greedy": greedy, "action": list(greedy), "head": head,
+                            "head_scores": all_scores, "agree": [-1, -1, -1],
+                            "agree_blocked": [0, 0, 0], "explored": -1,
+                            "explored_slow": [0, 0, 0]})
+            out.append({"type": "turn", "t": 13, "final": 1})
+            return out
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp)
+            (archive / "turn.v1.bin").write_bytes(TW.encode(w))
+            good = lines()
+            report = check37.arch6(good, archive, acting, True)
+            self.assertTrue(report["passed"], report)
+            self.assertEqual(report["judged"], 12)
+            report = check37.heads(good, config)
+            self.assertTrue(report["passed"], report)
+            self.assertEqual((report["lines"], report["redraws"]), (12, 6))
+            self.assertIsNone(check37.heads(good, {"turn_acting": acting}))
+
+            bad = lines()
+            bad[2]["head_scores"][2][1][3] += 0.01
+            self.assertFalse(check37.arch6(bad, archive, acting, True)["passed"])
+            bad = lines()
+            bad[4]["head"] = [0, 1 - bad[4]["head"][1], bad[4]["head"][2]]     # t = 5: no redraw turn
+            self.assertFalse(check37.arch6(bad, archive, acting, True)["passed"])
+            self.assertIn("off a redraw turn", " ".join(check37.heads(bad, config)["problems"]))
+            for key, value, why in (("head", [0, 2, 0], "valid active head"),
+                                    ("head", [1, 0, 0], "valid active head"),
+                                    ("explored_slow", [0, 1, 0], "random try"),
+                                    ("explored", 2, "random try")):
+                bad = lines()
+                bad[5][key] = value
+                self.assertIn(why, " ".join(check37.heads(bad, config)["problems"]), key)
+            bad = lines()
+            bad[6]["agree_blocked"] = [0, 1, 0]
+            bad[6]["action"][1] = "hold"
+            self.assertIn("blocked", " ".join(check37.heads(bad, config)["problems"]))   # rule off
+            self.assertTrue(check37.heads(bad, {**config, "turn_head_agree": 0.5})["passed"])
+            bad[6]["action"][1] = "expand"
+            self.assertFalse(check37.heads(bad, {**config, "turn_head_agree": 0.5})["passed"])
+
     def test_the_l0_prior_enters_the_greedy_check(self):
         """turn_prior 1: L0's greedy choice is its scores less the logged
         prior over the weights' spread; ignoring the prior, or a logged

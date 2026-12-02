@@ -114,7 +114,27 @@ def arch6(decisions: list, archive: Path, acting: int, hold_ref: bool = False) -
             missing.add(v)
             continue
         judged += 1
-        ours = TW.forward(w, [float(r["x"][n]) for n in names], hold_ref)
+        x = [float(r["x"][n]) for n in names]
+        if w.heads > 1:
+            # Bootstrapped heads: every head's scores, and the active heads'.
+            every = TW.head_forward(w, x, hold_ref)
+            active = r.get("head")
+            if not (isinstance(active, list) and len(active) == acting and
+                    all(isinstance(h, (int, float)) and 0 <= h < len(every[i]) and h == int(h)
+                        for i, h in enumerate(active))):
+                score_bad.append(r["t"])
+                continue
+            ours = [every[i][int(active[i])] for i in range(acting)]
+            logged = r.get("head_scores")
+            if not (isinstance(logged, list) and len(logged) == acting and
+                    all(isinstance(lh, list) and len(lh) == len(eh) for lh, eh in zip(logged, every)) and
+                    all(isinstance(b, (int, float)) and
+                        math.isclose(a, b, rel_tol=TOLERANCE, abs_tol=TOLERANCE)
+                        for lh, eh in zip(logged, every) for hs, he in zip(lh, eh)
+                        for a, b in zip(he, hs))):
+                score_bad.append(r["t"])
+        else:
+            ours = TW.forward(w, x, hold_ref)
         theirs = r["scores"]
         if any(not (isinstance(b, (int, float)) and
                     math.isclose(a, b, rel_tol=TOLERANCE, abs_tol=TOLERANCE))
@@ -140,6 +160,52 @@ def arch6(decisions: list, archive: Path, acting: int, hold_ref: bool = False) -
         problems.append(f"turns whose prior_spread is not the weights': {spread_bad[:10]}")
     return {"passed": not problems, "problems": problems, "judged": judged,
             "turns_with_weights": len(turns)}
+
+
+def heads(decisions: list, config: dict) -> dict | None:
+    """Bootstrapped heads (turn_heads above 1; None otherwise): every turn
+    line but the drain's names each acting level's active head (L0's 0, the
+    rest in [0, heads)), a level's head changes only at a redraw turn (t a
+    multiple of turn_head_turns), no level from 1 on takes a random try, and
+    a move the agreement rule blocked is held (none blocked with the rule
+    off). Counts the redraws seen."""
+    n = int(config.get("turn_heads", 1))
+    if n <= 1:
+        return None
+    acting = int(config["turn_acting"])
+    every = int(config["turn_head_turns"])
+    q = float(config.get("turn_head_agree", 0))
+    turns = [r for r in decisions if r["type"] == "turn" and r.get("final") != 1]
+    bad_head, bad_switch, bad_try, bad_agree, redraws, prev = [], [], [], [], 0, None
+    for r in turns:
+        h = r.get("head")
+        if not (isinstance(h, list) and len(h) == acting and h[0] == 0 and
+                all(isinstance(v, (int, float)) and v == int(v) and 0 <= v < n for v in h)):
+            bad_head.append(r["t"])
+            prev = None
+            continue
+        if prev is not None and h != prev:
+            if int(r["t"]) % every != 0:
+                bad_switch.append(r["t"])
+            redraws += sum(a != b for a, b in zip(h, prev))
+        prev = h
+        if any(r.get("explored_slow", [])[1:]) or int(r.get("explored", -1)) > 0:
+            bad_try.append(r["t"])
+        blocked = r.get("agree_blocked", [])
+        if any(blocked) and (q == 0 or any(b and a != "hold"
+                                           for b, a in zip(blocked, r.get("action", [])))):
+            bad_agree.append(r["t"])
+    problems = []
+    if bad_head:
+        problems.append(f"turns without a valid active head per level: {bad_head[:10]}")
+    if bad_switch:
+        problems.append(f"turns whose active head changed off a redraw turn: {bad_switch[:10]}")
+    if bad_try:
+        problems.append(f"turns with a random try below L0: {bad_try[:10]}")
+    if bad_agree:
+        problems.append(f"turns whose blocked move was not held: {bad_agree[:10]}")
+    return {"passed": not problems, "problems": problems, "lines": len(turns),
+            "redraws": redraws}
 
 
 DEBT_KEYS = ("bill_debt", "bill_debt_levels", "debt")
@@ -332,8 +398,11 @@ def check(result: Path, prices: dict, options_bytes: float | None,
         host_log.load(host) if level_reads.on(config) and host.exists() else [])
     if reads is not None:
         checks["level_reads"] = reads
+    head_check = heads(decisions, config)
+    if head_check is not None:
+        checks["heads"] = head_check
     checks["c_set"] = c_set(decisions, prices, options_bytes)
-    failed = sorted(k for k in ("pushes", "arch1", "arch6", "l0_bill", "level_reads")
+    failed = sorted(k for k in ("pushes", "arch1", "arch6", "l0_bill", "level_reads", "heads")
                     if k in checks and not checks[k]["passed"])
     return {"arch": config["turn_arch"], "verdict": "failed" if failed else "passed",
             "failed_checks": failed, "checks": checks}

@@ -113,6 +113,24 @@ struct TurnConfig {
   // is 1. Needs turn_decay 0, so that hold keeps the setting.
   std::vector<int> periods;
   int slow_explore_decisions = 0;
+  // Bootstrapped heads for the deep levels (turn_heads; optional, a whole
+  // number in [1, 64]; absent: 1, as before; docs/BOOTSTRAPPED_HEADS.md).
+  // Above 1, each level from 1 on has `heads` nets in the weights file (L0
+  // keeps one), each trained by the trainer on its own random half of the
+  // level's samples and carrying its own fixed random prior. The level acts
+  // greedily on one active head, drawn uniformly from its own random stream
+  // at the run's first turn line and again at every turn line t with
+  // t % head_turns == 0 (turn_head_turns, required then). Those levels take
+  // no random tries: the heads' disagreement is their exploration. L0 keeps
+  // its own coin. Needs turn_arch vdn, turn_acting >= 2, turn_periods,
+  // turn_l0_explore_own 1 and turn_deep_explore_trained 0.
+  int heads = 1;
+  int head_turns = 0;
+  // The agreement rule (turn_head_agree; optional with heads above 1, in
+  // [0, 1]; absent: 0, off): a level from 1 on whose active head's greedy
+  // action is a move keeps it only if at least this share of its heads score
+  // that move above hold (AgreeHeads); otherwise it holds.
+  double head_agree = 0;
   double margin = 0;        // epsilon of the encoding
   double sigma_max = 0;     // compact's score cap (4/3)
   double glide_share = 0;   // R_i's share of the slot's merge bytes (1/2)

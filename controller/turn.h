@@ -251,13 +251,17 @@ int TurnBlockSize(int level);
 //     clip float64 > 0, spread float64 > 0 (the reward's frozen spread: J
 //     per reward unit, which the L0 prior divides by), mean float64[n_in],
 //     scale float64[n_in] (> 0)
-//     n_nets uint32 (factored 1, vdn acting)
+//     n_nets uint32 (factored 1; vdn 1 + (acting - 1) heads: L0's net,
+//            then each deeper level's heads in order, L1's first)
 //     per net: n_view uint32, view int32[n_view] (input index, -1 = zero),
 //              n_layers uint32 >= 1, per layer out, in (uint32), weights
 //              out*in row-major, biases out (float64); ReLU between layers
 //   Factored: one net over every input, last layer 1 + 4 acting outputs (V,
 //   then four advantages per acting level). VDN: one net per acting level,
-//   four outputs each.
+//   four outputs each, or with turn_heads above 1 one per head at every level
+//   from 1 on (each a plain net: the trainer folds a head's fixed random prior
+//   into it, rl_agent/learner/turn_model.py VdnNet.export_nets). The file
+//   does not name the head count: the loader takes it from the config.
 // Inputs are scaled (x - mean) / scale, then clipped to [-clip, clip].
 struct TurnNet {
   struct Layer {
@@ -276,13 +280,16 @@ struct TurnNet {
   double spread = 1;
   std::vector<double> mean, scale;
   std::vector<Net> nets;
+  int heads = 1;  // nets per level from 1 on (VDN)
 };
 
 enum class TurnLoad { kOk, kMissing, kInvalid };
 TurnLoad PeekTurnVersion(const std::string& path, uint64_t* version,
                          std::string* error);
+// `heads`: the config's turn_heads; a VDN file must hold
+// 1 + (acting - 1) heads nets (acting nets with one head).
 TurnLoad LoadTurnNet(const std::string& path, int arch, int acting,
-                     TurnNet* out, std::string* error);
+                     TurnNet* out, std::string* error, int heads = 1);
 // Serialises a net (tests, and the C++/Python agreement check).
 std::string SerializeTurnNet(const TurnNet& net);
 
@@ -292,10 +299,37 @@ std::string SerializeTurnNet(const TurnNet& net);
 // and each other output is that move's difference from hold, so move a
 // scores out[0] + out[a]. The trainer starts every output layer at 0, so a
 // move no gradient step has reached scores exactly hold's value and the
-// greedy tie goes to hold (rl_agent/learner/turn_model.py VdnNet).
+// greedy tie goes to hold (rl_agent/learner/turn_model.py VdnNet). With
+// heads, each level's head 0 (TurnHeadScores gives every head).
 std::vector<std::array<double, kNumActions>> TurnScores(
     const TurnNet* net, const std::vector<double>& inputs, int acting,
     bool hold_ref = false);
+
+// --- Bootstrapped heads (turn_heads; config.h) ---------------------------------
+
+using HeadScores = std::vector<std::vector<std::array<double, kNumActions>>>;
+// Every head's four scores per acting level, as TurnScores computes them: L0
+// has one head, each level from 1 on `heads` (the config's turn_heads). All 0
+// without a net.
+HeadScores TurnHeadScores(const TurnNet* net, const std::vector<double>& inputs,
+                          int acting, int heads, bool hold_ref = false);
+// Level i's scores on its active head: head 0 at L0, active[i] elsewhere.
+std::vector<std::array<double, kNumActions>> ActiveScores(
+    const HeadScores& all, const std::vector<int>& active);
+// Whether a level redraws its active head at the line closing turn `turn`:
+// it has none yet (current < 0), or turn % head_turns == 0.
+bool RedrawHead(const TurnConfig& cfg, uint64_t turn, int current);
+// The masks the coins draw from with heads: every level from 1 on holds
+// only, so only L0 takes random tries. With one head, `masks` unchanged.
+std::vector<TurnMask> HeadedMasks(const TurnConfig& cfg,
+                                  std::vector<TurnMask> masks);
+// The agreement rule (turn_head_agree): for each level from 1 on whose
+// action is a move a, the share of its heads with score[a] > score[hold];
+// with q > 0 a share below q sets the action to hold and *blocked. Returns
+// per level the share, or -1 where the action is hold (L0 always -1).
+std::vector<double> AgreeHeads(const HeadScores& all, double q,
+                               std::vector<Action>* actions,
+                               std::vector<bool>* blocked);
 
 // The greedy action per level among its allowed ones; a tie goes to the
 // lowest index, so hold (0) wins every tie it is in.

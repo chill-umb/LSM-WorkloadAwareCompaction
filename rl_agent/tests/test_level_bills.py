@@ -3,10 +3,14 @@ sections 4 and 5): the owed cell with bytes counted when written, by hand in
 both of its branches; the bill's parts; and, on a synthetic clocked run, one
 transition per turn for L0 from L0's own bill, one macro transition per hold
 for each slow level with the bill recomputed from the host log, gradient
-steps that move only the level's own network, and the refusals."""
+steps that move only the level's own network, and the refusals. With
+bootstrapped heads: one coin per head on every hold, a head that learns only
+from the holds its coin chose, each head's own double-DQN target, the file's
+heads, and their refusals."""
 
 import copy
 import json
+import math
 import sys
 import tempfile
 import unittest
@@ -320,6 +324,136 @@ class ClockedRunTest(unittest.TestCase):
             base.write(tr.args.decisions, [turn_line(0), line])
             with self.assertRaises(SystemExit):
                 tr.step()
+            tr.log.close()
+
+
+
+HEADS = 4
+
+
+def run_heads(tmp, heads=HEADS, start_heads=None, **changes):
+    """run() with turn_heads in the plugin config and the start line."""
+    changes.setdefault("head_prior_scale", 1.0)
+    tr = make(tmp, plugin_config(turn_heads=heads), **changes)
+    base.write(tr.args.host_log, host_log())
+    start = {"type": "turn_start", "arch": "vdn", "acting": ACTING,
+             "features": TW.feature_names(ACTING), "heads": heads if start_heads is None else start_heads}
+    base.write(tr.args.decisions, [start] + [turn_line(t) for t in range(TURNS)] + [{"type": "stop"}])
+    tr.step()
+    assert tr.done()
+    tr.finish("test")
+    return tr, [json.loads(line) for line in Path(tr.args.log).read_text().splitlines()]
+
+
+@unittest.skipIf(torch is None, "needs torch")
+class HeadsTest(unittest.TestCase):
+    def test_every_hold_has_a_coin_per_head_and_the_file_has_the_heads(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            tr, log = run_heads(a)
+            _, again = run_heads(b)
+            holds = [r for r in log if r["type"] == "hold"]
+            self.assertEqual(len(holds), 11)
+            for r in holds:
+                self.assertEqual(len(r["boot"]), HEADS)
+                self.assertTrue(set(r["boot"]) <= {0, 1})
+            coins = [c for r in holds for c in r["boot"]]
+            self.assertTrue(0 < sum(coins) < len(coins))
+            self.assertEqual([r["boot"] for r in holds],
+                             [r["boot"] for r in again if r["type"] == "hold"])   # seeded
+            for j in (1, 2):
+                self.assertEqual([h.boot for h in tr.holds[j]],
+                                 [r["boot"] for r in holds if r["level"] == j])
+            w = TW.decode(Path(tr.args.weights).read_bytes())
+            self.assertEqual((w.heads, len(w.nets)), (HEADS, 1 + (ACTING - 1) * HEADS))
+            levels = [r for r in log if r["type"] == "levels"][0]
+            self.assertEqual((levels["heads"], levels["head_prior_scale"]), (HEADS, 1.0))
+            self.assertTrue(any(r["type"] == "train_level" for r in log))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, log = run(tmp)
+            self.assertFalse(any("boot" in r for r in log if r["type"] == "hold"))
+            self.assertFalse(any("heads" in r for r in log if r["type"] == "levels"))
+
+    def test_a_head_learns_only_from_the_holds_its_coin_chose(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tr, _ = run_heads(tmp)
+            for h in tr.holds[1]:
+                h.boot = [1, 0, 0, 0]
+            out = tr.model.nets[1][-1]
+
+            def rows():
+                return out.weight.detach().clone(), out.bias.detach().clone()
+
+
+            def fresh():
+                # Adam's momentum moves a head for a few steps after its last
+                # gradient: a fresh optimiser shows this step's gradient alone.
+                tr.opts[1] = torch.optim.Adam(tr.model.nets[1].parameters(), lr=float(tr.s["lr"]))
+            w0, b0 = rows()
+            others = [[p.detach().clone() for p in tr.model.nets[j].parameters()] for j in (0, 2)]
+            body0 = tr.model.nets[1][0].weight.detach().clone()
+            fresh()
+            tr.slow_step(1, tr.slow_eligible(1))
+            w1, b1 = rows()
+            self.assertFalse(torch.equal(w0[:4], w1[:4]))            # head 0 learned
+            self.assertTrue(torch.equal(w0[4:], w1[4:]))             # heads 1-3 did not
+            self.assertTrue(torch.equal(b0[4:], b1[4:]))
+            self.assertFalse(torch.equal(body0, tr.model.nets[1][0].weight))   # the shared body did
+            for old, j in zip(others, (0, 2)):
+                self.assertTrue(all(torch.equal(a, b) for a, b in zip(old, tr.model.nets[j].parameters())))
+            for h in tr.holds[1]:
+                h.boot = [0, 0, 0, 0]                                # nobody learns: no change
+            w0, b0 = rows()
+            fresh()
+            tr.slow_step(1, tr.slow_eligible(1))
+            self.assertTrue(torch.equal(w0, rows()[0]))
+
+    def test_each_head_has_its_own_double_dqn_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tr, _ = run_heads(tmp, slow_n_step=1)
+            for h in tr.holds[1]:
+                h.boot = [1] * HEADS
+            tr.rng.randrange = lambda n: 0                           # every draw is the first hold
+            h = tr.holds[1][0]
+            g = tr.gamma ** 2                                        # L1's period is 2 turns
+            x1, m1 = tr.tensors([h.x1]), tr.masks([h.m1])
+            with torch.no_grad():
+                online = tr.model.level_scores(x1, 1)[0].masked_fill(~m1[0], float("-inf"))
+                target = tr.target.level_scores(x1, 1)[0]
+            want = [tr.hold_reward(1, h) + g * float(target[k, int(online[k].argmax())])
+                    for k in range(HEADS)]
+            r = tr.slow_step(1, tr.slow_eligible(1))
+            self.assertAlmostEqual(r["y"], sum(want) / HEADS, places=9)
+            self.assertGreater(max(want) - min(want), 0)              # the heads' targets differ
+
+    def test_the_refusals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "head_prior_scale"):
+                make(tmp, plugin_config(turn_heads=HEADS))
+            for bad in (-1.0, True, "1", math.nan):
+                with self.assertRaisesRegex(ValueError, "head_prior_scale", msg=bad):
+                    make(tmp, plugin_config(turn_heads=HEADS), head_prior_scale=bad)
+            with self.assertRaisesRegex(ValueError, "head_prior_scale is a setting"):
+                make(tmp, head_prior_scale=1.0)
+            for bad in (0, 1.5, "4", True):
+                with self.assertRaisesRegex(ValueError, "turn_heads", msg=bad):
+                    make(tmp, plugin_config(turn_heads=bad), head_prior_scale=1.0)
+            cfg = plugin_config(turn_heads=HEADS)
+            del cfg["turn_periods"]
+            args = type("A", (), {})()
+            for name in ("decisions", "host_log", "log", "summary", "weights"):
+                setattr(args, name, str(Path(tmp) / f"{name}.out"))
+            with self.assertRaisesRegex(ValueError, "turn_periods"):
+                TT.TurnTrainer(args, base.settings(head_prior_scale=1.0), cfg)
+        for start in (1, 8):
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(SystemExit, msg=start):
+                    run_heads(tmp, start_heads=start)
+        with tempfile.TemporaryDirectory() as tmp:
+            tr = make(tmp)
+            base.write(tr.args.decisions, [{"type": "turn_start", "arch": "vdn", "acting": ACTING,
+                                            "features": TW.feature_names(ACTING), "heads": HEADS}])
+            with self.assertRaises(SystemExit):
+                tr.ingest()
             tr.log.close()
 
 

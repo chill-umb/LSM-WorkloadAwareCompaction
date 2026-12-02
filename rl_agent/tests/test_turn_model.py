@@ -5,7 +5,9 @@ the allowed actions; a VDN agent's choice depends only on its own view, the
 team value and the target add the agents' values, and one transition moves
 every agent's weights; and both arms' exports compute in the plugin's
 arithmetic (turn_weights.forward, which the C++ golden test pins) what torch
-computes."""
+computes. With bootstrapped heads: one body and several heads per deep level,
+each head starting at its own fixed random prior that no training touches,
+and an export that folds each prior into its head's plain net."""
 
 import math
 import random
@@ -348,6 +350,110 @@ class ExportTest(unittest.TestCase):
                         self.assertTrue(math.isclose(ours[i][k], float(theirs[i, k]),
                                                      rel_tol=1e-9, abs_tol=1e-12),
                                         (arch, i, k))
+
+
+
+@unittest.skipIf(torch is None, "needs torch")
+class HeadsTest(unittest.TestCase):
+    HEADS = 4
+
+    def model(self, hold_ref=True, scale=1.5):
+        torch.manual_seed(3)
+        return TM.make("vdn", ACTING, hold_ref=hold_ref, heads=self.HEADS, prior_scale=scale)
+
+    @no_grad
+    def test_one_head_is_the_net_as_before(self):
+        torch.manual_seed(3)
+        a = TM.make("vdn", ACTING, hold_ref=True)
+        torch.manual_seed(3)
+        b = TM.make("vdn", ACTING, hold_ref=True, heads=1, prior_scale=0.0)
+        self.assertIsNone(b.priors)
+        for pa, pb in zip(a.state_dict().values(), b.state_dict().values()):
+            self.assertTrue(torch.equal(pa, pb))
+        randomise(b, 2)
+        x = torch.randn(4, N_IN, dtype=torch.float64)
+        whole = b.scores(x)
+        for level in range(ACTING):
+            self.assertTrue(torch.equal(b.level_scores(x, level)[:, 0, :], whole[:, level, :]))
+
+    @no_grad
+    def test_cold_heads_differ_by_their_priors_alone(self):
+        model = self.model(hold_ref=False)
+        x = torch.randn(6, N_IN, dtype=torch.float64)
+        self.assertEqual(tuple(model.level_scores(x, 0).shape), (6, 1, 4))
+        self.assertEqual(float(model.level_scores(x, 0).abs().max()), 0.0)   # L0: no prior
+        for level in range(1, ACTING):
+            got = model.level_scores(x, level)
+            self.assertEqual(tuple(got.shape), (6, self.HEADS, 4))
+            view = torch.cat([x, torch.zeros(6, 1, dtype=x.dtype)], 1)[:, getattr(model, f"idx{level}")]
+            want = 1.5 * model.priors[level - 1](view)
+            self.assertTrue(torch.allclose(got, want, rtol=0, atol=1e-15))
+            for k in range(1, self.HEADS):
+                self.assertFalse(torch.allclose(got[:, 0], got[:, k]), (level, k))
+        with self.assertRaises(ValueError):
+            model.scores(x)
+
+    def test_priors_are_never_trained_and_the_target_holds_them(self):
+        import copy
+        model = self.model()
+        names = {n for n, _ in model.named_parameters()}
+        self.assertFalse(any(n.startswith("priors") for n in names))
+        self.assertTrue(any(n.startswith("priors") for n in model.state_dict()))
+        target = copy.deepcopy(model)
+        before = [b.clone() for b in model.priors.buffers()]
+        opt = torch.optim.Adam(model.parameters(), lr=0.1)
+        x = torch.randn(8, N_IN, dtype=torch.float64)
+        loss = model.level_scores(x, 2).pow(2).sum()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        for a, b, c in zip(before, model.priors.buffers(), target.priors.buffers()):
+            self.assertTrue(torch.equal(a, b))
+            self.assertTrue(torch.equal(a, c))
+        # The output layer is the heads' (4 values each), and it moved.
+        out = model.nets[2][-1]
+        self.assertEqual(out.out_features, 4 * self.HEADS)
+        self.assertGreater(float(out.weight.detach().abs().max()), 0.0)
+
+    @no_grad
+    def test_the_export_folds_each_prior_into_its_head(self):
+        rng = random.Random(9)
+        for hold_ref in (False, True):
+            model = self.model(hold_ref=hold_ref)
+            for trained in (False, True):
+                if trained:
+                    randomise(model, 6)
+                mean = [rng.uniform(-1, 1) for _ in range(N_IN)]
+                scale = [rng.uniform(0.5, 2) for _ in range(N_IN)]
+                w = TW.decode(TW.encode(TM.export(model, 2, mean, scale, 5.0)))
+                self.assertEqual((w.heads, len(w.nets)), (self.HEADS, 1 + (ACTING - 1) * self.HEADS))
+                for _ in range(4):
+                    x = [rng.uniform(-12, 12) for _ in range(N_IN)]
+                    xs = TM.scale_inputs(torch.tensor([x], dtype=torch.float64),
+                                         torch.tensor(mean, dtype=torch.float64),
+                                         torch.tensor(scale, dtype=torch.float64), 5.0)
+                    ours = TW.head_forward(w, x, hold_ref)
+                    for level in range(ACTING):
+                        theirs = model.level_scores(xs, level)[0]
+                        self.assertEqual(len(ours[level]), theirs.shape[0])
+                        for k, head in enumerate(ours[level]):
+                            for a in range(4):
+                                self.assertTrue(math.isclose(head[a], float(theirs[k, a]),
+                                                             rel_tol=1e-9, abs_tol=1e-12),
+                                                (hold_ref, trained, level, k, a))
+
+    def test_the_refusals(self):
+        with self.assertRaises(ValueError):
+            TM.make("factored", ACTING, heads=2)
+        with self.assertRaises(ValueError):
+            TM.make("vdn", 1, heads=2)
+        with self.assertRaises(ValueError):
+            TM.make("vdn", ACTING, layers=0, heads=2)
+        for bad in (0, 1.0, True):
+            with self.assertRaises(ValueError, msg=bad):
+                TM.make("vdn", ACTING, heads=bad)
+        with self.assertRaises(ValueError):
+            TM.fold_prior([([[1.0]], [0.0])], [([[1.0]], [0.0])], 1.0)
 
 
 if __name__ == "__main__":

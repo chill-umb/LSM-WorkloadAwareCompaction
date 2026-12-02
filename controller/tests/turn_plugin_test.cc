@@ -6,11 +6,14 @@
 // the Python trainer's weights (rl_agent/tests/test_turn_weights.py writes
 // the golden files).
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -75,6 +78,37 @@ TurnNet BiasNet(uint64_t version, int arch, int level, Action action) {
   return net;
 }
 
+// A VDN net with bootstrapped heads (turn_heads): L0's net, then `heads` per
+// deeper level, each one layer of zero weights, so every score is a bias:
+// bias(level, head) gives each net's four.
+TurnNet HeadsBiasNet(uint64_t version, int heads,
+                     const std::function<std::array<double, 4>(int, int)>& bias) {
+  TurnNet net;
+  net.version = version;
+  net.arch = 1;
+  net.acting = kActing;
+  net.heads = heads;
+  net.n_in = static_cast<uint32_t>(TurnFeatureNames(kActing).size());
+  net.clip = 5;
+  net.mean.assign(net.n_in, 0.0);
+  net.scale.assign(net.n_in, 1.0);
+  for (int level = 0; level < kActing; ++level) {
+    for (int k = 0; k < (level == 0 ? 1 : heads); ++k) {
+      TurnNet::Net n;
+      for (uint32_t j = 0; j < net.n_in; ++j) n.view.push_back(static_cast<int32_t>(j));
+      TurnNet::Layer l;
+      l.out = 4;
+      l.in = net.n_in;
+      l.w.assign(static_cast<size_t>(l.out) * l.in, 0.0);
+      const std::array<double, 4> b = bias(level, k);
+      l.b.assign(b.begin(), b.end());
+      n.layers = {l};
+      net.nets.push_back(n);
+    }
+  }
+  return net;
+}
+
 // Written beside and renamed into place, as the trainer writes it.
 void WriteNet(const std::string& path, const TurnNet& net) {
   const std::string tmp = path + ".tmp";
@@ -129,6 +163,25 @@ std::string Object(const std::string& line, const std::string& key) {
   if (at == std::string::npos) return "";
   const size_t start = at + key.size() + 3;
   return line.substr(start, line.find('}', start) - start + 1);
+}
+// Every level's four mask flags ("masks").
+std::vector<std::vector<double>> LevelMasks(const std::string& line) {
+  std::vector<std::vector<double>> out;
+  size_t at = line.find("\"masks\":[[");
+  if (at == std::string::npos) return out;
+  at += 9;
+  while (line[at] == '[') {
+    const size_t end = line.find(']', at);
+    std::vector<double> m;
+    std::stringstream in(line.substr(at + 1, end - at - 1));
+    for (std::string item; std::getline(in, item, ',');) {
+      m.push_back(std::strtod(item.c_str(), nullptr));
+    }
+    out.push_back(m);
+    at = end + 1;
+    if (line[at] == ',') ++at;
+  }
+  return out;
 }
 // L0's four mask flags (the first list of "masks").
 std::vector<double> L0Mask(const std::string& line) {
@@ -1499,6 +1552,265 @@ TEST(TurnGolden, ScoresMatchThePythonForwardPass) {
     ++checked;
   }
   EXPECT_EQ(checked, 6);
+}
+
+// turn_heads: optional, a whole number in [1, 64]; above 1 it needs the VDN
+// arm with a level below L0, the level clock, L0's own coin, no
+// turn_deep_explore_trained, and turn_head_turns; turn_head_agree is an
+// optional share. The two others need heads above 1; other modes refuse all.
+TEST_F(TurnTest, TheHeadsKeysParse) {
+  rlc::Config c;
+  std::string error;
+  const std::map<std::string, std::string> good = {
+      {"turn_decay", "0"},           {"turn_arch", "\"vdn\""},
+      {"turn_acting", "3"},          {"turn_periods", "\"1:4:4\""},
+      {"turn_slow_explore_decisions", "4"}, {"turn_l0_explore_own", "1"},
+      {"turn_heads", "8"},           {"turn_head_turns", "32"}};
+  auto with = [&](std::map<std::string, std::string> changes,
+                  std::vector<std::string> drop = {}) {
+    std::map<std::string, std::string> all = good;
+    for (const auto& kv : changes) all[kv.first] = kv.second;
+    for (const auto& key : drop) all.erase(key);
+    return Config(all);
+  };
+  ASSERT_TRUE(LoadConfig(with({}), &c, &error)) << error;
+  EXPECT_EQ(c.turn.heads, 8);
+  EXPECT_EQ(c.turn.head_turns, 32);
+  EXPECT_EQ(c.turn.head_agree, 0);
+  ASSERT_TRUE(LoadConfig(with({{"turn_head_agree", "0.75"}}), &c, &error)) << error;
+  EXPECT_DOUBLE_EQ(c.turn.head_agree, 0.75);
+  ASSERT_TRUE(LoadConfig(with({}, {"turn_heads", "turn_head_turns"}), &c, &error))
+      << error;
+  EXPECT_EQ(c.turn.heads, 1);
+  ASSERT_TRUE(LoadConfig(with({{"turn_heads", "1"}}, {"turn_head_turns"}), &c, &error))
+      << error;
+  EXPECT_EQ(c.turn.heads, 1);
+  for (const char* bad : {"0", "65", "1.5", "\"8\"", "-2"}) {
+    EXPECT_FALSE(LoadConfig(with({{"turn_heads", bad}}), &c, &error)) << bad;
+  }
+  for (const char* bad : {"0", "1.5", "\"32\""}) {
+    EXPECT_FALSE(LoadConfig(with({{"turn_head_turns", bad}}), &c, &error)) << bad;
+  }
+  for (const char* bad : {"-0.1", "1.5", "\"0.5\""}) {
+    EXPECT_FALSE(LoadConfig(with({{"turn_head_agree", bad}}), &c, &error)) << bad;
+  }
+  const std::pair<std::map<std::string, std::string>, std::string> refused[] = {
+      {{{"turn_arch", "\"factored\""}}, "turn_arch vdn"},
+      {{{"turn_l0_explore_own", "0"}}, "turn_l0_explore_own 1"},
+      {{{"turn_deep_explore_trained", "1"}}, "turn_deep_explore_trained must be 0"},
+      {{{"turn_heads", "1"}}, "need turn_heads above 1"},
+      {{{"turn_heads", "1"}, {"turn_head_agree", "0.5"}}, "need turn_heads above 1"}};
+  for (const auto& [changes, why] : refused) {
+    EXPECT_FALSE(LoadConfig(with(changes), &c, &error)) << why;
+    EXPECT_NE(error.find(why), std::string::npos) << error;
+  }
+  EXPECT_FALSE(LoadConfig(with({}, {"turn_head_turns"}), &c, &error));
+  EXPECT_FALSE(LoadConfig(with({}, {"turn_periods", "turn_slow_explore_decisions"}),
+                          &c, &error));
+  EXPECT_NE(error.find("turn_periods"), std::string::npos) << error;
+  for (const char* key : {"turn_heads", "turn_head_turns", "turn_head_agree"}) {
+    auto hold = BaseConfig(dir_);
+    hold[key] = "1";
+    EXPECT_FALSE(LoadConfig(WriteConfig(dir_, hold), &c, &error)) << key;
+    EXPECT_NE(error.find("is for turn"), std::string::npos) << error;
+  }
+}
+
+// A run with four heads per deep level (VDN, the clock 1:4:4:4:4, every coin
+// at 0.9): head k of every deep level prefers action k. Each line names the
+// active heads; a level's head changes only at its first line and at
+// multiples of turn_head_turns; every deep level takes its active head's
+// greedy action, never a random try, and sees more than one head; L0's coin
+// and choice are those of the same run with one head; the same seed gives the
+// same heads.
+TEST_F(TurnTest, HeadsDriveTheDeepLevelsAndOnlyL0TakesTries) {
+  const auto changes = [](bool heads) {
+    std::map<std::string, std::string> c = {
+        {"turn_decay", "0"},
+        {"turn_arch", "\"vdn\""},
+        {"turn_l0_explore_own", "1"},
+        {"turn_periods", "\"1:4:4:4:4\""},
+        {"turn_slow_explore_decisions", "4"},
+        {"turn_explore_start", "0.9"},
+        {"turn_explore_end", "0.9"}};
+    if (heads) {
+      c["turn_heads"] = "4";
+      c["turn_head_turns"] = "8";
+    }
+    return c;
+  };
+  const auto run = [&](bool heads) {
+    std::remove((dir_ + "/decisions.jsonl").c_str());
+    std::remove(weights().c_str());
+    WriteNet(weights(), heads ? HeadsBiasNet(1, 4,
+                                             [](int level, int k) {
+                                               std::array<double, 4> b{};
+                                               if (level > 0) b[k] = 1;
+                                               return b;
+                                             })
+                              : BiasNet(1, /*arch=*/1, -1, Action::kHold));
+    FakeHost host;
+    Tree(&host);
+    {
+      Controller controller(&host, Config(changes(heads)), [this] { return clock_us_; });
+      Run(&controller, &host, 400, /*writes=*/true);
+      EXPECT_FALSE(controller.fallback());
+    }
+    return std::make_pair(Lines("turn_start"), Lines("turn"));
+  };
+  const auto on = run(true);
+  const auto again = run(true);
+  const auto one = run(false);
+  ASSERT_EQ(on.first.size(), 1u);
+  EXPECT_EQ(Number(on.first[0], "heads"), 4);
+  EXPECT_EQ(Number(on.first[0], "head_turns"), 8);
+  EXPECT_FALSE(Has(one.first[0], "heads"));
+  ASSERT_EQ(on.second.size(), one.second.size());
+  ASSERT_EQ(on.second.size(), again.second.size());
+  std::vector<double> prev;
+  std::vector<std::set<int>> seen(kActing);
+  int judged = 0, moves = 0;
+  for (size_t i = 0; i < on.second.size(); ++i) {
+    const std::string& line = on.second[i];
+    EXPECT_FALSE(Has(one.second[i], "head")) << one.second[i];
+    if (Number(line, "final") == 1) continue;
+    const std::vector<double> head = Array(line, "head");
+    ASSERT_EQ(head.size(), static_cast<size_t>(kActing)) << line;
+    EXPECT_EQ(head, Array(again.second[i], "head")) << i;
+    EXPECT_EQ(head[0], 0) << line;
+    const uint64_t t = static_cast<uint64_t>(Number(line, "t"));
+    if (!prev.empty() && head != prev) {
+      EXPECT_EQ(t % 8, 0u) << line;
+    }
+    prev = head;
+    for (const char* key : {"head_scores", "agree", "agree_blocked"}) {
+      EXPECT_TRUE(Has(line, key)) << key << " " << line;
+    }
+    for (double e : Array(line, "explored_slow")) EXPECT_EQ(e, 0) << line;
+    EXPECT_LE(Number(line, "explored"), 0) << line;
+    EXPECT_EQ(Number(line, "explored_l0"), Number(one.second[i], "explored_l0")) << i;
+    EXPECT_EQ(Names(line, "action")[0], Names(one.second[i], "action")[0]) << i;
+    if (Number(line, "weights") < 1) continue;
+    ++judged;
+    const std::vector<std::string> action = Names(line, "action");
+    const std::vector<std::string> greedy = Names(line, "greedy");
+    const std::vector<std::vector<double>> masks = LevelMasks(line);
+    ASSERT_GE(masks.size(), static_cast<size_t>(kActing)) << line;
+    for (int j = 1; j < kActing; ++j) {
+      const int k = static_cast<int>(head[j]);
+      seen[j].insert(k);
+      EXPECT_EQ(action[j], greedy[j]) << line;
+      const std::string want =
+          k > 0 && masks[j][k] == 1 ? ActionName(static_cast<Action>(k)) : "hold";
+      EXPECT_EQ(greedy[j], want) << j << " " << line;
+      moves += action[j] != "hold";
+    }
+  }
+  EXPECT_GT(judged, 50);
+  EXPECT_GT(moves, 10);
+  for (int j = 1; j < kActing; ++j) EXPECT_GE(seen[j].size(), 2u) << j;
+}
+
+// The agreement rule in a run: L1's head 0 prefers expand, its three other
+// heads prefer hold. With turn_head_agree 0.5, a decision on head 0 logs
+// greedy expand, a share of 0.25 and a blocked move, and holds; off, the
+// same decision expands and nothing is blocked.
+TEST_F(TurnTest, TheAgreementRuleHoldsAMoveFewHeadsPrefer) {
+  const auto run = [&](const char* agree) {
+    std::remove((dir_ + "/decisions.jsonl").c_str());
+    std::remove(weights().c_str());
+    WriteNet(weights(), HeadsBiasNet(1, 4, [](int level, int k) {
+               std::array<double, 4> b{};
+               if (level == 1) b[3] = k == 0 ? 1 : -1;
+               return b;
+             }));
+    FakeHost host;
+    Tree(&host);
+    std::map<std::string, std::string> changes = {
+        {"turn_decay", "0"},
+        {"turn_arch", "\"vdn\""},
+        {"turn_l0_explore_own", "1"},
+        {"turn_periods", "\"1:4:4:4:4\""},
+        {"turn_slow_explore_decisions", "4"},
+        {"turn_heads", "4"},
+        {"turn_head_turns", "4"}};
+    if (agree != nullptr) changes["turn_head_agree"] = agree;
+    {
+      Controller controller(&host, Config(changes), [this] { return clock_us_; });
+      Run(&controller, &host, 400, /*writes=*/true);
+      EXPECT_FALSE(controller.fallback());
+    }
+    return Lines("turn");
+  };
+  for (const char* agree : {"0.5", static_cast<const char*>(nullptr)}) {
+    int on_head0 = 0;
+    for (const std::string& line : run(agree)) {
+      if (Number(line, "final") == 1 || Number(line, "weights") < 1) continue;
+      const std::vector<double> blocked = Array(line, "agree_blocked");
+      const std::vector<double> share = Array(line, "agree");
+      const std::vector<std::string> greedy = Names(line, "greedy");
+      const std::vector<std::string> action = Names(line, "action");
+      ASSERT_GE(blocked.size(), 2u) << line;
+      ASSERT_GE(share.size(), 2u) << line;
+      for (size_t j = 2; j < blocked.size(); ++j) EXPECT_EQ(blocked[j], 0) << line;
+      if (greedy[1] != "expand") {
+        EXPECT_EQ(share[1], -1) << line;
+        EXPECT_EQ(blocked[1], 0) << line;
+        continue;
+      }
+      ++on_head0;
+      EXPECT_EQ(Array(line, "head")[1], 0) << line;
+      EXPECT_DOUBLE_EQ(share[1], 0.25) << line;
+      EXPECT_EQ(action[1], agree != nullptr ? "hold" : "expand") << line;
+      EXPECT_EQ(blocked[1], agree != nullptr ? 1 : 0) << line;
+    }
+    EXPECT_GT(on_head0, 2) << (agree != nullptr ? agree : "off");
+  }
+}
+
+// The heads golden files of rl_agent/tests/test_turn_weights.py: weights with
+// heads (acting 3, 3 heads, scored against hold) and, per case, the inputs
+// and every head's scores its forward pass computes.
+TEST(TurnGolden, HeadScoresMatchThePythonForwardPass) {
+  const std::string dir = RL_CONTROLLER_FIXTURES;
+  std::ifstream cases(dir + "/turn_golden_heads.txt");
+  ASSERT_TRUE(cases.good());
+  int checked = 0;
+  for (std::string line; std::getline(cases, line);) {
+    std::istringstream in(line);
+    std::string token;
+    int acting = 0, heads = 0, hold_ref = 0;
+    size_t n = 0;
+    in >> token >> acting >> heads >> hold_ref >> n;
+    ASSERT_EQ(token, "heads");
+    std::vector<double> x(n);
+    for (double& v : x) {
+      in >> token;
+      v = token == "nan" ? NAN : std::stod(token);
+    }
+    in >> token;
+    ASSERT_EQ(token, "|");
+    TurnNet net;
+    std::string error;
+    ASSERT_EQ(LoadTurnNet(dir + "/turn_golden_heads.bin", 1, acting, &net, &error,
+                          heads),
+              TurnLoad::kOk)
+        << error;
+    const HeadScores all = TurnHeadScores(&net, x, acting, heads, hold_ref == 1);
+    for (int level = 0; level < acting; ++level) {
+      ASSERT_EQ(all[level].size(), static_cast<size_t>(level == 0 ? 1 : heads));
+      for (const auto& head : all[level]) {
+        for (int a = 0; a < kNumActions; ++a) {
+          double want = 0;
+          ASSERT_TRUE(static_cast<bool>(in >> want));
+          EXPECT_NEAR(head[a], want, 1e-9 * (1 + std::fabs(want)))
+              << "level " << level << " action " << a;
+        }
+      }
+    }
+    ++checked;
+  }
+  EXPECT_EQ(checked, 3);
 }
 
 }  // namespace

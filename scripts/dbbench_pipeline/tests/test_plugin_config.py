@@ -429,6 +429,47 @@ class ComposeTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"{key} 1 .* needs the turn_vdn arm"):
                     compose(arm, diagnostic=True, decay=0, learner={**learner, key: 1}, **turn)
 
+    def test_the_heads_keys(self):
+        """turn_heads, turn_head_turns, turn_head_agree (bootstrapped heads):
+        optional, copied from the turn settings' "plugin" part; heads above 1
+        need the turn_vdn arm, the clock, L0's own coin, no
+        turn_deep_explore_trained and turn_head_turns; the two others need
+        heads above 1. Without them the config is as before."""
+        shipped = json.loads((ROOT / "config" / "turn_settings.json").read_text())
+        learner = {**pc.learner_values(shipped), "turn_acting": 4, "turn_periods": "1:4:4:4",
+                   "turn_slow_explore_decisions": 50, "turn_l0_explore_own": 1}
+        turn = dict(prices=PRICES6, weights_path="/w.bin", seed=4, q_bar_standin=50000.0)
+        heads = {"turn_heads": 8, "turn_head_turns": 32}
+        keys = ("turn_heads", "turn_head_turns", "turn_head_agree")
+        plain, _ = compose("turn_vdn", diagnostic=True, learner=learner, decay=0, **turn)
+        for key in keys:
+            self.assertNotIn(key, plain)
+        on, _ = compose("turn_vdn", diagnostic=True, decay=0, learner={**learner, **heads}, **turn)
+        self.assertEqual((on["turn_heads"], on["turn_head_turns"]), (8, 32))
+        self.assertNotIn("turn_head_agree", on)
+        self.assertEqual({k: v for k, v in on.items() if k not in keys}, plain)
+        agree, _ = compose("turn_vdn", diagnostic=True, decay=0,
+                           learner={**learner, **heads, "turn_head_agree": 0.75}, **turn)
+        self.assertEqual(agree["turn_head_agree"], 0.75)
+        one, _ = compose("turn_vdn", diagnostic=True, decay=0,
+                         learner={**learner, "turn_heads": 1}, **turn)
+        self.assertEqual(one["turn_heads"], 1)
+        refused = [
+            ({"turn_heads": 0}, "whole number"), ({"turn_heads": True}, "whole number"),
+            ({"turn_heads": 8.0}, "whole number"),
+            ({"turn_heads": 8}, "turn_head_turns"),
+            ({**heads, "turn_head_turns": 0}, "turn_head_turns"),
+            ({**heads, "turn_head_agree": 1.5}, "turn_head_agree"),
+            ({**heads, "turn_head_agree": True}, "turn_head_agree"),
+            ({"turn_head_turns": 32}, "need turn_heads above 1"),
+            ({"turn_heads": 1, "turn_head_agree": 0.5}, "need turn_heads above 1"),
+            ({**heads, "turn_l0_explore_own": 0}, "turn_l0_explore_own 1"),
+            ({**heads, "turn_deep_explore_trained": 1}, "turn_deep_explore_trained 0"),
+            ({**heads, "turn_periods": None, "turn_slow_explore_decisions": None}, "level clock")]
+        for changes, why in refused:
+            with self.assertRaisesRegex(ValueError, why, msg=changes):
+                compose("turn_vdn", diagnostic=True, decay=0, learner={**learner, **changes}, **turn)
+
     def test_the_level_reads_flag(self):
         """LEVEL_READS: every arm's level_reads, 0 by default; 1 only for the
         hold and turn arms, in any run (logging only); the hold arm's window,

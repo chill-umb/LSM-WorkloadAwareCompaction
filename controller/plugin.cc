@@ -161,6 +161,15 @@ std::string JsonScores(
   return out + "]";
 }
 
+// Every head's scores per level (turn_heads): one JsonScores list per level.
+std::string JsonHeadScores(const HeadScores& all) {
+  std::string out = "[";
+  for (size_t i = 0; i < all.size(); ++i) {
+    out += (i ? "," : "") + JsonScores(all[i]);
+  }
+  return out + "]";
+}
+
 // The fork's eight per-level read counters by their log names, in
 // RLLevelReadCounts' (and the host log's levels rows') order.
 const std::pair<const char*, uint64_t RLLevelReadCounts::*> kReadCounters[] = {
@@ -291,6 +300,14 @@ Controller::Controller(RLControllerHost* host, const std::string& config_path,
   // A second stream from the same seed (turn_l0_explore_own); unused otherwise.
   turn_deep_rng_.seed(static_cast<uint64_t>(cfg_.seed) * 0x9E3779B97F4A7C15ULL +
                       0xD1B54A32D192ED03ULL);
+  // The head draws (turn_heads): a stream of each level's own from the seed.
+  turn_head_.assign(n_, -1);
+  turn_head_rngs_.clear();
+  for (int i = 0; i < n_; ++i) {
+    std::seed_seq seq{static_cast<uint64_t>(cfg_.seed), uint64_t{0x68656164},
+                      static_cast<uint64_t>(i)};
+    turn_head_rngs_.emplace_back(seq);
+  }
   last_snapshot_ = host_->Snapshot();
   stats_.Reset(n_, ops, reads);
   clock_.Add(now_(), ops.total());
@@ -382,43 +399,48 @@ Controller::Controller(RLControllerHost* host, const std::string& config_path,
     for (size_t i = 0; i < features.size(); ++i) {
       names += (i ? "," : "") + JsonString(features[i]);
     }
-    decisions_.Write(JsonLine("turn_start")
-                         .Uint("op", ops.total())
-                         .Uint("t_us", now_())
-                         .Num("turn_ops", t.turn_ops)
-                         .Num("acting", t.acting)
-                         .Str("arch", t.arch == 1 ? "vdn" : "factored")
-                         .Num("kappa", t.kappa)
-                         .Num("decay", t.decay ? 1 : 0)
-                         .Num("margin", t.margin)
-                         .Num("sigma_max", t.sigma_max)
-                         .Num("glide_share", t.glide_share)
-                         .Num("forecast_turns", t.forecast_turns)
-                         .Num("guard_owed_bytes", t.guard_owed_bytes)
-                         .Num("guard_l0_flushes", t.guard_l0_flushes)
-                         .Num("safety_l0_flushes", t.safety_l0_flushes)
-                         .Num("safety_pending_bytes", t.safety_pending_bytes)
-                         .Num("k_defer_max", t.k_defer_max)
-                         .Num("renew_band", t.renew_band)
-                         .Num("max_topups", t.max_topups)
-                         .Num("explore_start", t.explore_start)
-                         .Num("explore_end", t.explore_end)
-                         .Num("explore_turns", t.explore_turns)
-                         .Nums("k_rungs", t.k_rungs)
-                         .Nums("m_rungs", t.m_rungs)
-                         .Num("k_cfg", options_.l0_trigger)
-                         .Nums("periods", std::vector<double>(t.periods.begin(),
-                                                              t.periods.end()))
-                         .Num("slow_explore_decisions",
-                              t.slow_explore_decisions)
-                         .Num("compact_step", t.compact_step ? 1 : 0)
-                         .Num("guard_added", t.guard_added ? 1 : 0)
-                         .Num("l0_explore_own", t.l0_explore_own ? 1 : 0)
-                         .Num("deep_explore_trained",
-                              t.deep_explore_trained ? 1 : 0)
-                         .Num("hold_ref", t.hold_ref ? 1 : 0)
-                         .Raw("features", names + "]")
-                         .str());
+    JsonLine start("turn_start");
+    start.Uint("op", ops.total())
+        .Uint("t_us", now_())
+        .Num("turn_ops", t.turn_ops)
+        .Num("acting", t.acting)
+        .Str("arch", t.arch == 1 ? "vdn" : "factored")
+        .Num("kappa", t.kappa)
+        .Num("decay", t.decay ? 1 : 0)
+        .Num("margin", t.margin)
+        .Num("sigma_max", t.sigma_max)
+        .Num("glide_share", t.glide_share)
+        .Num("forecast_turns", t.forecast_turns)
+        .Num("guard_owed_bytes", t.guard_owed_bytes)
+        .Num("guard_l0_flushes", t.guard_l0_flushes)
+        .Num("safety_l0_flushes", t.safety_l0_flushes)
+        .Num("safety_pending_bytes", t.safety_pending_bytes)
+        .Num("k_defer_max", t.k_defer_max)
+        .Num("renew_band", t.renew_band)
+        .Num("max_topups", t.max_topups)
+        .Num("explore_start", t.explore_start)
+        .Num("explore_end", t.explore_end)
+        .Num("explore_turns", t.explore_turns)
+        .Nums("k_rungs", t.k_rungs)
+        .Nums("m_rungs", t.m_rungs)
+        .Num("k_cfg", options_.l0_trigger)
+        .Nums("periods", std::vector<double>(t.periods.begin(),
+                                             t.periods.end()))
+        .Num("slow_explore_decisions",
+             t.slow_explore_decisions)
+        .Num("compact_step", t.compact_step ? 1 : 0)
+        .Num("guard_added", t.guard_added ? 1 : 0)
+        .Num("l0_explore_own", t.l0_explore_own ? 1 : 0)
+        .Num("deep_explore_trained",
+             t.deep_explore_trained ? 1 : 0)
+        .Num("hold_ref", t.hold_ref ? 1 : 0)
+        .Raw("features", names + "]");
+    if (t.heads > 1) {
+      start.Num("heads", t.heads)
+          .Num("head_turns", t.head_turns)
+          .Num("head_agree", t.head_agree);
+    }
+    decisions_.Write(start.str());
   }
   // One line per scheduled change; a schedule of several also numbers them.
   for (size_t i = 0; i < cfg_.schedule.size(); ++i) {
@@ -1513,9 +1535,24 @@ bool Controller::TurnBoundary(const RLTreeSnapshot& snapshot,
   TurnWeights(op, now);
   if (fallback_) return true;  // an invalid weights file: native from here
   const double eps = ExploreRate(tc, static_cast<double>(closed));
-  const std::vector<std::array<double, kNumActions>> scores =
-      TurnScores(turn_have_net_ ? &turn_net_ : nullptr, x, tc.acting,
-                 tc.hold_ref);
+  const TurnNet* net_now = turn_have_net_ ? &turn_net_ : nullptr;
+  // With heads (turn_heads): every head's scores, and each level from 1 on
+  // acts on its active head, redrawn from its own stream at its first line
+  // and every head_turns turns. "scores" are the active heads'.
+  HeadScores all;
+  std::vector<std::array<double, kNumActions>> scores;
+  if (tc.heads > 1) {
+    all = TurnHeadScores(net_now, x, tc.acting, tc.heads, tc.hold_ref);
+    for (int i = 1; i < tc.acting && i < n_; ++i) {
+      if (RedrawHead(tc, closed, turn_head_[i])) {
+        std::uniform_int_distribution<int> pick(0, tc.heads - 1);
+        turn_head_[i] = pick(turn_head_rngs_[i]);
+      }
+    }
+    scores = ActiveScores(all, turn_head_);
+  } else {
+    scores = TurnScores(net_now, x, tc.acting, tc.hold_ref);
+  }
   // The L0 prior (turn_prior): L0's greedy choice is the net's score minus
   // the October L0 formula's change of one turn's cost over the forecast
   // window, in the reward's units (the weights' spread; 1 before the first
@@ -1532,12 +1569,21 @@ bool Controller::TurnBoundary(const RLTreeSnapshot& snapshot,
   }
   const std::vector<Action> greedy = Greedy(acted, masks);
   std::vector<Action> actions = greedy;
+  // The agreement rule (turn_head_agree): a deep move most heads do not
+  // prefer over hold is held. Its shares are logged with the rule off too.
+  std::vector<double> agree;
+  std::vector<bool> agree_blocked;
+  if (tc.heads > 1) {
+    agree = AgreeHeads(all, tc.head_agree, &actions, &agree_blocked);
+  }
   // The fast levels' exploration never draws a slow level; each slow level
   // explores by itself at its own decision turns (ExploreSlow). With
   // turn_l0_explore_own L0 has its own coin on rng_ and the deeper fast
   // levels share one draw on the second stream ("explored" is then that
-  // draw's level, never 0; "explored_l0" is L0's coin).
-  const std::vector<TurnMask> fast = clocked ? FastMasks(tc, masks) : masks;
+  // draw's level, never 0; "explored_l0" is L0's coin). With heads only L0
+  // takes random tries (HeadedMasks); the deep levels' heads explore.
+  const std::vector<TurnMask> fast =
+      HeadedMasks(tc, clocked ? FastMasks(tc, masks) : masks);
   bool explored_l0 = false;
   int explored =
       tc.l0_explore_own
@@ -1546,7 +1592,9 @@ bool Controller::TurnBoundary(const RLTreeSnapshot& snapshot,
           : Explore(eps, fast, &actions, &rng_);
   if (tc.l0_explore_own) line.Uint("explored_l0", explored_l0 ? 1 : 0);
   std::vector<bool> explored_slow;
-  if (clocked) {
+  if (clocked && tc.heads > 1) {
+    explored_slow.assign(masks.size(), false);
+  } else if (clocked) {
     explored_slow =
         ExploreSlow(tc, masks, decided, &turn_slow_decisions_, &actions,
                     tc.l0_explore_own ? &turn_deep_rng_ : &rng_);
@@ -1567,6 +1615,14 @@ bool Controller::TurnBoundary(const RLTreeSnapshot& snapshot,
         .Raw("explore_dropped", JsonBools(dropped));
   }
   if (clocked) line.Raw("explored_slow", JsonBools(explored_slow));
+  if (tc.heads > 1) {
+    std::vector<double> head(tc.acting, 0.0);
+    for (int i = 1; i < tc.acting && i < n_; ++i) head[i] = turn_head_[i];
+    line.Nums("head", head)
+        .Raw("head_scores", JsonHeadScores(all))
+        .Nums("agree", agree)
+        .Raw("agree_blocked", JsonBools(agree_blocked));
+  }
 
   // 5. Encode, the defers' top-up state, and one Apply if the vector changed.
   std::vector<TurnNote> notes;
@@ -1726,7 +1782,7 @@ void Controller::TurnWeights(uint64_t op, uint64_t now) {
   if (turn_have_net_ && version <= turn_net_.version) return;
   TurnNet net;
   status = LoadTurnNet(cfg_.weights_path, cfg_.turn.arch, cfg_.turn.acting,
-                       &net, &error);
+                       &net, &error, cfg_.turn.heads);
   if (status == TurnLoad::kMissing) return;  // replaced between the reads
   if (status != TurnLoad::kOk) {
     EnterFallback(error);

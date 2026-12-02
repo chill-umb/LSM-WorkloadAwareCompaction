@@ -1406,5 +1406,148 @@ TEST(TurnClock, SlowLevelsExploreAtTheirOwnDecisionsOnly) {
   EXPECT_EQ(decisions[1], 0u);
 }
 
+// --- Bootstrapped heads (turn_heads) -------------------------------------------
+
+// A VDN net of one-layer agents, zero weights: L0's net and `heads` per deeper
+// level, each output a bias, 100 level + 10 head + action.
+TurnNet HeadsNet(int acting, int heads) {
+  TurnNet net;
+  net.version = 2;
+  net.arch = 1;
+  net.acting = acting;
+  net.n_in = static_cast<uint32_t>(TurnFeatureNames(acting).size());
+  net.clip = 5;
+  net.mean.assign(net.n_in, 0.0);
+  net.scale.assign(net.n_in, 1.0);
+  for (int level = 0; level < acting; ++level) {
+    for (int k = 0; k < (level == 0 ? 1 : heads); ++k) {
+      TurnNet::Net n;
+      for (uint32_t j = 0; j < net.n_in; ++j) n.view.push_back(static_cast<int32_t>(j));
+      TurnNet::Layer o;
+      o.out = 4;
+      o.in = net.n_in;
+      o.w.assign(o.out * o.in, 0.0);
+      for (int a = 0; a < 4; ++a) o.b.push_back(100.0 * level + 10.0 * k + a);
+      n.layers = {o};
+      net.nets.push_back(n);
+    }
+  }
+  return net;
+}
+
+// The file holds L0's net and then each deeper level's heads; the loader
+// takes the head count from the config and refuses any other net count; each
+// level's scores come from its own heads, TurnScores from head 0.
+TEST(TurnHeads, TheLoaderAndTheScoresFollowTheLayout) {
+  const TurnNet net = HeadsNet(3, 4);
+  ASSERT_EQ(net.nets.size(), 9u);
+  const std::string path = TempPath("heads");
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << SerializeTurnNet(net);
+  }
+  TurnNet loaded;
+  std::string error;
+  ASSERT_EQ(LoadTurnNet(path, 1, 3, &loaded, &error, 4), TurnLoad::kOk) << error;
+  EXPECT_EQ(loaded.heads, 4);
+  for (int wrong : {1, 2, 8}) {
+    EXPECT_EQ(LoadTurnNet(path, 1, 3, &loaded, &error, wrong), TurnLoad::kInvalid)
+        << wrong;
+  }
+  EXPECT_EQ(LoadTurnNet(path, 0, 3, &loaded, &error, 4), TurnLoad::kInvalid);
+  ASSERT_EQ(LoadTurnNet(path, 1, 3, &loaded, &error, 4), TurnLoad::kOk) << error;
+  const std::vector<double> x(TurnFeatureNames(3).size(), 0.5);
+  const HeadScores all = TurnHeadScores(&loaded, x, 3, 4);
+  ASSERT_EQ(all.size(), 3u);
+  EXPECT_EQ(all[0].size(), 1u);
+  for (int level = 1; level < 3; ++level) {
+    ASSERT_EQ(all[level].size(), 4u);
+    for (int k = 0; k < 4; ++k) {
+      for (int a = 0; a < 4; ++a) {
+        EXPECT_DOUBLE_EQ(all[level][k][a], 100.0 * level + 10.0 * k + a);
+      }
+    }
+  }
+  const auto head0 = TurnScores(&loaded, x, 3);
+  for (int level = 0; level < 3; ++level) {
+    for (int a = 0; a < 4; ++a) EXPECT_EQ(head0[level][a], all[level][0][a]);
+  }
+  const auto active = ActiveScores(all, {-1, 2, 3});
+  EXPECT_DOUBLE_EQ(active[0][1], 1);
+  EXPECT_DOUBLE_EQ(active[1][1], 121);
+  EXPECT_DOUBLE_EQ(active[2][3], 233);
+  // hold_ref reads every head as it reads one net.
+  const HeadScores ref = TurnHeadScores(&loaded, x, 3, 4, true);
+  EXPECT_DOUBLE_EQ(ref[2][1][3], all[2][1][0] + all[2][1][3]);
+  // No net: zeros, one head at L0 and the config's count below.
+  const HeadScores cold = TurnHeadScores(nullptr, x, 3, 4);
+  EXPECT_EQ(cold[0].size(), 1u);
+  EXPECT_EQ(cold[2].size(), 4u);
+  for (const auto& level : cold) {
+    for (const auto& head : level) {
+      for (double v : head) EXPECT_EQ(v, 0);
+    }
+  }
+  // A one-head file of the same levels loads only with one head.
+  const TurnNet one = HeadsNet(3, 1);
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << SerializeTurnNet(one);
+  }
+  EXPECT_EQ(LoadTurnNet(path, 1, 3, &loaded, &error), TurnLoad::kOk) << error;
+  EXPECT_EQ(LoadTurnNet(path, 1, 3, &loaded, &error, 4), TurnLoad::kInvalid);
+  std::remove(path.c_str());
+}
+
+// A level redraws at its first line and at multiples of head_turns; with
+// heads only L0 keeps its masks for the coins.
+TEST(TurnHeads, RedrawTurnsAndTheCoinsMasks) {
+  TurnConfig c = Cfg();
+  c.head_turns = 32;
+  EXPECT_TRUE(RedrawHead(c, 7, -1));
+  EXPECT_TRUE(RedrawHead(c, 64, 3));
+  EXPECT_FALSE(RedrawHead(c, 65, 3));
+  EXPECT_FALSE(RedrawHead(c, 31, 0));
+  const std::vector<TurnMask> masks(4, TurnMask{true, true, false, true});
+  EXPECT_EQ(HeadedMasks(c, masks), masks);  // one head
+  c.heads = 8;
+  const std::vector<TurnMask> headed = HeadedMasks(c, masks);
+  EXPECT_EQ(headed[0], masks[0]);
+  for (size_t i = 1; i < headed.size(); ++i) {
+    EXPECT_EQ(headed[i], (TurnMask{true, false, false, false})) << i;
+  }
+}
+
+// The agreement rule: a move keeps only when at least q of the level's heads
+// score it above hold; the shares are returned with the rule off too.
+TEST(TurnHeads, TheAgreementRuleHoldsAMoveFewHeadsPrefer) {
+  using S = std::array<double, kNumActions>;
+  HeadScores all(3);
+  all[0] = {S{0, 1, 0, 0}};
+  // L1: compact above hold on 3 of 4 heads; L2: expand above hold on 1 of 4.
+  all[1] = {S{0, 1, 0, 0}, S{0, 2, 0, 0}, S{0, 3, 0, 0}, S{1, 0, 0, 0}};
+  all[2] = {S{0, 0, 0, 1}, S{1, 0, 0, 0}, S{2, 0, 0, 0}, S{0, 0, 0, 0}};
+  const std::vector<Action> moves = {Action::kCompact, Action::kCompact,
+                                     Action::kExpand, Action::kHold};
+  std::vector<Action> actions = moves;
+  std::vector<bool> blocked;
+  std::vector<double> share = AgreeHeads(all, 0.5, &actions, &blocked);
+  EXPECT_EQ(share, (std::vector<double>{-1, 0.75, 0.25}));
+  EXPECT_EQ(actions, (std::vector<Action>{Action::kCompact, Action::kCompact,
+                                          Action::kHold, Action::kHold}));
+  EXPECT_EQ(blocked, (std::vector<bool>{false, false, true, false}));
+  actions = moves;
+  share = AgreeHeads(all, 0.0, &actions, &blocked);  // off: shares only
+  EXPECT_EQ(share, (std::vector<double>{-1, 0.75, 0.25}));
+  EXPECT_EQ(actions, moves);
+  EXPECT_EQ(blocked, std::vector<bool>(4, false));
+  actions = moves;
+  AgreeHeads(all, 1.0, &actions, &blocked);  // every head must agree
+  EXPECT_EQ(actions[1], Action::kHold);
+  actions = {Action::kHold, Action::kHold, Action::kHold, Action::kHold};
+  share = AgreeHeads(all, 0.5, &actions, &blocked);  // holds: no share
+  EXPECT_EQ(share, (std::vector<double>{-1, -1, -1}));
+}
+
 }  // namespace
 }  // namespace rlc

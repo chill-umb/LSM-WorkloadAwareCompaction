@@ -342,6 +342,9 @@ const std::set<std::string>& KnownKeys() {
                                                "turn_hold_ref",
                                                "turn_periods",
                                                "turn_slow_explore_decisions",
+                                               "turn_heads",
+                                               "turn_head_turns",
+                                               "turn_head_agree",
                                                "turn_margin",
                                                "turn_sigma_max",
                                                "turn_glide_share",
@@ -769,6 +772,38 @@ static bool ParseTurn(Reader* r, const Bounds& b, TurnConfig* t) {
   } else if (r->Has("turn_slow_explore_decisions")) {
     return r->Fail("\"turn_slow_explore_decisions\" needs turn_periods");
   }
+  // Bootstrapped heads for the deep levels (turn_heads, turn_head_turns,
+  // turn_head_agree): optional; absent means one head, as before.
+  t->heads = 1;
+  t->head_turns = 0;
+  t->head_agree = 0;
+  if (r->Has("turn_heads") && !integer("turn_heads", &t->heads, 1, 64)) {
+    return false;
+  }
+  if (t->heads > 1) {
+    if (!r->Check(t->arch == 1 && t->acting >= 2,
+                  "turn_heads above 1 needs turn_arch vdn and turn_acting >= 2") ||
+        !r->Check(!t->periods.empty(),
+                  "turn_heads above 1 needs turn_periods (the level clock)") ||
+        !r->Check(t->l0_explore_own,
+                  "turn_heads above 1 needs turn_l0_explore_own 1 (L0 keeps "
+                  "its own coin)") ||
+        !r->Check(!t->deep_explore_trained,
+                  "turn_heads above 1 replaces the deep levels' random tries: "
+                  "turn_deep_explore_trained must be 0") ||
+        !integer("turn_head_turns", &t->head_turns, 1, 1000000)) {
+      return false;
+    }
+    if (r->Has("turn_head_agree") &&
+        !number("turn_head_agree", &t->head_agree,
+                [](double v) { return v >= 0 && v <= 1; },
+                "0 <= turn_head_agree <= 1")) {
+      return false;
+    }
+  } else if (r->Has("turn_head_turns") || r->Has("turn_head_agree")) {
+    return r->Fail(
+        "\"turn_head_turns\" and \"turn_head_agree\" need turn_heads above 1");
+  }
   // The m ladder holds native (1); the K ladder's native is the host's
   // trigger, checked against it (CheckConfigAgainstHost).
   Ladder ladder;
@@ -913,7 +948,9 @@ bool ParseConfig(const std::string& text, Config* c, std::string* error) {
     for (const char* key : {"turn_periods", "turn_slow_explore_decisions",
                             "turn_compact_step", "turn_guard_added",
                             "turn_l0_explore_own",
-                            "turn_deep_explore_trained", "turn_hold_ref"}) {
+                            "turn_deep_explore_trained", "turn_hold_ref",
+                            "turn_heads", "turn_head_turns",
+                            "turn_head_agree"}) {
       if (r.Has(key)) return r.Fail(std::string("\"") + key + "\" is for turn");
     }
   }

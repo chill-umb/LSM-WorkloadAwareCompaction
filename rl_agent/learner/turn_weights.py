@@ -2,7 +2,12 @@
 the 35 input names in the plugin's order, the blocks and the VDN views,
 the file's encoding, an atomic writer, and a forward pass that follows
 turn.cc's TurnScores operation for operation. Pure Python, so the golden
-files the plugin's tests read need no torch."""
+files the plugin's tests read need no torch.
+
+With bootstrapped heads (the plugin's turn_heads above 1; VDN only) the file
+holds L0's net, then each deeper level's `heads` nets in order (L1's first):
+1 + (acting - 1) heads nets. The file does not name the count: decode infers
+it from the net count, the plugin takes it from its config."""
 
 from __future__ import annotations
 
@@ -73,6 +78,7 @@ class TurnWeights:
     scale: list
     nets: list = field(default_factory=list)
     spread: float = 1.0   # the reward's frozen spread (J per reward unit)
+    heads: int = 1        # nets per level from 1 on (VDN; turn_heads)
 
     @property
     def names(self) -> list:
@@ -81,6 +87,15 @@ class TurnWeights:
     @property
     def n_in(self) -> int:
         return len(self.names)
+
+
+def net_index(level: int, head: int, heads: int) -> int:
+    """A VDN file's net of `head` at `level` (turn.cc NetIndex)."""
+    return 0 if level == 0 else 1 + (level - 1) * heads + head
+
+
+def want_nets(arch: int, acting: int, heads: int) -> int:
+    return 1 if arch == 0 else 1 + (acting - 1) * heads
 
 
 def _f64s(values) -> bytes:
@@ -102,9 +117,11 @@ def encode(w: TurnWeights) -> bytes:
         raise ValueError("scale and clip must be positive")
     if not (w.spread > 0 and math.isfinite(w.spread)):
         raise ValueError("spread must be positive and finite")
-    want_nets = 1 if w.arch == 0 else w.acting
-    if len(w.nets) != want_nets:
-        raise ValueError(f"arch {w.arch} needs {want_nets} nets, not {len(w.nets)}")
+    if type(w.heads) is not int or w.heads < 1 or (w.heads > 1 and (w.arch != 1 or w.acting < 2)):
+        raise ValueError(f"heads is a whole number >= 1, above 1 only for vdn with acting >= 2, not {w.heads!r}")
+    n_nets = want_nets(w.arch, w.acting, w.heads)
+    if len(w.nets) != n_nets:
+        raise ValueError(f"arch {w.arch} needs {n_nets} nets, not {len(w.nets)}")
     want_out = 1 + N_ACTIONS * w.acting if w.arch == 0 else N_ACTIONS
     out = [struct.pack("<III", w.arch, w.acting, n_in),
            struct.pack("<Q", features_hash(w.names)),
@@ -171,7 +188,12 @@ def decode(data: bytes) -> TurnWeights:
         nets.append(Net(view, layers))
     if pos != len(payload):
         raise ValueError("trailing bytes")
-    return TurnWeights(version, arch, acting, clip, mean, scale, nets, spread)
+    heads = 1
+    if arch == 1 and acting >= 2:
+        heads, rest = divmod(n_nets - 1, acting - 1)
+        if rest or heads < 1:
+            raise ValueError(f"{n_nets} nets do not fit {acting} acting levels")
+    return TurnWeights(version, arch, acting, clip, mean, scale, nets, spread, heads)
 
 
 def write_atomic(w: TurnWeights, path: str) -> None:
@@ -190,29 +212,56 @@ def forward(w: TurnWeights, x: list, hold_ref: bool = False) -> list:
     """TurnScores: per acting level, the four scores (the factored arm's
     advantages, or each VDN agent's values), in turn.cc's order of
     operations. hold_ref (turn_hold_ref, VDN only): move a scores
-    out_0 + out_a, hold out_0."""
+    out_0 + out_a, hold out_0. With heads, each level's head 0."""
+    xs = _scaled(w, x)
+
+    def run(net: Net) -> list:
+        return _run(net, xs)
+
+    if w.arch == 0:
+        o = run(w.nets[0])
+        return [o[1 + N_ACTIONS * i:1 + N_ACTIONS * (i + 1)] for i in range(w.acting)]
+    return [level[0] for level in _vdn_heads(w, run, hold_ref)]
+
+
+def head_forward(w: TurnWeights, x: list, hold_ref: bool = False) -> list:
+    """TurnHeadScores: per acting level, every head's four scores (L0 one
+    head, each deeper level w.heads). VDN only."""
+    if w.arch != 1:
+        raise ValueError("heads are a VDN file's")
+    xs = _scaled(w, x)
+    return _vdn_heads(w, lambda net: _run(net, xs), hold_ref)
+
+
+def _scaled(w: TurnWeights, x: list) -> list:
     xs = []
     for i in range(w.n_in):
         v = x[i] if i < len(x) else 0.0
         v = (v - w.mean[i]) / w.scale[i] if math.isfinite(v) else 0.0
         xs.append(min(w.clip, max(-w.clip, v)))
+    return xs
 
-    def run(net: Net) -> list:
-        h = [0.0 if j < 0 else xs[j] for j in net.view]
-        for k, (rows, biases) in enumerate(net.layers):
-            out = []
-            for r, row in enumerate(rows):
-                s = biases[r]
-                for c, wc in enumerate(row):
-                    s += wc * h[c]
-                out.append(max(0.0, s) if k + 1 < len(net.layers) else s)
-            h = out
-        return h
 
-    if w.arch == 0:
-        o = run(w.nets[0])
-        return [o[1 + N_ACTIONS * i:1 + N_ACTIONS * (i + 1)] for i in range(w.acting)]
-    outs = [run(net) for net in w.nets[:w.acting]]
-    if hold_ref:
-        return [[o[0]] + [o[0] + v for v in o[1:]] for o in outs]
-    return outs
+def _run(net: Net, xs: list) -> list:
+    h = [0.0 if j < 0 else xs[j] for j in net.view]
+    for k, (rows, biases) in enumerate(net.layers):
+        out = []
+        for r, row in enumerate(rows):
+            s = biases[r]
+            for c, wc in enumerate(row):
+                s += wc * h[c]
+            out.append(max(0.0, s) if k + 1 < len(net.layers) else s)
+        h = out
+    return h
+
+
+def _vdn_heads(w: TurnWeights, run, hold_ref: bool) -> list:
+    out = []
+    for level in range(w.acting):
+        n = 1 if level == 0 else w.heads
+        heads = []
+        for k in range(n):
+            o = run(w.nets[net_index(level, k, w.heads)])
+            heads.append([o[0]] + [o[0] + v for v in o[1:]] if hold_ref else o)
+        out.append(heads)
+    return out

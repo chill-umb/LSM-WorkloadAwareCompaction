@@ -97,12 +97,21 @@ every part of bill N below L0 (the merges out of L1-L3 as paid plus the debt led
 read + merge + D_t - b, where b is the mean of D over the earlier L0 turns, a plain mean for the first tau of them and
 then an exponential mean of weight 1/tau (b = 0 on the first). L0's choices move the deep work within a few turns; a
 slow rise or fall over tens of turns (a deep level draining to a lowered target, the run's phase) is not L0's doing.
-The turn line carries "deep_baseline", b: J_reward = bill_read + bill_merge + bill_deep + bill_debt - deep_baseline."""
+The turn line carries "deep_baseline", b: J_reward = bill_read + bill_merge + bill_deep + bill_debt - deep_baseline.
+
+Bootstrapped heads (the plugin config's turn_heads H above 1, with the setting head_prior_scale;
+docs/BOOTSTRAPPED_HEADS.md): every level from 1 on has H heads on one body (turn_model.VdnNet). Each stored hold
+gets one coin per head (BOOT_P, from a stream of its own seeded from "seed", so the batches' draws are unchanged),
+and head k learns only from the holds whose coin k came up: a slow step's batch is drawn as before, each head's
+double-DQN target is its own (its online head picks a*, its target head values it), and the loss is the Huber
+loss over the (hold, head) pairs whose coin is 1. L0 is unchanged. The "hold" lines carry "boot" (the coins) and
+the "levels" line "heads" and "head_prior_scale"."""
 
 from __future__ import annotations
 
 import bisect
 import math
+import random
 from dataclasses import dataclass
 
 import torch
@@ -119,6 +128,7 @@ from learner.turn_trainer import Running, Transition, TurnTrainer, reward_scale
 
 cm = L2.cm
 PAY_FORMS = ("bill", "plain", "wide")      # level_bill3_pay: what a level's hold is paid
+BOOT_P = 0.5                               # a head's chance to learn from a hold (turn_heads)
 
 
 # --------------------------------------------------------------- the rows
@@ -263,6 +273,7 @@ class Hold:
     x1: list
     m1: list
     bill: float
+    boot: list | None = None   # with heads: per head, whether it learns from this hold
 
 
 def parse_periods(value) -> list:
@@ -452,6 +463,8 @@ class LevelBillsTrainer(TurnTrainer):
         self.deep_tau = tau
         self.deep_base = 0.0                 # b: the mean of the deep part over the earlier L0 turns
         self.deep_turns = 0
+        # The heads' coins (turn_heads above 1): a stream of their own.
+        self.boot_rng = random.Random(f"heads-{int(settings['seed'])}")
 
     def learns(self, j: int) -> bool:
         """Level j learns from holds: a slow level, or (level_bill3 1) a level
@@ -648,7 +661,8 @@ class LevelBillsTrainer(TurnTrainer):
 
     # ------------------------------------------------------------- one level's Q
     def level_q(self, net, level: int, xs: torch.Tensor) -> torch.Tensor:
-        return net.scores(xs)[:, level, :]
+        """A one-head level's values [B, 4] (with heads: L0's)."""
+        return net.level_scores(xs, level)[:, 0, :]
 
     def level_target(self, level: int, xs: torch.Tensor, masks: torch.Tensor) -> torch.Tensor:
         """Q_target(s', a*) of one level, a* the online net's best allowed action."""
@@ -661,6 +675,11 @@ class LevelBillsTrainer(TurnTrainer):
         """One gradient step on one level's network toward the targets y."""
         q = self.level_q(self.model, level, x0).gather(-1, a.unsqueeze(-1)).squeeze(-1)
         loss = torch.nn.functional.huber_loss(q, y, delta=float(self.s["huber"]))
+        return self.apply_step(level, loss, q, y)
+
+    def apply_step(self, level: int, loss, q, y) -> dict:
+        """The optimiser step, the gradient clip and the target's soft update
+        of one level's network."""
         self.opts[level].zero_grad()
         loss.backward()
         norm = torch.nn.utils.clip_grad_norm_(self.model.nets[level].parameters(),
@@ -707,6 +726,8 @@ class LevelBillsTrainer(TurnTrainer):
                 if all(hs[i + k].t0 == hs[i + k - 1].t1 for k in range(1, n))]
 
     def slow_step(self, j: int, eligible: list) -> dict:
+        if self.heads > 1:
+            return self.head_step(j, eligible)
         hs, n = self.holds[j], self.slow_n
         g = self.slow_gamma ** self.periods[j]
         batch = [eligible[self.rng.randrange(len(eligible))] for _ in range(self.slow_batch)]
@@ -718,6 +739,31 @@ class LevelBillsTrainer(TurnTrainer):
                                self.masks([h.m1 for h in last])))
         return self.level_step(j, self.tensors([h.x0 for h in first]),
                                torch.tensor([h.a for h in first], dtype=torch.long), y)
+
+    def head_step(self, j: int, eligible: list) -> dict:
+        """slow_step with heads: one batch as slow_step draws it; head k's
+        target is its own double-DQN target and its loss counts the holds
+        whose coin k (the batch's first hold's) came up."""
+        hs, n = self.holds[j], self.slow_n
+        g = self.slow_gamma ** self.periods[j]
+        batch = [eligible[self.rng.randrange(len(eligible))] for _ in range(self.slow_batch)]
+        returns = torch.tensor([sum(g ** k * self.hold_reward(j, hs[i + k]) for k in range(n))
+                                for i in batch], dtype=torch.float64)
+        last = [hs[i + n - 1] for i in batch]
+        first = [hs[i] for i in batch]
+        x1, m1 = self.tensors([h.x1 for h in last]), self.masks([h.m1 for h in last])
+        with torch.no_grad():
+            online = self.model.level_scores(x1, j).masked_fill(~m1[:, None, :], float("-inf"))
+            a_star = online.argmax(-1, keepdim=True)                      # [B, heads, 1]
+            boot = self.target.level_scores(x1, j).gather(-1, a_star).squeeze(-1)
+        y = returns[:, None] + g ** n * boot                              # [B, heads]
+        a = torch.tensor([h.a for h in first], dtype=torch.long)
+        q = self.model.level_scores(self.tensors([h.x0 for h in first]), j)
+        q = q.gather(-1, a[:, None, None].expand(-1, self.heads, 1)).squeeze(-1)
+        w = torch.tensor([h.boot for h in first], dtype=torch.float64)
+        each = torch.nn.functional.huber_loss(q, y, reduction="none", delta=float(self.s["huber"]))
+        loss = (each * w).sum() / w.sum().clamp(min=1.0)
+        return self.apply_step(j, loss, q, y)
 
     def close_holds(self, line, decided: list) -> None:
         """At a slow level's decision line: its open hold is priced and
@@ -735,9 +781,12 @@ class LevelBillsTrainer(TurnTrainer):
                 if parts is not None and math.isfinite(parts["bill"]):
                     h = Hold(t0=d.t, t1=line.t, x0=d.x, m0=d.masks[j], a=d.actions[j],
                              x1=line.x, m1=line.masks[j], bill=parts["bill"])
+                    if self.heads > 1:
+                        h.boot = [int(self.boot_rng.random() < BOOT_P) for _ in range(self.heads)]
                     self.emit({"type": "hold", "level": j, "t0": h.t0, "t1": h.t1, "a": h.a,
                                "explored": d.explored, "r": self.hold_reward(j, h),
-                               "n": len(self.holds[j]) + 1, **parts})
+                               "n": len(self.holds[j]) + 1, **parts,
+                               **({"boot": h.boot} if h.boot is not None else {})})
                     self.holds[j].append(h)
                     self.b_stats[j].add([-h.bill])
             self.open[j] = line if len(line.actions) == self.acting else None
@@ -859,5 +908,7 @@ class LevelBillsTrainer(TurnTrainer):
                           bill3_A1_start={j: b.A1_start for j, b in self.b3.bills.items()})
         if self.deep_tau is not None:
             record.update(l0_deep_baseline_turns=self.deep_tau, l0_deep_baseline=self.deep_base)
+        if self.heads > 1:
+            record.update(heads=self.heads, head_prior_scale=self.prior_scale)
         self.emit(record)
         return super().finish(why)

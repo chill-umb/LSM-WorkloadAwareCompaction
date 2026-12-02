@@ -102,6 +102,46 @@ TURN_OPTIONAL_KEYS = ("turn_periods", "turn_slow_explore_decisions")
 # move never stepped scores hold's value; only the VDN arm (turn_vdn).
 TURN_OPTIONAL_FLAGS = ("turn_compact_step", "turn_guard_added", "turn_l0_explore_own",
                        "turn_deep_explore_trained", "turn_hold_ref")
+# Bootstrapped heads for the deep levels (controller/config.h turn_heads,
+# turn_head_turns, turn_head_agree; docs/BOOTSTRAPPED_HEADS.md): optional,
+# copied from the turn settings' "plugin" part when it has them. turn_heads is
+# a whole number >= 1 (1: as before); above 1 it needs the turn_vdn arm, the
+# level clock, turn_l0_explore_own 1, turn_deep_explore_trained 0 (or absent)
+# and turn_head_turns (a whole number >= 1); turn_head_agree (a share in
+# [0, 1]) is optional then. The trainer's head_prior_scale goes with it.
+TURN_HEAD_KEYS = ("turn_heads", "turn_head_turns", "turn_head_agree")
+
+
+def head_keys(learner: dict, config: dict, clock: list) -> None:
+    """The heads keys of the turn settings' "plugin" part into `config`,
+    checked (ValueError)."""
+    heads, turns, agree = (learner.get(k) for k in TURN_HEAD_KEYS)
+
+    def whole(v):
+        return type(v) is int and v >= 1
+    if heads is None:
+        if turns is not None or agree is not None:
+            raise ValueError("turn_head_turns and turn_head_agree need turn_heads above 1")
+        return
+    if not whole(heads):
+        raise ValueError(f"the turn settings' turn_heads must be a whole number >= 1, got {heads!r}")
+    config["turn_heads"] = heads
+    if heads == 1:
+        if turns is not None or agree is not None:
+            raise ValueError("turn_head_turns and turn_head_agree need turn_heads above 1")
+        return
+    if config["turn_arch"] != "vdn" or not clock:
+        raise ValueError("turn_heads above 1 needs the turn_vdn arm and the level clock (turn_periods)")
+    if config.get("turn_l0_explore_own") != 1 or config.get("turn_deep_explore_trained") == 1:
+        raise ValueError("turn_heads above 1 needs turn_l0_explore_own 1 and turn_deep_explore_trained 0: "
+                         "L0 keeps its coin, the heads replace the deep levels' tries")
+    if not whole(turns):
+        raise ValueError(f"turn_heads above 1 needs turn_head_turns, a whole number >= 1, got {turns!r}")
+    config["turn_head_turns"] = turns
+    if agree is not None:
+        if isinstance(agree, bool) or not isinstance(agree, (int, float)) or not 0 <= agree <= 1:
+            raise ValueError(f"turn_head_agree is a share in [0, 1], got {agree!r}")
+        config["turn_head_agree"] = agree
 # The device prices controller/config.cc reads, c_open among them since
 # PREREGISTRATION D-21 (resolving D-20 §2g): measured by stage 18, never a
 # default; only the preflight's smoke runs fill a missing one.
@@ -339,6 +379,7 @@ def compose(arm: str, objective_mode: str, family: str, *, bounds: dict,
         if config.get("turn_hold_ref") == 1 and config["turn_arch"] != "vdn":
             raise ValueError("turn_hold_ref 1 (moves scored against hold) needs the "
                              "turn_vdn arm: only its outputs are per-level values")
+        head_keys(learner or {}, config, clock)
         if clock and decay != 0:
             raise ValueError("turn_periods (the level clock) needs decay 0: "
                              "a held level keeps its setting")

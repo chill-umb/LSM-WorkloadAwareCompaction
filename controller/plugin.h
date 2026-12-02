@@ -344,6 +344,10 @@ class Controller {
   // The deep levels' own stream (turn_l0_explore_own): their shared draw and
   // the slow levels' coins, so that rng_ draws for L0 alone.
   std::mt19937_64 turn_deep_rng_;
+  // Bootstrapped heads (turn_heads above 1): each level's active head (-1
+  // before its first draw; L0 always 0) and its own stream for the draws.
+  std::vector<int> turn_head_;
+  std::vector<std::mt19937_64> turn_head_rngs_;
   TurnNet turn_net_;
   bool turn_have_net_ = false;
   bool turn_weights_checked_ = false;
