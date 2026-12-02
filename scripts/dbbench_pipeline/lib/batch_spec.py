@@ -25,7 +25,12 @@ Roles: exactly one native (the twin every arm is compared with), at most one con
 compared with it), any number of treatments. A block is one start setting on one machine: its tree, then each
 workload's native, then for each workload and priority the control and the treatments, one seed. A machine's
 calibration (optional) is a folder, or {"<T>": folder}; by default the machine's own sealed one. load() fills the defaults and refuses
-a malformed spec, naming every problem."""
+a malformed spec, naming every problem.
+
+The native arm may reuse an earlier batch's runs (10_run_batch.py Batch.reuse): "reuse_trees", a folder under <repo>/db
+holding that batch's trees (e.g. "natives-20261129/suite-trees"), and "reuse_runs", a native run's folder under <repo>/db
+with {W}, {setting} and {T} (e.g. "natives-20261129/suite-{W}/{setting}/40M/T{T}/native"). Trees built by another db_bench
+are opened only when the spec's env names that build in TREE_ACCEPT_DBBENCH_SHA256 (lib/tree_identity.py)."""
 from __future__ import annotations
 
 import json
@@ -79,6 +84,16 @@ def check(spec: dict) -> list[str]:
             p.append(f"arm {a.get('tag')}: arm {a.get('arm')!r} is native, hold, turn_vdn or static:<name>")
         if (a.get("role") == "native") != (a.get("arm") == "native"):
             p.append(f"arm {a.get('tag')}: the native role is the native arm and only it")
+        for key in ("reuse_trees", "reuse_runs"):
+            value = a.get(key)
+            if value is None:
+                continue
+            if a.get("role") != "native":
+                p.append(f"arm {a.get('tag')}: {key} is the native arm's")
+            elif not isinstance(value, str) or not value or value.startswith("/") or ".." in value.split("/"):
+                p.append(f"arm {a.get('tag')}: {key} is a folder under <repo>/db")
+            elif key == "reuse_runs" and "{W}" not in value:
+                p.append(f"arm {a.get('tag')}: reuse_runs names each workload's run with {{W}}")
         if a.get("arm") == "turn_vdn" and not a.get("base"):
             p.append(f"arm {a.get('tag')}: a turn_vdn arm needs its base settings file")
         unset = a.get("unset", [])

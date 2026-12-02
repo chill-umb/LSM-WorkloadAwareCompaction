@@ -60,6 +60,14 @@ start the plugin would refuse is caught here, not after the batch.
 - **Arms.** Exactly one `native` (every arm is compared with it), at most one `control` (the treatments are
   also compared with it), and any number of `treatment`s. An arm is `native`, `hold`, `turn_vdn` or
   `static:<name>` (give the vector as `env` `STATIC_PROFILE_<name>`).
+- **Reusing natives.** The native arm may name an earlier batch's runs instead of running its own:
+  `"reuse_trees": "natives-20261129/suite-trees"` and
+  `"reuse_runs": "natives-20261129/suite-{W}/{setting}/40M/T{T}/native"` (folders under `<repo>/db`). Before each
+  block, the setting's tree is hard-linked into this batch's `suite-trees` and each workload's completed native is
+  copied, without its summaries, into this batch's native folder; the block then reuses the tree and skips those
+  natives. A setting without such a native runs its own. A tree built by another db_bench opens only if the
+  spec's `env` names that build in `TREE_ACCEPT_DBBENCH_SHA256` (the same source built twice). The report lists
+  every binary it priced.
 - **Settings.** A `turn_vdn` arm's settings are its `base` file, then its `set` edits (dotted keys), then
   the machine's measured `c_set`, then its `unset` keys (a list of dotted keys) removed. They are written
   to `~/node_ops/<name>/settings/` and checked to differ from the base in those keys only.

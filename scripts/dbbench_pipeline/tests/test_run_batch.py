@@ -133,6 +133,24 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual(RB.norm(native, root), RB.norm(arm, root))
         self.assertNotEqual(RB.norm(native, root), RB.norm(arm.replace("134217728", "268435456"), root))
 
+    def test_a_reused_twin_names_its_own_batch(self):
+        """A native reused from an earlier batch names that batch's folders and the tree checker's old path;
+        they are normalised, and the tree's identity is still compared."""
+        root = Path("/repo/db/new")
+        tail = ("taskset -c 0-7 /repo/build-dbbench/db_bench --benchmarks=x --db={db} --ttl_seconds=0 "
+                "--max_bytes_for_level_base=134217728")
+        head = ("copy-and-check {trees}/T2-l1128-k4-n20000000-s1000/db {db} /repo/.venv-dbbench/bin/python {check} "
+                "{ident} ")
+        native = (head + tail).format(trees="/repo/db/natives-20261129/suite-trees", ident="0ac2",
+                                      db="/repo/db/natives-20261129/suite-dbs/W1/T2-l1128-k4/40M/T2/native",
+                                      check="/repo/scripts/dbbench_pipeline/tree_identity.py")
+        arm = (head + tail).format(trees="/repo/db/new/suite-trees", ident="0ac2",
+                                   db="/repo/db/new/suite-dbs/W1/T2-l1128-k4-h-read/40M/T2/turn_vdn",
+                                   check="/repo/scripts/dbbench_pipeline/lib/tree_identity.py")
+        self.assertEqual(RB.norm(native, root), RB.norm(arm, root))
+        self.assertNotEqual(RB.norm(native, root), RB.norm(arm.replace(" 0ac2 ", " 342f "), root))
+        self.assertNotEqual(RB.norm(native, root), RB.norm(arm.replace("k4-n2", "k8-n2"), root))
+
     def test_ttl_config_and_lag(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
@@ -151,6 +169,80 @@ class ChecksTest(unittest.TestCase):
             os.utime(d / "host_log.jsonl", (1000, 1000))
             os.utime(d / "turn_trainer_summary.json", (1007, 1007))
             self.assertEqual(RB.trainer_lag(d), 7)
+
+
+class ReuseTest(unittest.TestCase):
+    """The native arm's reuse_trees / reuse_runs: an earlier batch's tree is hard-linked and its completed natives
+    copied (without their summaries) into this batch's folders before the block; a missing source, an existing
+    folder or the stub copies nothing; the spec refuses the keys on another arm or outside <repo>/db."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name)
+        self.old_repo = RB.batch_spec.REPO
+        RB.batch_spec.REPO = self.repo
+        old = self.repo / "db" / "old"
+        tree = old / "suite-trees" / "T2-l1128-k4-n20000000-s1000"
+        (tree / "db").mkdir(parents=True)
+        (tree / "db" / "000009.sst").write_text("sst")
+        (tree / "COMPLETED").write_text("")
+        (old / "suite-trees" / "T2-l1128-k8-n20000000-s1000").mkdir()
+        for w in ("W1",):            # W2 has no native there: it runs here
+            run = old / f"suite-{w}" / "T2-l1128-k4" / "40M" / "T2" / "native"
+            run.mkdir(parents=True)
+            for f in ("COMPLETED", "command.txt", "host_log.jsonl", "run_summary.json", "turn_check.json"):
+                (run / f).write_text(f)
+        self.spec = {"name": "new", "ops_m": 40, "workloads": ["W1", "W2"], "priorities": ["read", "write"],
+                     "arms": [{"tag": "n", "role": "native", "arm": "native", "reuse_trees": "old/suite-trees",
+                               "reuse_runs": "old/suite-{W}/{setting}/40M/T{T}/native"}]}
+        self.block = {"T": 2, "L1": 128, "K": 4}
+
+    def tearDown(self):
+        RB.batch_spec.REPO = self.old_repo
+        self.tmp.cleanup()
+
+    def batch(self, stub=False):
+        return RB.Batch(self.spec, {"name": "pr"}, RB.Log(self.repo / "log.txt"), stub)
+
+    def test_the_tree_is_linked_and_the_native_copied(self):
+        self.batch().reuse(self.block)
+        new = self.repo / "db" / "new"
+        sst = new / "suite-trees" / "T2-l1128-k4-n20000000-s1000" / "db" / "000009.sst"
+        old_sst = self.repo / "db" / "old" / "suite-trees" / "T2-l1128-k4-n20000000-s1000" / "db" / "000009.sst"
+        self.assertTrue(os.path.samefile(sst, old_sst))                         # a hard link
+        self.assertFalse((new / "suite-trees" / "T2-l1128-k8-n20000000-s1000").exists())
+        run = new / "n-read-W1" / "T2-l1128-k4" / "40M" / "T2" / "native"
+        self.assertEqual(sorted(p.name for p in run.iterdir()), ["COMPLETED", "command.txt", "host_log.jsonl"])
+        old_cmd = self.repo / "db" / "old" / "suite-W1" / "T2-l1128-k4" / "40M" / "T2" / "native" / "command.txt"
+        self.assertFalse(os.path.samefile(run / "command.txt", old_cmd))       # a copy
+        self.assertFalse((new / "n-read-W2").exists())
+        self.assertIn("reusing the native", (self.repo / "log.txt").read_text())
+        (run / "host_log.jsonl").write_text("kept")                            # an existing folder stays
+        self.batch().reuse(self.block)
+        self.assertEqual((run / "host_log.jsonl").read_text(), "kept")
+        self.assertEqual(list((new / "n-read-W1" / "T2-l1128-k4" / "40M" / "T2").iterdir()), [run])
+
+    def test_the_stub_copies_nothing_and_no_keys_no_reuse(self):
+        self.batch(stub=True).reuse(self.block)
+        self.assertFalse((self.repo / "db" / "new").exists())
+        self.assertIn("(stub)", (self.repo / "log.txt").read_text())
+        for key in ("reuse_trees", "reuse_runs"):
+            del self.spec["arms"][0][key]
+        self.batch().reuse(self.block)
+        self.assertFalse((self.repo / "db" / "new").exists())
+
+    def test_the_spec_checks_the_keys(self):
+        base = {"name": "x", "ops_m": 40, "beta_star": 10, "workloads": ["W1"], "priorities": ["read"],
+                "machines": [{"name": "pr", "blocks": [{"T": 2, "L1": 128, "K": 4}]}]}
+        good = {"tag": "n", "role": "native", "arm": "native", "reuse_trees": "a/suite-trees",
+                "reuse_runs": "a/suite-{W}/{setting}/40M/T{T}/native"}
+        self.assertEqual(RB.batch_spec.check({**base, "arms": [good]}), [])
+        for bad, why in (({"reuse_runs": "a/{setting}"}, "{W}"), ({"reuse_trees": "/abs"}, "under <repo>/db"),
+                         ({"reuse_trees": "../x"}, "under <repo>/db"), ({"reuse_trees": 3}, "under <repo>/db")):
+            problems = RB.batch_spec.check({**base, "arms": [{**good, **bad}]})
+            self.assertTrue(any(why in x for x in problems), (bad, problems))
+        other = {"tag": "s", "role": "treatment", "arm": "static:a", "reuse_trees": "a/suite-trees"}
+        self.assertTrue(any("the native arm's" in x for x in RB.batch_spec.check({**base, "arms": [good, other]})))
 
 
 class MachinesTest(unittest.TestCase):

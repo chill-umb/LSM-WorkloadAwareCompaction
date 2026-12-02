@@ -14,7 +14,10 @@
                 on each turn_vdn arm's K ladder, every extra check's script. Any problem: EXIT=QUEUE_INVALID
   3 blocks      in order; a block starts only while minutes elapsed + its estimate <= time_limit_min and the
                 results disk has disk_floor_gb free. A block (lib/run_block.sh): the setting's tree, each
-                workload's native, then per workload and priority the control and the treatments, one seed
+                workload's native, then per workload and priority the control and the treatments, one seed.
+                The native arm's reuse_trees / reuse_runs (batch_spec.py): an earlier batch's tree of the setting
+                (hard links: a tree is only read) and its completed natives (copies, without their summaries)
+                are put in this batch's folders first, so the block reuses the tree and skips those natives
                 (seed_base + 1000 x the block's index). After the first block's natives, the smoke: each smoke
                 arm at smoke ops on that tree with the smoke's edits, check_turn_run.py --strict, the command
                 equal to the native twin's, the arm's smoke_checks; a failure stops the machine (SMOKE_FAILED)
@@ -191,8 +194,13 @@ def run_dir(spec: dict, tag: str, mode: str, w: str, block: dict, ops: int, arm:
 
 
 def norm(text: str, root: Path) -> str:
-    """A command with what legitimately differs from its native twin's taken out."""
+    """A command with what legitimately differs from its native twin's taken out. A twin reused from an
+    earlier batch (reuse_runs) names that batch's folders and the tree checker's path of its day; the tree's
+    identity, which the command carries, is still compared."""
     text = re.sub(re.escape(str(root)) + r"/suite-dbs/\S*", "DBDIR", text)
+    text = re.sub(r"[^\s=]*/db/[^/\s]+/suite-dbs/\S*", "DBDIR", text)
+    text = re.sub(r"[^\s=]*/db/[^/\s]+/suite-trees/", "TREES/", text)
+    text = re.sub(r"[^\s=]*/tree_identity\.py", "TREECHECK", text)
     for pat, rep in ((r"--rl_host_log=\S*", "--rl_host_log=HOSTLOG"), (r"--reads=[0-9]+", "--reads=N"),
                      (r"--mix_phases=\S*", "--mix_phases=P"), (r" --rl_plugin(_config)?=\S*", ""),
                      (r" --ttl_seconds=[0-9]*", ""), (r" --rl_scan_sample_stride=[0-9]*", ""),
@@ -316,6 +324,38 @@ class Batch:
                 ok = False
         return ok
 
+    def reuse(self, block) -> None:
+        """The native arm's reuse_trees and reuse_runs for this block: the earlier batch's tree of the setting,
+        hard-linked into this batch's suite-trees (preload_tree.sh then reuses it), and each workload's
+        completed native, copied without its run_summary.json and turn_check.json (priced again here) into
+        this batch's native folder (run_experiment.sh then skips it). Nothing goes over an existing folder;
+        a missing source leaves the native to run here. Each is written beside and renamed into place."""
+        native = batch_spec.arms(self.spec, "native")[0]
+        db, name = batch_spec.REPO / "db", batch_spec.setting(block)
+        pairs = []
+        if native.get("reuse_trees"):
+            pairs += [(src, self.root / "suite-trees" / src.name, True)
+                      for src in sorted((db / native["reuse_trees"]).glob(f"{name}-*"))]
+        if native.get("reuse_runs"):
+            pairs += [(db / native["reuse_runs"].format(W=w, setting=name, T=block["T"]),
+                       run_dir(self.spec, native["tag"], self.spec["priorities"][0], w, block, self.spec["ops_m"],
+                               "native"), False) for w in self.spec["workloads"]]
+        for src, dst, tree in pairs:
+            if not (src / "COMPLETED").exists() or dst.exists():
+                continue
+            what = "tree" if tree else "native"
+            self.log.say(f"{name}: reusing the {what} {src}" + (" (stub)" if self.stub else ""))
+            if self.stub:
+                continue
+            tmp = dst.with_name(dst.name + ".reusing")
+            shutil.rmtree(tmp, ignore_errors=True)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if tree:
+                shutil.copytree(src, tmp, copy_function=os.link)
+            else:
+                shutil.copytree(src, tmp, ignore=shutil.ignore_patterns("run_summary.json", "turn_check.json"))
+            tmp.rename(dst)
+
     def one(self, arm, block, mode, w, ops, seed_base, twin=None, smoke=False) -> bool:
         rc, d = self.run(arm, block, mode, w, ops, seed_base, smoke)
         if self.stub:
@@ -361,6 +401,7 @@ class Batch:
             sb = self.m["seed_base"] + 1000 * i
             self.log.say(f"block {i + 1} {batch_spec.setting(b)} at {el:.0f} min, seed base {sb}")
             mode0 = self.spec["priorities"][0]
+            self.reuse(b)
             for w in self.spec["workloads"]:
                 self.one(native, b, mode0, w, self.spec["ops_m"], sb)
             if not smoked:

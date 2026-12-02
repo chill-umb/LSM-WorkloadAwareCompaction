@@ -16,12 +16,17 @@ check stays seconds long on a 20 GB tree.
   tree_identity.py record <tree dir> ...  write <tree dir>/tree.json (31)
   tree_identity.py match <tree dir> ...   check a run against the tree and
                                           print its keys, seed and identity (03)
+
+A tree is opened only by the db_bench that built it, or by one whose sha256
+the environment's TREE_ACCEPT_DBBENCH_SHA256 lists beside the tree's: the
+operator's statement that the two are the same source built twice.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from datetime import datetime, timezone
@@ -138,9 +143,19 @@ def record(tree: Path, keys: int, seed: int, dbbench_sha256: str,
     return result
 
 
-def match(tree: Path, dbbench_sha256: str, options: dict) -> dict:
+def accepted_builds() -> set:
+    """Other db_bench builds the operator names as this program
+    (TREE_ACCEPT_DBBENCH_SHA256, comma-separated sha256; empty: none): the
+    same source built again, whose trees this binary may open."""
+    raw = os.environ.get("TREE_ACCEPT_DBBENCH_SHA256", "")
+    return {v.strip() for v in raw.split(",") if v.strip()}
+
+
+def match(tree: Path, dbbench_sha256: str, options: dict,
+          accept: set | None = None) -> dict:
     """The tree's record, after checking that the run names the tree's
-    options and binary, and that the archive still has its identity."""
+    options and binary (or a build in `accept`, noted on stderr), and that
+    the archive still has its identity."""
     try:
         saved = json.loads((tree / RECORD).read_text())
     except (OSError, json.JSONDecodeError) as error:
@@ -150,7 +165,11 @@ def match(tree: Path, dbbench_sha256: str, options: dict) -> dict:
     problems = [f"{name} {value} (the tree's: {saved['options'].get(name)})"
                 for name, value in sorted(options.items())
                 if str(saved["options"].get(name)) != str(value)]
-    if saved["dbbench_sha256"] != dbbench_sha256:
+    if saved["dbbench_sha256"] in (accept or set()) - {dbbench_sha256}:
+        print(f"tree_identity.py: {tree} was built by db_bench "
+              f"{saved['dbbench_sha256']}, accepted as this build "
+              f"{dbbench_sha256} (TREE_ACCEPT_DBBENCH_SHA256)", file=sys.stderr)
+    elif saved["dbbench_sha256"] != dbbench_sha256:
         problems.append(f"db_bench {dbbench_sha256} (the tree was built by "
                         f"{saved['dbbench_sha256']})")
     if problems:
@@ -211,7 +230,7 @@ def main(argv=None) -> int:
             print(saved["identity"])
         else:
             saved = match(args.tree, args.dbbench_sha256,
-                          options_of(args.option))
+                          options_of(args.option), accepted_builds())
             print(saved["keys"])
             print(saved["seed"])
             print(saved["identity"])

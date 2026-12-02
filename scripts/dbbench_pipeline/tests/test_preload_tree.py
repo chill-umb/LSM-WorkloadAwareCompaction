@@ -170,6 +170,29 @@ class PreloadTest(unittest.TestCase):
         self.assertIn("[tree] reusing", again.stdout)
         self.assertEqual(tree_dir(again), self.tree)
 
+    def test_another_build_opens_the_tree_only_when_accepted(self):
+        """TREE_ACCEPT_DBBENCH_SHA256: a tree built by another db_bench is
+        refused unless the environment names that build."""
+        saved = json.loads((self.tree / "tree.json").read_text())
+        other = "f" * 64
+        with self.assertRaises(tree_identity.TreeError):
+            tree_identity.match(self.tree, other, {})
+        self.assertEqual(tree_identity.match(self.tree, other, {}, {saved["dbbench_sha256"]})["identity"],
+                         saved["identity"])
+        with self.assertRaises(tree_identity.TreeError):
+            tree_identity.match(self.tree, other, {}, {"e" * 64})
+        args = ["match", str(self.tree), "--dbbench-sha256", other]
+        old = os.environ.pop("TREE_ACCEPT_DBBENCH_SHA256", None)
+        try:
+            self.assertEqual(tree_identity.main(args), 1)
+            os.environ["TREE_ACCEPT_DBBENCH_SHA256"] = f"{'e' * 64}, {saved['dbbench_sha256']}"
+            self.assertEqual(tree_identity.accepted_builds(), {"e" * 64, saved["dbbench_sha256"]})
+            self.assertEqual(tree_identity.main(args), 0)
+        finally:
+            os.environ.pop("TREE_ACCEPT_DBBENCH_SHA256", None)
+            if old is not None:
+                os.environ["TREE_ACCEPT_DBBENCH_SHA256"] = old
+
     def test_a_full_buffer_flush_is_flagged(self):
         with tempfile.TemporaryDirectory() as tmp:
             ran = run31(Path(tmp), STUB_FLUSH="2097152")
