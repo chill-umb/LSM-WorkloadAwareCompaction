@@ -31,7 +31,10 @@ from its result directory:
           the trainer's l0_bill_z_l3 0, are 0 and only beside those changes),
           bill_read being beta_r times its turn's L0 read counts at the
           config's prices (rl_agent/learner/prices.py l0_read_cost); off, no
-          turn line carries the block and no trainer line a bill
+          turn line carries the block and no trainer line a bill, except the
+          level-bill trainer's own bill N for L0 (level_bills.py: the plugin
+          keeps turn_l0_bill 0 and the trainer labels each such line
+          "l0_bill": "N")
   level_reads  the per-level read log (the config's level_reads; 03's
           LEVEL_READS; level_reads.py): on, every turn line, the drain's
           too, carries "level_reads", a list of one whole number >= 0 per
@@ -180,12 +183,14 @@ def l0_bill(decisions: list, trainer: list, config: dict) -> dict:
     problems = []
     if not on:
         carried = [r["t"] for r in turns if "l0_read" in r]
-        stray = [r["t"] for r in billed if "bill_read" in r or "bill_merge" in r]
+        # The level-bill trainer pays L0 bill N itself from level_reads and labels the line "l0_bill": "N".
+        stray = [r["t"] for r in billed if ("bill_read" in r or "bill_merge" in r) and r.get("l0_bill") != "N"]
+        own = sum(1 for r in billed if r.get("l0_bill") == "N")
         if carried:
             problems.append(f"turn lines with l0_read, turn_l0_bill off: {carried[:10]}")
         if stray:
             problems.append(f"trainer lines with a bill, turn_l0_bill off: {stray[:10]}")
-        return {"passed": not problems, "problems": problems, "on": False}
+        return {"passed": not problems, "problems": problems, "on": False, "trainer_bill_n": own}
 
     def whole(v):
         return (isinstance(v, (int, float)) and not isinstance(v, bool) and

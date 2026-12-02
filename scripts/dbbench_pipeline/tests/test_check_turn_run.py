@@ -276,7 +276,8 @@ class CheckTurnRunTest(unittest.TestCase):
         every trainer line's bill, bill_read being beta_r times the turn's
         counts at the config's prices; a line without the block, a read part
         that is not the priced counts, or a J_reward that is not the sum
-        fails l0_bill. Off: no block and no bill anywhere, as before."""
+        fails l0_bill. Off: no block and no bill anywhere, as before, except
+        the level-bill trainer's bill N lines, labelled "l0_bill": "N"."""
         report = self.run_check(bill=1)
         self.assertEqual(report["verdict"], "passed", report)
         c = report["checks"]["l0_bill"]
@@ -473,6 +474,20 @@ class CheckTurnRunTest(unittest.TestCase):
             line["l0_read"] = l0_read(line["t"])
         self.assertEqual(self.run_check(stray, bill=0)["failed_checks"], ["l0_bill"])
         self.assertEqual(self.run_check(stray)["failed_checks"], ["l0_bill"])
+
+        # Off, the level-bill trainer's own bill N for L0 (labelled "l0_bill": "N") passes; unlabelled, it fails.
+        def bill_n(label):
+            def change(r):
+                if r["type"] == "turn":
+                    r.update(bill_read=bill_read(r["t"]), bill_merge=3e5,
+                             J_reward=bill_read(r["t"]) + 3e5, **({"l0_bill": label} if label else {}))
+            return change
+        report = self.run_check(bill=0, trainer=bill_n("N"))
+        self.assertEqual(report["verdict"], "passed", report)
+        self.assertEqual(report["checks"]["l0_bill"]["trainer_bill_n"], 5)
+        for label in (None, "Z", "n"):
+            with self.subTest(l0_bill=label):
+                self.assertEqual(self.run_check(bill=0, trainer=bill_n(label))["failed_checks"], ["l0_bill"])
 
     def test_the_level_reads_are_checked_against_the_host_log(self):
         """level_reads 1: every turn line, the drain's too, carries a whole
