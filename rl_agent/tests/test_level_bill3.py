@@ -1490,6 +1490,48 @@ class LiveReadModelTrainerTest(unittest.TestCase):
 
 
 @unittest.skipIf(torch is None, "needs torch")
+class DeepBaselineTest(unittest.TestCase):
+    """l0_deep_baseline_turns: L0's bill N less the trailing mean of its deep part (2026-12-02)."""
+
+    def test_l0_pays_its_deep_part_less_the_trailing_mean(self):
+        tau = 3
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            _, plain = run3(a, level_bill3=1)
+            _, log = run3(b, level_bill3=1, l0_deep_baseline_turns=tau)
+        was = {r["t"]: r for r in plain if r["type"] == "turn"}
+        turns = [r for r in log if r["type"] == "turn"]
+        self.assertEqual([r["t"] for r in turns], sorted(was))
+        deep = [sum(r["bill_deep_levels"]) + sum(r["bill_debt_levels"]) for r in turns]
+        self.assertTrue(any(d != 0.0 for d in deep))                 # the test bills some deep work
+        b, k = 0.0, 0
+        for r, d in zip(turns, deep):
+            for key in ("bill_read", "bill_merge", "bill_deep", "bill_deep_levels", "bill_debt",
+                        "bill_debt_levels", "debt"):                 # the parts are bill N's, unchanged
+                self.assertEqual(r[key], was[r["t"]][key], (r["t"], key))
+            self.assertNotIn("deep_baseline", was[r["t"]])
+            self.assertAlmostEqual(r["deep_baseline"], b, delta=1e-15 + 1e-12 * abs(b))
+            self.assertAlmostEqual(r["J_reward"], was[r["t"]]["J_reward"] - r["deep_baseline"],
+                                   delta=1e-15 + 1e-12 * abs(r["J_reward"]))
+            self.assertAlmostEqual(r["J_reward"], r["bill_read"] + r["bill_merge"] + r["bill_deep"] + r["bill_debt"]
+                                   - r["deep_baseline"], delta=1e-15 + 1e-12 * abs(r["J_reward"]))
+            k += 1
+            b += (d - b) / min(k, tau)                               # plain mean, then weight 1/tau
+        self.assertEqual(turns[0]["deep_baseline"], 0.0)
+        levels = next(r for r in log if r["type"] == "levels")
+        self.assertEqual(levels["l0_deep_baseline_turns"], tau)
+        self.assertAlmostEqual(levels["l0_deep_baseline"], b, delta=1e-15 + 1e-12 * abs(b))
+        self.assertNotIn("l0_deep_baseline_turns", next(r for r in plain if r["type"] == "levels"))
+
+    def test_the_setting_is_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in (0, -4, True, 2.5, "32", [32]):
+                with self.assertRaises(ValueError, msg=bad):
+                    run3(tmp, level_bill3=1, l0_deep_baseline_turns=bad)
+            with self.assertRaises(ValueError):                      # bill N only
+                run3(tmp, l0_deep_baseline_turns=32)
+
+
+@unittest.skipIf(torch is None, "needs torch")
 class ReadModelTrainerTest(unittest.TestCase):
     def test_the_model_form_follows_the_run_and_books_its_moves(self):
         with tempfile.TemporaryDirectory() as tmp:

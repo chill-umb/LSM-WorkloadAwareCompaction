@@ -89,7 +89,15 @@ the bill3 lines and every account are computed and logged as before:
   "plain" the level's own R + M: the reads and the merges of its own scope as they were paid, no account.
   "wide"  L1's R + M for every level (the reads of L1 .. L_n and the merges out of L0 .. L_(n-1)): every deep level
           is paid the same money. L1 must be a learning level.
-With "plain" or "wide" a "hold" line carries "pay", its "bill" is the paid amount and "bill3r" the Bill3r sum."""
+With "plain" or "wide" a "hold" line carries "pay", its "bill" is the paid amount and "bill3r" the Bill3r sum.
+
+l0_deep_baseline_turns tau (an integer >= 1, only with level_bill2 1 or level_bill3 1; absent: as before;
+2026-12-02, after the K-dip replay): L0's bill N less the trailing baseline of its deep part. The deep part D_t is
+every part of bill N below L0 (the merges out of L1-L3 as paid plus the debt ledgers' change); L0 is charged
+read + merge + D_t - b, where b is the mean of D over the earlier L0 turns, a plain mean for the first tau of them and
+then an exponential mean of weight 1/tau (b = 0 on the first). L0's choices move the deep work within a few turns; a
+slow rise or fall over tens of turns (a deep level draining to a lowered target, the run's phase) is not L0's doing.
+The turn line carries "deep_baseline", b: J_reward = bill_read + bill_merge + bill_deep + bill_debt - deep_baseline."""
 
 from __future__ import annotations
 
@@ -435,6 +443,15 @@ class LevelBillsTrainer(TurnTrainer):
             self.applied = {}                               # turn -> the line's applied_m
             self.rungs = {}                                 # turn -> the line's rung_m
             self.debt = DB.DebtLedger(carry_l0=True, l3=False)
+        # l0_deep_baseline_turns: L0's bill N less the trailing mean of its deep part.
+        tau = settings.get("l0_deep_baseline_turns")
+        if tau is not None and (type(tau) is not int or tau < 1 or (self.b2 is None and self.b3 is None)):
+            self.log.close()
+            raise ValueError(f"l0_deep_baseline_turns is an integer >= 1 with level_bill2 1 or level_bill3 1 "
+                             f"(bill N), not {tau!r}")
+        self.deep_tau = tau
+        self.deep_base = 0.0                 # b: the mean of the deep part over the earlier L0 turns
+        self.deep_turns = 0
 
     def learns(self, j: int) -> bool:
         """Level j learns from holds: a slow level, or (level_bill3 1) a level
@@ -762,6 +779,11 @@ class LevelBillsTrainer(TurnTrainer):
         else:
             read, merge0, deep, debt = bill_n
             J = read + merge0 + sum(deep) + sum(debt)
+            if self.deep_tau is not None:
+                base = self.deep_base
+                J -= base
+                self.deep_turns += 1
+                self.deep_base += (sum(deep) + sum(debt) - base) / min(self.deep_turns, self.deep_tau)
         tr = Transition(t=line.t, x0=prev.x, m0=prev.masks, a=prev.actions, x1=line.x,
                         m1=line.masks, d0=prev.owed, d1=line.owed, J=J,
                         changes=prev.set + line.mid_applies)
@@ -779,6 +801,8 @@ class LevelBillsTrainer(TurnTrainer):
             record.update(bill_read=read, bill_merge=merge0, bill_deep=sum(deep), bill_deep_levels=deep,
                           bill_debt=sum(debt), bill_debt_levels=debt, debt=list(self.debt.balances),
                           tree=self.tree_record(), debt_l3=0, l0_bill="N")
+            if self.deep_tau is not None:
+                record["deep_baseline"] = base
         self.emit(record)
         if math.isfinite(td):
             self.preq.append(td)
@@ -833,5 +857,7 @@ class LevelBillsTrainer(TurnTrainer):
                           bill3_room_opens={j: b.opens for j, b in self.b3.bills.items()},
                           bill3_room_adds={j: b.adds for j, b in self.b3.bills.items()},
                           bill3_A1_start={j: b.A1_start for j, b in self.b3.bills.items()})
+        if self.deep_tau is not None:
+            record.update(l0_deep_baseline_turns=self.deep_tau, l0_deep_baseline=self.deep_base)
         self.emit(record)
         return super().finish(why)
