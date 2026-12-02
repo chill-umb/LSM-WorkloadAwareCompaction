@@ -19,6 +19,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -1439,6 +1440,27 @@ class LiveReadModelTrainerTest(unittest.TestCase):
             rows = [r for r in log if r["type"] == "bill3"]
             self.assertTrue(rows and all(math.isfinite(r["model_booked"]) for r in rows))
 
+    def test_the_window_books_only_the_first_turns_after_a_move(self):
+        curve = [float(v) for v in range(1, 50)]          # extra hidden steps of turns 1, 2, .. after a move
+        booked = {}
+        with mock.patch.object(LRM.LiveReadModel, "move", lambda self, *a: list(curve)):
+            for w in (None, 3):
+                with tempfile.TemporaryDirectory() as tmp:
+                    lines = [dict(turn_line3(t), applied_k=4) for t in range(base.TURNS)]
+                    tr, log = run3(tmp, lines=lines, host=live_host_log(), level_bill3=1, level_bill3_a4="model",
+                                   read_model_live=1, read_model_turns=base.TURNS + 3, read_model_closed="fixed",
+                                   **({} if w is None else {"read_model_window": w}))
+                    price = tr.pricer.p.beta_r * tr.pricer.p.v2.base["step"]
+                    levels = next(r for r in log if r["type"] == "levels")
+                    self.assertEqual(levels.get("read_model_window"), w)
+                    rows = [r for r in log if r["type"] == "bill3"]
+                    booked[w] = [(r["t"], r["level"], r["model_booked"]) for r in rows if r["model_booked"] != 0.0]
+        self.assertTrue(booked[None])
+        self.assertEqual([k[:2] for k in booked[3]], [k[:2] for k in booked[None]])   # same moves, same turns
+        for (_, _, whole), (_, _, cut) in zip(booked[None], booked[3]):
+            self.assertAlmostEqual(whole, price * sum(curve))
+            self.assertAlmostEqual(cut, price * (1 + 2 + 3))
+
     def test_a_host_log_without_live_inputs_stops_the_trainer(self):
         with tempfile.TemporaryDirectory() as tmp:
             lines = [dict(turn_line3(t), applied_k=4) for t in range(base.TURNS)]
@@ -1457,6 +1479,10 @@ class LiveReadModelTrainerTest(unittest.TestCase):
                         dict(level_bill3_a4="model", read_model_live=2, read_model_turns=10),
                         dict(level_bill3_a4="model", read_model_live=True, read_model_turns=10),
                         dict(level_bill3_a4="model", read_model_live=1, read_model_turns=10, read_model_closed="v3"),
+                        dict(level_bill3_a4="model", read_model_live=1, read_model_turns=10, read_model_window=0),
+                        dict(level_bill3_a4="model", read_model_live=1, read_model_turns=10, read_model_window=True),
+                        dict(level_bill3_a4="model", read_model_live=1, read_model_turns=10, read_model_window=12.0),
+                        dict(level_bill3_a4="none", read_model_window=12),
                         dict(level_bill3_a4="model", read_model_live=0, read_model_turns=10, read_model_bundle=bp,
                              read_model_closed="fixed")):
                 with self.assertRaises(ValueError, msg=bad):

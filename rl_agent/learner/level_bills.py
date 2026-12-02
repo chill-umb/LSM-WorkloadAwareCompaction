@@ -347,6 +347,7 @@ class LevelBillsTrainer(TurnTrainer):
         rm_every = settings.get("read_model_every", 4)
         rm_live = settings.get("read_model_live", 0)
         rm_closed = settings.get("read_model_closed")
+        rm_window = settings.get("read_model_window")
         problem = None
         if type(on3) is not int or on3 not in (0, 1):
             problem = f"level_bill3 is 0 or 1, not {on3!r}"
@@ -380,6 +381,9 @@ class LevelBillsTrainer(TurnTrainer):
         elif rm_closed is not None and (rm_live != 1 or rm_closed not in LRM.CF3_VARIANTS):
             problem = (f"read_model_closed is one of {sorted(LRM.CF3_VARIANTS)} with read_model_live 1 (the closed "
                        f"form in place of the read model's simulation), not {rm_closed!r}")
+        elif rm_window is not None and (type(rm_window) is not int or rm_window < 1 or a4 != "model"):
+            problem = (f"read_model_window is the turns after a move the read model books (an integer >= 1), a setting "
+                       f"of level_bill3_a4 'model', not {rm_window!r}")
         elif rm_live == 1 and rm_bundle is not None:
             problem = "read_model_live 1 builds the read model from the run's own host log: drop read_model_bundle"
         elif rm_live == 1 and "read_model_every" in settings:
@@ -423,6 +427,7 @@ class LevelBillsTrainer(TurnTrainer):
             else:
                 self.rm = RM.ReadModel.load(rm_bundle, rm_turns, rm_every)
             self.rm_bundle = rm_bundle
+            self.rm_window = rm_window                      # None: every turn left in the run
             self.applied_k = {}                             # turn -> the line's applied_k
             self.b3_levels = learning
             self.b3_pay = pay3
@@ -561,7 +566,10 @@ class LevelBillsTrainer(TurnTrainer):
         targets_now = [float(v) for v in C]
 
         def model_move(j, c_from, c_to):
-            return [price * float(v) for v in self.rm.move(targets_now, j, c_from, c_to, K)]
+            cv = self.rm.move(targets_now, j, c_from, c_to, K)
+            if self.rm_window is not None:             # read_model_window: book only the first turns after the move
+                cv = cv[:self.rm_window]
+            return [price * float(v) for v in cv]
         return model_move
 
     def hold_bill3(self, j: int, a: int, b: int) -> dict | None:
@@ -813,6 +821,8 @@ class LevelBillsTrainer(TurnTrainer):
                               "read_model_fit_iters": [self.rm.iters, self.rm.warm_iters],
                               **({"read_model_closed": self.rm.closed} if self.rm.closed is not None else {})}
                              if self.b3.a4_form == "model" and self.rm_live else {}),
+                          **({"read_model_window": self.rm_window}
+                             if self.b3.a4_form == "model" and self.rm_window is not None else {}),
                           **({"bill3_st_trap": self.b3.st_trap} if self.b3.st_trap is not None else {}),
                           **({"bill3_owed": self.b3.owed} if self.b3.owed != "decided" else {}),
                           **({"bill3_a3": 1} if self.b3.a3 else {}),

@@ -100,7 +100,8 @@ the new C_j* and with the old one, the other targets as in force; the priced dif
 the move (A4 jumps by its sum) and released turn by turn as the real reads arrive in R. A4 = the sum over the open
 moves of the part still to come. Offline (~/node_ops/diag/2026-11-25-readmodel): forecast made at the move vs
 measured rest-of-run hidden-step change, 22 step runs (T2 L3 x2 at turn 1/70/156/312, T5 L1-L3 x1.41 / x0.71 at turn
-156): same sign 22 of 22, corr 0.91.
+156): same sign 22 of 22, corr 0.91. Trainer setting read_model_window w (2026-12-02): only the forecast's first w turns after the
+move are booked (absent: every turn left), e.g. 128 to cover the same turns as the merge account A3.
 
 The read account's form "none" (trainer setting level_bill3_a4 "none", 2026-11-21): A4 is 0 on every turn, so the
 bill is R + M + dA1 + dA2 (+ dA3 with a3). The hidden scan steps are then paid as they arrive, in R, and nothing is
