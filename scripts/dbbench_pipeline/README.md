@@ -65,7 +65,9 @@ start the plugin would refuse is caught here, not after the batch.
   `"reuse_runs": "natives-20261129/suite-{W}/{setting}/40M/T{T}/native"` (folders under `<repo>/db`). Before each
   block, the setting's tree is hard-linked into this batch's `suite-trees` and each workload's completed native is
   copied, without its summaries, into this batch's native folder; the block then reuses the tree and skips those
-  natives. A setting without such a native runs its own. A tree built by another db_bench opens only if the
+  natives. A setting without such a native runs its own. A native is reused only with its tree: a setting
+  whose earlier tree is missing or had its database removed (`DATABASE_REMOVED`, no `db/`) builds its own tree and
+  runs its own natives, and `reuse_runs` needs `reuse_trees`. A tree built by another db_bench opens only if the
   spec's `env` names that build in `TREE_ACCEPT_DBBENCH_SHA256` (the same source built twice). The report lists
   every binary it priced.
 - **Settings.** A `turn_vdn` arm's settings are its `base` file, then its `set` edits (dotted keys), then

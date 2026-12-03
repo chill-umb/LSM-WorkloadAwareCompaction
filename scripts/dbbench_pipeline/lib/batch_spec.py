@@ -94,6 +94,8 @@ def check(spec: dict) -> list[str]:
                 p.append(f"arm {a.get('tag')}: {key} is a folder under <repo>/db")
             elif key == "reuse_runs" and "{W}" not in value:
                 p.append(f"arm {a.get('tag')}: reuse_runs names each workload's run with {{W}}")
+            elif key == "reuse_runs" and not a.get("reuse_trees"):
+                p.append(f"arm {a.get('tag')}: reuse_runs needs reuse_trees (a native is reused only with its tree)")
         if a.get("arm") == "turn_vdn" and not a.get("base"):
             p.append(f"arm {a.get('tag')}: a turn_vdn arm needs its base settings file")
         unset = a.get("unset", [])

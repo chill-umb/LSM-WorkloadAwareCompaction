@@ -328,14 +328,23 @@ class Batch:
         """The native arm's reuse_trees and reuse_runs for this block: the earlier batch's tree of the setting,
         hard-linked into this batch's suite-trees (preload_tree.sh then reuses it), and each workload's
         completed native, copied without its run_summary.json and turn_check.json (priced again here) into
-        this batch's native folder (run_experiment.sh then skips it). Nothing goes over an existing folder;
-        a missing source leaves the native to run here. Each is written beside and renamed into place."""
+        this batch's native folder (run_experiment.sh then skips it). A native is reused only with its tree:
+        a setting whose earlier tree is missing, or whose database was removed (DATABASE_REMOVED, no db/),
+        builds its own tree and runs its own natives. Nothing goes over an existing folder; a missing native
+        runs here. Each is written beside and renamed into place."""
         native = batch_spec.arms(self.spec, "native")[0]
+        if not native.get("reuse_trees"):
+            return
         db, name = batch_spec.REPO / "db", batch_spec.setting(block)
-        pairs = []
-        if native.get("reuse_trees"):
-            pairs += [(src, self.root / "suite-trees" / src.name, True)
-                      for src in sorted((db / native["reuse_trees"]).glob(f"{name}-*"))]
+        trees = [src for src in sorted((db / native["reuse_trees"]).glob(f"{name}-*"))
+                 if (src / "COMPLETED").exists()]
+        live = [src for src in trees if (src / "db").is_dir() and not (src / "DATABASE_REMOVED").exists()]
+        for src in trees:
+            if src not in live:
+                self.log.say(f"{name}: not reusing the tree {src}: its database was removed")
+        if not live:
+            return
+        pairs = [(src, self.root / "suite-trees" / src.name, True) for src in live]
         if native.get("reuse_runs"):
             pairs += [(db / native["reuse_runs"].format(W=w, setting=name, T=block["T"]),
                        run_dir(self.spec, native["tag"], self.spec["priorities"][0], w, block, self.spec["ops_m"],

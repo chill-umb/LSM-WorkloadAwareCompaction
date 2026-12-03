@@ -5,6 +5,7 @@ config, trainer lag) and the status line read the files as written."""
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -174,7 +175,8 @@ class ChecksTest(unittest.TestCase):
 class ReuseTest(unittest.TestCase):
     """The native arm's reuse_trees / reuse_runs: an earlier batch's tree is hard-linked and its completed natives
     copied (without their summaries) into this batch's folders before the block; a missing source, an existing
-    folder or the stub copies nothing; the spec refuses the keys on another arm or outside <repo>/db."""
+    folder or the stub copies nothing; a tree whose database was removed is not linked and its natives are not
+    copied; the spec refuses the keys on another arm or outside <repo>/db, and reuse_runs without reuse_trees."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -222,6 +224,24 @@ class ReuseTest(unittest.TestCase):
         self.assertEqual((run / "host_log.jsonl").read_text(), "kept")
         self.assertEqual(list((new / "n-read-W1" / "T2-l1128-k4" / "40M" / "T2").iterdir()), [run])
 
+    def test_a_removed_tree_is_not_reused_nor_its_natives(self):
+        """11-29 trees whose database was deleted to free disk: hd1 linked them and the tree step failed."""
+        tree = self.repo / "db" / "old" / "suite-trees" / "T2-l1128-k4-n20000000-s1000"
+        for marker in (True, False):
+            with self.subTest(marker=marker):
+                shutil.rmtree(tree / "db", ignore_errors=True)
+                if marker:
+                    (tree / "DATABASE_REMOVED").write_text("")
+                else:
+                    (tree / "DATABASE_REMOVED").unlink(missing_ok=True)
+                self.batch().reuse(self.block)
+                self.assertFalse((self.repo / "db" / "new").exists())
+                self.assertIn("its database was removed", (self.repo / "log.txt").read_text())
+        (tree / "db").mkdir()
+        (tree / "DATABASE_REMOVED").write_text("")                             # the marker alone is enough
+        self.batch().reuse(self.block)
+        self.assertFalse((self.repo / "db" / "new").exists())
+
     def test_the_stub_copies_nothing_and_no_keys_no_reuse(self):
         self.batch(stub=True).reuse(self.block)
         self.assertFalse((self.repo / "db" / "new").exists())
@@ -237,7 +257,8 @@ class ReuseTest(unittest.TestCase):
         good = {"tag": "n", "role": "native", "arm": "native", "reuse_trees": "a/suite-trees",
                 "reuse_runs": "a/suite-{W}/{setting}/40M/T{T}/native"}
         self.assertEqual(RB.batch_spec.check({**base, "arms": [good]}), [])
-        for bad, why in (({"reuse_runs": "a/{setting}"}, "{W}"), ({"reuse_trees": "/abs"}, "under <repo>/db"),
+        for bad, why in (({"reuse_runs": "a/{setting}"}, "{W}"), ({"reuse_trees": None}, "needs reuse_trees"),
+                         ({"reuse_trees": "/abs"}, "under <repo>/db"),
                          ({"reuse_trees": "../x"}, "under <repo>/db"), ({"reuse_trees": 3}, "under <repo>/db")):
             problems = RB.batch_spec.check({**base, "arms": [{**good, **bad}]})
             self.assertTrue(any(why in x for x in problems), (bad, problems))
