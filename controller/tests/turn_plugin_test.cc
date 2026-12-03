@@ -164,24 +164,32 @@ std::string Object(const std::string& line, const std::string& key) {
   const size_t start = at + key.size() + 3;
   return line.substr(start, line.find('}', start) - start + 1);
 }
-// Every level's four mask flags ("masks").
-std::vector<std::vector<double>> LevelMasks(const std::string& line) {
+// Nested list of numeric lists for `key` (e.g. "masks", "rung_masks").
+std::vector<std::vector<double>> Nested(const std::string& line,
+                                        const std::string& key) {
   std::vector<std::vector<double>> out;
-  size_t at = line.find("\"masks\":[[");
+  const std::string pat = "\"" + key + "\":[[";
+  size_t at = line.find(pat);
   if (at == std::string::npos) return out;
-  at += 9;
-  while (line[at] == '[') {
+  at += pat.size() - 1;
+  while (at < line.size() && line[at] == '[') {
     const size_t end = line.find(']', at);
     std::vector<double> m;
-    std::stringstream in(line.substr(at + 1, end - at - 1));
-    for (std::string item; std::getline(in, item, ',');) {
-      m.push_back(std::strtod(item.c_str(), nullptr));
+    if (end > at + 1) {
+      std::stringstream in(line.substr(at + 1, end - at - 1));
+      for (std::string item; std::getline(in, item, ',');) {
+        m.push_back(std::strtod(item.c_str(), nullptr));
+      }
     }
     out.push_back(m);
     at = end + 1;
-    if (line[at] == ',') ++at;
+    if (at < line.size() && line[at] == ',') ++at;
   }
   return out;
+}
+// Every level's four mask flags ("masks").
+std::vector<std::vector<double>> LevelMasks(const std::string& line) {
+  return Nested(line, "masks");
 }
 // L0's four mask flags (the first list of "masks").
 std::vector<double> L0Mask(const std::string& line) {
@@ -1903,6 +1911,7 @@ TEST_F(TurnTest, TargetRungsDrivesDeepLevelsDirectlyWithoutOverridesOrDeepTries)
     dm.bias.assign(5, 0.0);
     dm.w.assign(5 * kNumSlowFeatures, 0.0);
     if (lv == 1) dm.bias[4] = 0.1;  // below margin 0.25 -> L1 holds
+    if (lv == 2) dm.bias[0] = 2.0;  // above margin 0.25 -> L2 drops x1 -> x0.5
     if (lv == 3) dm.bias[4] = 2.0;  // above margin 0.25 -> L3 jumps x1 -> x2
     net.deep.push_back(dm);
   }
@@ -1932,6 +1941,7 @@ TEST_F(TurnTest, TargetRungsDrivesDeepLevelsDirectlyWithoutOverridesOrDeepTries)
 
   const auto turns = Lines("turn");
   ASSERT_GT(turns.size(), 8u);
+  bool saw_l2_drop = false;
   bool saw_l3_jump = false;
   for (const std::string& line : turns) {
     EXPECT_TRUE(Has(line, "slow_x")) << line;
@@ -1943,17 +1953,41 @@ TEST_F(TurnTest, TargetRungsDrivesDeepLevelsDirectlyWithoutOverridesOrDeepTries)
     for (double e : Array(line, "explored_slow")) EXPECT_EQ(e, 0) << line;
     const auto ovr = Array(line, "overridden");
     for (size_t j = 1; j < ovr.size(); ++j) EXPECT_EQ(ovr[j], 0) << line;
+    // Logged 4-action masks must project rung_masks so every deep action is unmasked.
+    const auto masks = Nested(line, "masks");
+    const auto rmasks = Nested(line, "rung_masks");
+    const auto rnow = Array(line, "rung_now");
+    ASSERT_GE(masks.size(), 4u);
+    ASSERT_GE(rmasks.size(), 4u);
+    for (size_t j = 1; j < 4u; ++j) {
+      const int rn = static_cast<int>(rnow[j]);
+      bool can_down = false, can_up = false;
+      for (size_t r = 0; r < rmasks[j].size(); ++r) {
+        if (rmasks[j][r] == 0) continue;
+        if (static_cast<int>(r) < rn) can_down = true;
+        if (static_cast<int>(r) > rn) can_up = true;
+      }
+      EXPECT_EQ(masks[j][0], 1) << line;
+      EXPECT_EQ(masks[j][1], can_down ? 1 : 0) << line;
+      EXPECT_EQ(masks[j][2], 0) << line;
+      EXPECT_EQ(masks[j][3], can_up ? 1 : 0) << line;
+    }
     if (Number(line, "weights") >= 1) {
       const auto tr = Array(line, "target_rung");
       const auto sm = Array(line, "sent_m");
       ASSERT_GE(tr.size(), 4u);
       EXPECT_EQ(tr[1], 2);  // L1 blocked by margin 0.25 -> held x1
+      if (tr[2] == 0 && rnow[2] > 0) {
+        saw_l2_drop = true;
+        EXPECT_EQ(masks[2][1], 1) << line;
+      }
       if (tr[3] == 4) {
         saw_l3_jump = true;
         EXPECT_DOUBLE_EQ(sm[3], 2.0);
       }
     }
   }
+  EXPECT_TRUE(saw_l2_drop);
   EXPECT_TRUE(saw_l3_jump);
 }
 

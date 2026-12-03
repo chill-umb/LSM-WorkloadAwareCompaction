@@ -1544,6 +1544,18 @@ bool Controller::TurnBoundary(const RLTreeSnapshot& snapshot,
   if (tc.target_rungs) {
     slow_x = UpdateSlowEma(t, tc.acting, &turn_slow_ema_);
     rung_masks = RungMasks(t, tc, kl, ml, turn_anchors_, base, decided);
+    // Project rung_masks onto the 4-action summary masks so logged masks agree
+    // with the directional action logged from PickTargetRung.
+    for (int i = 1; i < tc.acting && i < n_; ++i) {
+      const int rn = RungIndex(ml, turn_anchors_[i].a);
+      bool can_down = false, can_up = false;
+      for (int r = 0; r < static_cast<int>(rung_masks[i].size()); ++r) {
+        if (!rung_masks[i][r]) continue;
+        if (r < rn) can_down = true;
+        if (r > rn) can_up = true;
+      }
+      masks[i] = TurnMask{true, can_down, false, can_up};
+    }
   }
   std::vector<double> anchors(n_, 0.0);
   for (int i = 0; i < n_; ++i) anchors[i] = turn_anchors_[i].a;
