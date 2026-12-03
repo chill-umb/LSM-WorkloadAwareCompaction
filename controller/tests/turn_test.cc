@@ -1549,5 +1549,318 @@ TEST(TurnHeads, TheAgreementRuleHoldsAMoveFewHeadsPrefer) {
   EXPECT_EQ(share, (std::vector<double>{-1, -1, -1}));
 }
 
+// --- Stage 1: clean deep masks & deep compact_step --------------------------
+
+TEST(TurnDeepCleanMasks, MasksOutTopExpandBottomCompactDropBlockedAndDefer) {
+  TurnConfig c = Cfg();
+  c.decay = false;
+  c.deep_clean_masks = true;
+  const Ladders l = MakeLadders(c);
+  TurnTree t = Tree();
+
+  // At native (idx=2): L0 unchanged vs off; deep defer OFF, compact & expand ON.
+  TurnConfig c_off = c;
+  c_off.deep_clean_masks = false;
+  std::vector<AnchorState> an = Native(t.num_levels);
+  const TurnSettings base = AnchorSettings(t, c, l.k, l.m, an);
+  const auto m_on = Masks(t, c, l.k, l.m, an, base);
+  const auto m_off = Masks(t, c_off, l.k, l.m, an, base);
+  EXPECT_EQ(m_on[0], m_off[0]);  // L0 100% untouched
+  for (int i = 1; i < t.last; ++i) {
+    EXPECT_TRUE(m_on[i][static_cast<int>(Action::kHold)]);
+    EXPECT_TRUE(m_on[i][static_cast<int>(Action::kCompact)]);
+    EXPECT_FALSE(m_on[i][static_cast<int>(Action::kDefer)]);
+    EXPECT_TRUE(m_on[i][static_cast<int>(Action::kExpand)]);
+  }
+
+  // Top rung (idx=4, m=2): expand OFF when decay==false, ON when decay==true.
+  an[2].a = l.m.logs.back();
+  const auto m_top = Masks(t, c, l.k, l.m, an, AnchorSettings(t, c, l.k, l.m, an));
+  EXPECT_FALSE(m_top[2][static_cast<int>(Action::kExpand)]);
+  EXPECT_TRUE(m_top[2][static_cast<int>(Action::kCompact)]);
+  TurnConfig c_decay = c;
+  c_decay.decay = true;
+  const auto m_top_decay =
+      Masks(t, c_decay, l.k, l.m, an, AnchorSettings(t, c_decay, l.k, l.m, an));
+  EXPECT_TRUE(m_top_decay[2][static_cast<int>(Action::kExpand)]);
+
+  // Bottom rung (idx=0, m=0.5): compact OFF.
+  an[2].a = l.m.logs.front();
+  const auto m_bot = Masks(t, c, l.k, l.m, an, AnchorSettings(t, c, l.k, l.m, an));
+  EXPECT_FALSE(m_bot[2][static_cast<int>(Action::kCompact)]);
+  EXPECT_TRUE(m_bot[2][static_cast<int>(Action::kExpand)]);
+
+  // DropBlocked (glide still active, L0 near slowdown, or owed work high): compact OFF.
+  an = Native(t.num_levels);
+  an[2].glide_m = 1.2;
+  const auto m_glide = Masks(t, c, l.k, l.m, an, base);
+  EXPECT_FALSE(m_glide[2][static_cast<int>(Action::kCompact)]);
+
+  an = Native(t.num_levels);
+  TurnTree t_slow = t;
+  t_slow.n0_all = t_slow.K_slow - c.guard_l0_flushes;
+  const auto m_slow = Masks(t_slow, c, l.k, l.m, an, base);
+  EXPECT_FALSE(m_slow[2][static_cast<int>(Action::kCompact)]);
+
+  TurnTree t_empty = t;
+  t_empty.B[2] = 0;
+  t_empty.B_all[2] = 0;
+  const auto m_empty = Masks(t_empty, c, l.k, l.m, an, base);
+  EXPECT_TRUE(m_empty[2][static_cast<int>(Action::kCompact)]);
+}
+
+TEST(TurnDeepCleanMasks, DeepCompactStepsAnchorWithGlideAndNoOverride) {
+  TurnConfig c = Cfg();
+  c.decay = false;
+  c.deep_clean_masks = true;
+  const Ladders l = MakeLadders(c);
+  const TurnTree t = Tree();
+
+  std::vector<AnchorState> an = Native(t.num_levels);
+  std::vector<Action> acts = Holds(t.num_levels);
+  acts[2] = Action::kCompact;
+  std::vector<TurnNote> notes;
+  const TurnSettings sent = Encode(t, c, l.k, l.m, acts, &an, &notes);
+  EXPECT_TRUE(Admissible(t, sent));
+  EXPECT_TRUE(notes[2].moved);
+  EXPECT_FALSE(notes[2].overridden);
+  EXPECT_FALSE(notes[2].guard_blocked);
+  EXPECT_EQ(RungIndex(l.m, an[2].a), 1);  // stepped down 1 rung (1.0 -> 0.707)
+  // Smooth glide from fill (700/768) toward 0.707, NOT CompactTarget override.
+  EXPECT_GT(sent.m[2], l.m.rungs[1]);
+  EXPECT_LT(sent.m[2], 1.0);
+
+  // Off: old behavior still fires 1-turn override.
+  TurnConfig c_off = c;
+  c_off.deep_clean_masks = false;
+  std::vector<AnchorState> an_off = Native(t.num_levels);
+  std::vector<TurnNote> notes_off;
+  Encode(t, c_off, l.k, l.m, acts, &an_off, &notes_off);
+  EXPECT_TRUE(notes_off[2].overridden);
+}
+
+// --- Stage 2: direct target-rung mode & RLTW0003 ----------------------------
+
+TEST(TurnTargetRungs, SlowEmaUpdatesAndBiasCorrection) {
+  TurnTree t = Tree();
+  std::vector<SlowEmaState> st;
+  const auto sx1 = UpdateSlowEma(t, 4, &st);
+  ASSERT_EQ(sx1.size(), 4u);
+  // L0 is always zeros.
+  for (int f = 0; f < kNumSlowFeatures; ++f) EXPECT_DOUBLE_EQ(sx1[0][f], 0.0);
+  // First turn: bias-corrected EMA equals raw values exactly.
+  EXPECT_DOUBLE_EQ(sx1[1][0], t.put_share);
+  EXPECT_DOUBLE_EQ(sx1[1][1], t.scan_share);
+  EXPECT_DOUBLE_EQ(sx1[1][2], t.B[1] / t.C[1]);
+  EXPECT_DOUBLE_EQ(sx1[1][3], static_cast<double>(t.n0_all) / t.K_cfg);
+  EXPECT_DOUBLE_EQ(sx1[1][4], t.B[2] / t.C[2]);
+  EXPECT_DOUBLE_EQ(sx1[2][3], t.B[1] / t.C[1]);
+  EXPECT_DOUBLE_EQ(sx1[2][4], t.B[3] / t.C[3]);
+
+  // Second turn with changed put_share: exact lam16 weighting.
+  TurnTree t2 = t;
+  t2.put_share = 0.9;
+  t2.scan_share = NAN;  // non-finite guarded to 0
+  const auto sx2 = UpdateSlowEma(t2, 4, &st);
+  const double lam = std::pow(0.5, 1.0 / 16.0);
+  EXPECT_NEAR(sx2[1][0], (lam * 0.3 + 0.9) / (lam + 1.0), 1e-12);
+  EXPECT_NEAR(sx2[1][1], (lam * 0.1 + 0.0) / (lam + 1.0), 1e-12);
+}
+
+TEST(TurnTargetRungs, RungMasksEnforceClockSafetyOrderAndDropBlocked) {
+  TurnConfig c = Cfg();
+  c.decay = false;
+  c.arch = 1;
+  c.acting = 4;
+  c.target_rungs = true;
+  c.periods = {1, 4, 4, 4};
+  const Ladders l = MakeLadders(c);
+  TurnTree t = Tree();
+  std::vector<AnchorState> an = Native(t.num_levels);
+  const TurnSettings base = AnchorSettings(t, c, l.k, l.m, an);
+
+  // Non-deciding turn for L2 -> only current rung (idx=2) allowed.
+  const std::vector<bool> dec = {true, true, false, true, false, false};
+  const auto rm = RungMasks(t, c, l.k, l.m, an, base, dec);
+  ASSERT_EQ(rm.size(), 4u);
+  EXPECT_TRUE(rm[0].empty());
+  EXPECT_EQ(rm[1], (std::vector<bool>{true, true, true, true, true}));
+  EXPECT_EQ(rm[2], (std::vector<bool>{false, false, true, false, false}));
+
+  // Active glide blocks all downward rungs r < r_now while keeping r >= r_now.
+  an[1].glide_m = 1.2;
+  const auto rm_glide = RungMasks(t, c, l.k, l.m, an, base, dec);
+  EXPECT_EQ(rm_glide[1], (std::vector<bool>{false, false, true, true, true}));
+
+  // Pending above safety limit blocks rungs above native, keeps <= native.
+  an = Native(t.num_levels);
+  TurnTree t_safe = t;
+  t_safe.pending = c.safety_pending_bytes + 1.0;
+  const auto rm_safe = RungMasks(t_safe, c, l.k, l.m, an, base, dec);
+  EXPECT_EQ(rm_safe[1], (std::vector<bool>{true, true, true, false, false}));
+
+  // Guard owed work selectively blocks deep drop to 0.5x while allowing 0.71x.
+  TurnConfig c_owed = c;
+  c_owed.guard_owed_bytes = 5 * kGiB;
+  TurnTree t_big = t;
+  t_big.B[3] = 4500 * kMiB;
+  t_big.B_all[3] = 4500 * kMiB;
+  const auto rm_owed = RungMasks(t_big, c_owed, l.k, l.m, an, base, dec);
+  EXPECT_FALSE(rm_owed[3][0]);  // 0.5x owes too much
+  EXPECT_TRUE(rm_owed[3][2]);   // current always allowed
+  EXPECT_TRUE(rm_owed[3][4]);   // expanding allowed
+
+  // Order constraint at T = 2 with m[2] = 0.5 -> L1 cannot exceed 1.0.
+  TurnTree t2 = t;
+  t2.T = 2.0;
+  TurnSettings base2 = base;
+  base2.m[2] = 0.5;
+  const auto rm_t2 = RungMasks(t2, c, l.k, l.m, an, base2, dec);
+  EXPECT_EQ(rm_t2[1], (std::vector<bool>{true, true, true, false, false}));
+}
+
+TEST(TurnTargetRungs, PickTargetRungHysteresisAndTies) {
+  const std::vector<bool> all(5, true);
+  // All tied at 0 -> hold current rung.
+  EXPECT_EQ(PickTargetRung({0, 0, 0, 0, 0}, all, 2, 0.0), 2);
+  // Best valid rung wins when margin == 0; ties go to lowest index.
+  EXPECT_EQ(PickTargetRung({0.1, 0.5, 0.4, 0.7, 0.7}, all, 2, 0.0), 3);
+  // Margin prevents switch when gain <= margin, allows when gain > margin.
+  EXPECT_EQ(PickTargetRung({0.1, 0.5, 0.4, 0.7, 0.7}, all, 2, 0.30), 2);
+  EXPECT_EQ(PickTargetRung({0.1, 0.5, 0.4, 0.7, 0.7}, all, 2, 0.29), 3);
+  // Masked best rung is skipped.
+  EXPECT_EQ(PickTargetRung({0.1, 0.5, 0.4, 0.9, 0.7},
+                           {true, true, true, false, true}, 2, 0.1),
+            4);
+}
+
+TEST(TurnTargetRungs, EncodeJumpsDirectlyUpAndGlidesDownWithoutOverrides) {
+  TurnConfig c = Cfg();
+  c.decay = false;
+  c.arch = 1;
+  c.acting = 4;
+  c.target_rungs = true;
+  const Ladders l = MakeLadders(c);
+  const TurnTree t = Tree();
+
+  // 1-step jump x1 -> x2 on L3 (idx 2 -> 4).
+  std::vector<AnchorState> an = Native(t.num_levels);
+  std::vector<TurnNote> notes;
+  const TurnSettings up =
+      EncodeTargetRungs(t, c, l.k, l.m, Action::kHold, {-1, 2, 2, 4}, &an, &notes);
+  EXPECT_TRUE(Admissible(t, up));
+  EXPECT_DOUBLE_EQ(up.m[3], 2.0);
+  EXPECT_TRUE(notes[3].moved);
+  EXPECT_FALSE(notes[3].overridden);
+  EXPECT_FALSE(notes[3].guard_blocked);
+  EXPECT_DOUBLE_EQ(an[3].glide_m, 0.0);
+
+  // 2-step drop x2 -> x1 on L3 (idx 4 -> 2) glides smoothly without override.
+  TurnTree t_full = t;
+  t_full.B[3] = 8000 * kMiB;
+  t_full.B_all[3] = 8000 * kMiB;
+  t_full.m_applied[3] = 2.0;
+  const TurnSettings down =
+      EncodeTargetRungs(t_full, c, l.k, l.m, Action::kExpand, {-1, 2, 2, 2}, &an, &notes);
+  EXPECT_TRUE(Admissible(t_full, down));
+  EXPECT_TRUE(notes[0].moved);       // L0 expanded normally
+  EXPECT_EQ(down.K, 6);
+  EXPECT_TRUE(notes[3].moved);
+  EXPECT_FALSE(notes[3].overridden);
+  EXPECT_GT(down.m[3], 1.0);         // gliding down from ~1.74 toward 1.0
+  EXPECT_LT(down.m[3], 2.0);
+  EXPECT_GT(an[3].glide_m, 0.0);
+
+  // Second drop while glide_m > 0 is guard_blocked.
+  const TurnSettings blk =
+      EncodeTargetRungs(t_full, c, l.k, l.m, Action::kHold, {-1, 2, 2, 0}, &an, &notes);
+  EXPECT_TRUE(Admissible(t_full, blk));
+  EXPECT_TRUE(notes[3].guard_blocked);
+  EXPECT_FALSE(notes[3].moved);
+  EXPECT_EQ(RungIndex(l.m, an[3].a), 2);
+}
+
+TEST(TurnTargetRungs, Rltw0003RoundTripScoresAndRefusals) {
+  TurnNet net;
+  net.version = 3;
+  net.arch = 1;
+  net.acting = 3;
+  net.n_in = static_cast<uint32_t>(TurnFeatureNames(3).size());
+  net.clip = 5.0;
+  net.spread = 2.0;
+  net.mean.assign(net.n_in, 0.0);
+  net.scale.assign(net.n_in, 1.0);
+  net.heads = 1;
+  net.target_rungs = true;
+  net.n_rungs = 5;
+  TurnNet::Net l0;
+  for (uint32_t j = 0; j < net.n_in; ++j) l0.view.push_back(static_cast<int32_t>(j));
+  TurnNet::Layer lay;
+  lay.out = 4;
+  lay.in = net.n_in;
+  lay.w.assign(static_cast<size_t>(4) * net.n_in, 0.0);
+  lay.b = {1.0, 2.0, 3.0, 4.0};
+  l0.layers = {lay};
+  net.nets = {l0};
+  for (int lv = 1; lv < 3; ++lv) {
+    TurnNet::DeepRungModel dm;
+    dm.mean = {0.5, 0.1, 1.0, 1.0, 0.5};
+    dm.scale = {0.5, 0.2, 0.5, 0.5, 0.5};
+    dm.bias = {0.1 * lv, 0.2 * lv, 0.0, -0.1 * lv, 0.5 * lv};
+    dm.w.assign(5 * kNumSlowFeatures, 0.0);
+    dm.w[4 * kNumSlowFeatures + 0] = 2.0;  // rung 4 depends on put_share_ema
+    net.deep.push_back(dm);
+  }
+
+  const std::string raw = SerializeTurnNet(net);
+  ASSERT_GE(raw.size(), 8u);
+  EXPECT_EQ(raw.substr(0, 8), "RLTW0003");
+  const std::string path =
+      "/tmp/turn_rltw0003_test_" + std::to_string(::getpid()) + ".bin";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << raw;
+  }
+  uint64_t ver = 0;
+  std::string error;
+  EXPECT_EQ(PeekTurnVersion(path, &ver, &error, true), TurnLoad::kOk) << error;
+  EXPECT_EQ(ver, 3u);
+  EXPECT_EQ(PeekTurnVersion(path, &ver, &error, false), TurnLoad::kInvalid);
+
+  TurnNet loaded;
+  ASSERT_EQ(LoadTurnNet(path, 1, 3, &loaded, &error, 1, true, 5), TurnLoad::kOk)
+      << error;
+  EXPECT_TRUE(loaded.target_rungs);
+  EXPECT_EQ(loaded.n_rungs, 5u);
+  EXPECT_EQ(loaded.nets.size(), 1u);
+  EXPECT_EQ(loaded.deep.size(), 2u);
+  // Wrong rung count or RLTW0002 mode refused.
+  EXPECT_EQ(LoadTurnNet(path, 1, 3, &loaded, &error, 1, true, 4), TurnLoad::kInvalid);
+  EXPECT_EQ(LoadTurnNet(path, 1, 3, &loaded, &error, 1, false, 0), TurnLoad::kInvalid);
+
+  // Scoring check (including clipping and NaN -> 0).
+  const std::vector<std::array<double, kNumSlowFeatures>> sx = {
+      {0, 0, 0, 0, 0},
+      {1.0, NAN, 1.0, 1.0, 0.5},   // (1.0 - 0.5) / 0.5 = 1.0
+      {100.0, 0.1, 1.0, 1.0, 0.5}, // clipped to 5.0
+  };
+  const auto rs = TurnRungScores(&loaded, sx, 3, 5);
+  EXPECT_TRUE(rs[0].empty());
+  EXPECT_DOUBLE_EQ(rs[1][4], 0.5 + 2.0 * 1.0);
+  EXPECT_DOUBLE_EQ(rs[2][4], 1.0 + 2.0 * 5.0);
+  // Cold start (nullptr): all zeros.
+  const auto cold = TurnRungScores(nullptr, sx, 3, 5);
+  EXPECT_EQ(cold[1], std::vector<double>(5, 0.0));
+  // HeadedMasks masks deep levels when target_rungs is true.
+  TurnConfig cfg = Cfg();
+  cfg.target_rungs = true;
+  const std::vector<TurnMask> masks(3, TurnMask{true, true, false, true});
+  const auto hm = HeadedMasks(cfg, masks);
+  EXPECT_EQ(hm[0], masks[0]);
+  EXPECT_EQ(hm[1], (TurnMask{true, false, false, false}));
+  EXPECT_EQ(hm[2], (TurnMask{true, false, false, false}));
+  std::remove(path.c_str());
+}
+
 }  // namespace
 }  // namespace rlc

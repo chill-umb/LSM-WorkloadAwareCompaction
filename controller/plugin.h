@@ -348,6 +348,8 @@ class Controller {
   // before its first draw; L0 always 0) and its own stream for the draws.
   std::vector<int> turn_head_;
   std::vector<std::mt19937_64> turn_head_rngs_;
+  // Direct target-rung mode (turn_target_rungs 1): per-level 16-turn slow EMA.
+  std::vector<SlowEmaState> turn_slow_ema_;
   TurnNet turn_net_;
   bool turn_have_net_ = false;
   bool turn_weights_checked_ = false;

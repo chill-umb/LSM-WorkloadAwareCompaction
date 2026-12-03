@@ -615,6 +615,135 @@ class CheckTurnRunTest(unittest.TestCase):
         self.assertEqual(self.run_check(stray, reads=0)["failed_checks"], ["level_reads"])
         self.assertEqual(self.run_check(stray)["failed_checks"], ["level_reads"])
 
+    def test_deep_clean_masks_and_target_rungs_rltw0003_checks(self):
+        # 1. deep_clean_masks check
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_arm(root)
+            cfg = json.loads((root / "plugin_config.json").read_text())
+            cfg.update(turn_deep_clean_masks=1, turn_decay=0)
+            (root / "plugin_config.json").write_text(json.dumps(cfg))
+            decs = [json.loads(line) for line in (root / "decisions.jsonl").read_text().splitlines()]
+            for r in decs:
+                if r["type"] == "turn":
+                    r["masks"] = [[1, 1, 1, 1]] + [[1, 1, 0, 1]] * (ACTING - 1)
+                    r["action"] = ["hold", "compact", "expand", "hold", "hold"]
+                    r["overridden"] = [0] * ACTING
+                    r["moved"] = [0, 1, 1, 0, 0]
+                    r["guard_blocked"] = [0] * ACTING
+                    r["greedy"] = check37.greedy(r["scores"], r["masks"])
+            (root / "decisions.jsonl").write_text("\n".join(json.dumps(r) for r in decs) + "\n")
+            rep = check37.check(root, {"price_per_core_second": 1e-6, "c_w": 1e-12}, None, 2)
+            self.assertEqual(rep["verdict"], "passed", rep)
+            self.assertIn("deep_clean_masks", rep["checks"])
+            # Tamper: deep compact override triggers failure
+            decs_bad = json.loads(json.dumps(decs))
+            next(r for r in decs_bad if r["type"] == "turn")["overridden"][1] = 1
+            (root / "decisions.jsonl").write_text("\n".join(json.dumps(r) for r in decs_bad) + "\n")
+            rep_bad = check37.check(root, {"price_per_core_second": 1e-6, "c_w": 1e-12}, None, 2)
+            self.assertIn("deep_clean_masks", rep_bad["failed_checks"])
+
+        # 2. target_rungs + RLTW0003 ARCH-6 parity check
+        def run_v3(tamper=None):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                acting, n_rungs, margin = 3, 5, 0.1
+                n_in = len(TW.feature_names(acting))
+                (root / "weights").mkdir(parents=True)
+                l0_view = TW.vdn_view(0, acting)
+                l0_net = TW.Net(l0_view, [([[0.0] * len(l0_view) for _ in range(4)], [0.0, 0.2, 0.0, 0.1])])
+                deep = [
+                    TW.DeepRungModel([0.5]*5, [1.0]*5, [0.0, 0.1, 0.0, 0.05, 0.5],
+                                     [[0.1 * (r + f) for f in range(5)] for r in range(n_rungs)]),
+                    TW.DeepRungModel([0.2]*5, [0.5]*5, [0.0, 0.0, 0.0, 0.2, 0.8],
+                                     [[0.05 * (r - f) for f in range(5)] for r in range(n_rungs)]),
+                ]
+                w1 = TW.TurnWeights(1, 1, acting, 5.0, [0.0]*n_in, [1.0]*n_in, [l0_net], 1.5, 1, deep)
+                w2 = TW.TurnWeights(2, 1, acting, 5.0, [0.0]*n_in, [1.0]*n_in, [l0_net], 1.5, 1, deep)
+                (root / "weights" / "turn.v1.bin").write_bytes(TW.encode(w1))
+                (root / "weights" / "turn.v2.bin").write_bytes(TW.encode(w2))
+                cfg = {"mode": "turn", "turn_arch": "vdn", "turn_acting": acting,
+                       "turn_target_rungs": 1, "turn_deep_switch_margin": margin,
+                       "turn_m_rungs": "0.5:0.71:1:1.41:2"}
+                (root / "plugin_config.json").write_text(json.dumps(cfg))
+                names = TW.feature_names(acting)
+                lines = [{"type": "start", "mode": "turn"},
+                         {"type": "turn_weights", "version": 1, "arch": "vdn"},
+                         {"type": "turn_weights", "version": 2, "arch": "vdn"}]
+                masks = [[1, 1, 0, 1], [1, 1, 0, 1], [1, 1, 0, 1]]
+                for t in range(4):
+                    v = 1 if t < 2 else 2
+                    w = w1 if v == 1 else w2
+                    x = [0.1 * ((i + t) % 5) for i in range(n_in)]
+                    sx = [[0.0]*5, [0.4, 0.1, 0.9, 0.8, 0.7], [0.3, 0.2, 1.0, 0.6, 0.5]]
+                    sc = TW.forward(w, x)
+                    rs = TW.rung_forward(w, sx)
+                    rm = [[], [1, 1, 1, 1, 1], [1, 1, 1, 1, 1]]
+                    rn = [-1, 2, 2]
+                    gr = [-1] + [TW.pick_target_rung(rs[i], [bool(m) for m in rm[i]], rn[i], margin)
+                                 for i in range(1, acting)]
+                    line = {"type": "turn", "t": t, "final": 0, "weights": v,
+                            "x": dict(zip(names, x)), "masks": masks, "scores": sc,
+                            "greedy": [check37.greedy([sc[0]], [masks[0]])[0], "hold", "hold"],
+                            "slow_x": sx, "rung_masks": rm, "rung_scores": rs,
+                            "rung_now": rn, "greedy_rung": gr, "target_rung": list(gr),
+                            "explored": -1, "explored_slow": [0, 0, 0], "overridden": [0, 0, 0]}
+                    if tamper:
+                        tamper(line)
+                    lines.append(line)
+                (root / "decisions.jsonl").write_text("\n".join(json.dumps(r) for r in lines) + "\n")
+                (root / "turn_trainer.jsonl").write_text(json.dumps({"type": "train", "t": 2, "loss": 0.1}) + "\n")
+                (root / "turn_trainer_summary.json").write_text(json.dumps({"weights_version": 2, "transitions": 4}))
+                return check37.check(root, {"price_per_core_second": 1e-6, "c_w": 1e-12}, None, 2)
+
+        ok = run_v3()
+        self.assertEqual(ok["verdict"], "passed", ok)
+        self.assertEqual(ok["checks"]["arch6"]["judged"], 4)
+        self.assertTrue(ok["checks"]["target_rungs"]["passed"])
+        # Tamper rung_scores -> ARCH-6 fails
+        def bad_rs(line):
+            if line["t"] == 2:
+                line["rung_scores"][1][4] += 0.5
+        self.assertIn("arch6", run_v3(bad_rs)["failed_checks"])
+        # Tamper greedy_rung -> ARCH-6 fails
+        def bad_gr(line):
+            if line["t"] == 2:
+                line["greedy_rung"][1] = 0
+                line["target_rung"][1] = 0
+        self.assertIn("arch6", run_v3(bad_gr)["failed_checks"])
+        # Deep random try -> target_rungs fails
+        def bad_try(line):
+            if line["t"] == 1:
+                line["explored_slow"][1] = 1
+        self.assertIn("target_rungs", run_v3(bad_try)["failed_checks"])
+        # Short scores[0] -> arch6 fails cleanly
+        def short_l0(line):
+            if line["t"] == 1:
+                line["scores"][0] = line["scores"][0][:2]
+        self.assertIn("arch6", run_v3(short_l0)["failed_checks"])
+        # Bool or out-of-range rung_now / target_rung -> target_rungs fails
+        def bool_pick(line):
+            if line["t"] == 1:
+                line["target_rung"][1] = True
+                line["greedy_rung"][1] = True
+        self.assertIn("target_rungs", run_v3(bool_pick)["failed_checks"])
+        def bad_rnow(line):
+            if line["t"] == 1:
+                line["rung_now"][1] = 99
+        self.assertIn("target_rungs", run_v3(bad_rnow)["failed_checks"])
+        # Archived RLTW0002 weights when turn_target_rungs=1 -> arch6 format mismatch fails
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_arm(root)
+            cfg = json.loads((root / "plugin_config.json").read_text())
+            cfg["turn_target_rungs"] = 1
+            cfg["turn_m_rungs"] = "0.5:0.71:1:1.41:2"
+            (root / "plugin_config.json").write_text(json.dumps(cfg))
+            rep_fmt = check37.check(root, {"price_per_core_second": 1e-6, "c_w": 1e-12}, None, 2)
+            self.assertIn("arch6", rep_fmt["failed_checks"])
+            self.assertIn("mismatches turn_target_rungs",
+                          " ".join(rep_fmt["checks"]["arch6"]["problems"]))
+
 
 if __name__ == "__main__":
     unittest.main()

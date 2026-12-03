@@ -101,7 +101,8 @@ TURN_OPTIONAL_KEYS = ("turn_periods", "turn_slow_explore_decisions")
 # each move's difference from hold, in the plugin and the trainer alike, so a
 # move never stepped scores hold's value; only the VDN arm (turn_vdn).
 TURN_OPTIONAL_FLAGS = ("turn_compact_step", "turn_guard_added", "turn_l0_explore_own",
-                       "turn_deep_explore_trained", "turn_hold_ref")
+                       "turn_deep_explore_trained", "turn_hold_ref",
+                       "turn_deep_clean_masks")
 # Bootstrapped heads for the deep levels (controller/config.h turn_heads,
 # turn_head_turns, turn_head_agree; docs/BOOTSTRAPPED_HEADS.md): optional,
 # copied from the turn settings' "plugin" part when it has them. turn_heads is
@@ -110,6 +111,11 @@ TURN_OPTIONAL_FLAGS = ("turn_compact_step", "turn_guard_added", "turn_l0_explore
 # and turn_head_turns (a whole number >= 1); turn_head_agree (a share in
 # [0, 1]) is optional then. The trainer's head_prior_scale goes with it.
 TURN_HEAD_KEYS = ("turn_heads", "turn_head_turns", "turn_head_agree")
+# Direct target-rung action space for deep levels (controller/config.h
+# turn_target_rungs, turn_deep_switch_margin): optional, copied from the turn
+# settings' "plugin" part when present. Needs turn_vdn, turn_acting >= 2,
+# turn_periods, decay 0, turn_heads 1.
+TURN_TARGET_RUNG_KEYS = ("turn_target_rungs", "turn_deep_switch_margin")
 
 
 def head_keys(learner: dict, config: dict, clock: list) -> None:
@@ -142,6 +148,35 @@ def head_keys(learner: dict, config: dict, clock: list) -> None:
         if isinstance(agree, bool) or not isinstance(agree, (int, float)) or not 0 <= agree <= 1:
             raise ValueError(f"turn_head_agree is a share in [0, 1], got {agree!r}")
         config["turn_head_agree"] = agree
+
+
+def target_rung_keys(learner: dict, config: dict, clock: list, decay: int | None) -> None:
+    """The direct target-rung keys of the turn settings' "plugin" part into
+    `config`, checked (ValueError)."""
+    tr, margin = (learner.get(k) for k in TURN_TARGET_RUNG_KEYS)
+    if tr is None:
+        if margin is not None:
+            raise ValueError("turn_deep_switch_margin needs turn_target_rungs 1")
+        return
+    if isinstance(tr, bool) or tr not in (0, 1):
+        raise ValueError(f"the turn settings' turn_target_rungs must be 0 or 1, got {tr!r}")
+    config["turn_target_rungs"] = int(tr)
+    if tr == 0:
+        if margin is not None:
+            raise ValueError("turn_deep_switch_margin needs turn_target_rungs 1")
+        return
+    if config["turn_arch"] != "vdn" or config.get("turn_acting") in (None, 1) or int(config["turn_acting"]) < 2:
+        raise ValueError("turn_target_rungs 1 needs the turn_vdn arm and turn_acting >= 2")
+    if not clock:
+        raise ValueError("turn_target_rungs 1 needs the level clock (turn_periods)")
+    if decay != 0:
+        raise ValueError("turn_target_rungs 1 needs decay 0")
+    if config.get("turn_heads", 1) != 1:
+        raise ValueError("turn_target_rungs 1 needs turn_heads 1")
+    if margin is not None:
+        if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(margin) or margin < 0:
+            raise ValueError(f"turn_deep_switch_margin must be a finite number >= 0, got {margin!r}")
+        config["turn_deep_switch_margin"] = float(margin)
 # The device prices controller/config.cc reads, c_open among them since
 # PREREGISTRATION D-21 (resolving D-20 §2g): measured by stage 18, never a
 # default; only the preflight's smoke runs fill a missing one.
@@ -380,6 +415,7 @@ def compose(arm: str, objective_mode: str, family: str, *, bounds: dict,
             raise ValueError("turn_hold_ref 1 (moves scored against hold) needs the "
                              "turn_vdn arm: only its outputs are per-level values")
         head_keys(learner or {}, config, clock)
+        target_rung_keys(learner or {}, config, clock, decay)
         if clock and decay != 0:
             raise ValueError("turn_periods (the level clock) needs decay 0: "
                              "a held level keeps its setting")

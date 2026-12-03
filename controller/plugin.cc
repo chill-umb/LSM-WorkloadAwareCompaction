@@ -221,6 +221,47 @@ std::string JsonBools(const std::vector<bool>& values) {
   return out + "]";
 }
 
+std::string JsonSlowX(
+    const std::vector<std::array<double, kNumSlowFeatures>>& sx) {
+  std::string out = "[";
+  for (size_t i = 0; i < sx.size(); ++i) {
+    out += i ? ",[" : "[";
+    for (int f = 0; f < kNumSlowFeatures; ++f) {
+      out += (f ? "," : "") + JsonNumber(sx[i][f]);
+    }
+    out += "]";
+  }
+  return out + "]";
+}
+
+std::string JsonRungMasks(const std::vector<std::vector<bool>>& rm) {
+  std::string out = "[";
+  for (size_t i = 0; i < rm.size(); ++i) {
+    out += (i ? "," : "") + JsonBools(rm[i]);
+  }
+  return out + "]";
+}
+
+std::string JsonRungScores(const std::vector<std::vector<double>>& rs) {
+  std::string out = "[";
+  for (size_t i = 0; i < rs.size(); ++i) {
+    out += i ? ",[" : "[";
+    for (size_t r = 0; r < rs[i].size(); ++r) {
+      out += (r ? "," : "") + JsonNumber(rs[i][r]);
+    }
+    out += "]";
+  }
+  return out + "]";
+}
+
+std::string JsonInts(const std::vector<int>& values) {
+  std::string out = "[";
+  for (size_t i = 0; i < values.size(); ++i) {
+    out += (i ? "," : "") + std::to_string(values[i]);
+  }
+  return out + "]";
+}
+
 double At(const std::vector<double>& v, int i) {
   return i >= 0 && i < static_cast<int>(v.size()) ? v[i] : 0.0;
 }
@@ -439,6 +480,13 @@ Controller::Controller(RLControllerHost* host, const std::string& config_path,
       start.Num("heads", t.heads)
           .Num("head_turns", t.head_turns)
           .Num("head_agree", t.head_agree);
+    }
+    if (t.deep_clean_masks) {
+      start.Num("deep_clean_masks", 1);
+    }
+    if (t.target_rungs) {
+      start.Num("target_rungs", 1)
+          .Num("deep_switch_margin", t.deep_switch_margin);
     }
     decisions_.Write(start.str());
   }
@@ -1491,6 +1539,12 @@ bool Controller::TurnBoundary(const RLTreeSnapshot& snapshot,
   // it. No periods: nothing changes.
   const bool clocked = !tc.periods.empty();
   const std::vector<bool> decided = ClockMasks(tc, closed, &masks);
+  std::vector<std::array<double, kNumSlowFeatures>> slow_x;
+  std::vector<std::vector<bool>> rung_masks;
+  if (tc.target_rungs) {
+    slow_x = UpdateSlowEma(t, tc.acting, &turn_slow_ema_);
+    rung_masks = RungMasks(t, tc, kl, ml, turn_anchors_, base, decided);
+  }
   std::vector<double> anchors(n_, 0.0);
   for (int i = 0; i < n_; ++i) anchors[i] = turn_anchors_[i].a;
 
@@ -1524,6 +1578,10 @@ bool Controller::TurnBoundary(const RLTreeSnapshot& snapshot,
   if (tc.l0_bill) line.Raw("l0_read", l0_read);
   if (cfg_.level_reads) line.Raw("level_reads", level_reads);
   if (clocked) line.Raw("decided", JsonBools(decided));
+  if (tc.target_rungs) {
+    line.Raw("slow_x", JsonSlowX(slow_x))
+        .Raw("rung_masks", JsonRungMasks(rung_masks));
+  }
   if (final) {
     decisions_.Write(line.Num("applied_k", k0_applied_)
                          .Nums("applied_m", m_applied_)
@@ -1567,7 +1625,7 @@ bool Controller::TurnBoundary(const RLTreeSnapshot& snapshot,
                         k.up, k.down);
     for (int a = 0; a < kNumActions; ++a) acted[0][a] -= prior[a] / spread;
   }
-  const std::vector<Action> greedy = Greedy(acted, masks);
+  std::vector<Action> greedy = Greedy(acted, masks);
   std::vector<Action> actions = greedy;
   // The agreement rule (turn_head_agree): a deep move most heads do not
   // prefer over hold is held. Its shares are logged with the rule off too.
@@ -1580,8 +1638,8 @@ bool Controller::TurnBoundary(const RLTreeSnapshot& snapshot,
   // explores by itself at its own decision turns (ExploreSlow). With
   // turn_l0_explore_own L0 has its own coin on rng_ and the deeper fast
   // levels share one draw on the second stream ("explored" is then that
-  // draw's level, never 0; "explored_l0" is L0's coin). With heads only L0
-  // takes random tries (HeadedMasks); the deep levels' heads explore.
+  // draw's level, never 0; "explored_l0" is L0's coin). With heads or
+  // turn_target_rungs only L0 takes random tries (HeadedMasks).
   const std::vector<TurnMask> fast =
       HeadedMasks(tc, clocked ? FastMasks(tc, masks) : masks);
   bool explored_l0 = false;
@@ -1592,7 +1650,7 @@ bool Controller::TurnBoundary(const RLTreeSnapshot& snapshot,
           : Explore(eps, fast, &actions, &rng_);
   if (tc.l0_explore_own) line.Uint("explored_l0", explored_l0 ? 1 : 0);
   std::vector<bool> explored_slow;
-  if (clocked && tc.heads > 1) {
+  if (clocked && (tc.heads > 1 || tc.target_rungs)) {
     explored_slow.assign(masks.size(), false);
   } else if (clocked) {
     explored_slow =
@@ -1623,11 +1681,41 @@ bool Controller::TurnBoundary(const RLTreeSnapshot& snapshot,
         .Nums("agree", agree)
         .Raw("agree_blocked", JsonBools(agree_blocked));
   }
+  std::vector<int> target_rung;
+  if (tc.target_rungs) {
+    const int n_rungs = static_cast<int>(ml.rungs.size());
+    const std::vector<std::vector<double>> rung_scores =
+        TurnRungScores(net_now, slow_x, tc.acting, n_rungs);
+    std::vector<int> rung_now(tc.acting, -1);
+    std::vector<int> greedy_rung(tc.acting, -1);
+    target_rung.assign(tc.acting, -1);
+    for (int i = 1; i < tc.acting && i < n_; ++i) {
+      const int rn = RungIndex(ml, turn_anchors_[i].a);
+      rung_now[i] = rn;
+      const int pick = PickTargetRung(rung_scores[i], rung_masks[i], rn,
+                                      tc.deep_switch_margin);
+      greedy_rung[i] = pick;
+      target_rung[i] = pick;
+      const Action dir = pick > rn ? Action::kExpand
+                         : pick < rn ? Action::kCompact
+                                     : Action::kHold;
+      greedy[i] = dir;
+      actions[i] = dir;
+    }
+    line.Raw("rung_scores", JsonRungScores(rung_scores))
+        .Raw("rung_now", JsonInts(rung_now))
+        .Raw("greedy_rung", JsonInts(greedy_rung))
+        .Raw("target_rung", JsonInts(target_rung));
+  }
 
   // 5. Encode, the defers' top-up state, and one Apply if the vector changed.
   std::vector<TurnNote> notes;
   const TurnSettings sent =
-      Encode(t, tc, kl, ml, actions, &turn_anchors_, &notes);
+      tc.target_rungs
+          ? EncodeTargetRungs(t, tc, kl, ml,
+                              actions.empty() ? Action::kHold : actions[0],
+                              target_rung, &turn_anchors_, &notes)
+          : Encode(t, tc, kl, ml, actions, &turn_anchors_, &notes);
   std::vector<bool> renewed(n_), moved(n_), blocked(n_), overridden(n_);
   for (int i = 0; i < n_; ++i) {
     renewed[i] = notes[i].renewed;
@@ -1762,7 +1850,10 @@ void Controller::TurnWeights(uint64_t op, uint64_t now) {
   turn_weights_check_us_ = now;
   uint64_t version = 0;
   std::string error;
-  TurnLoad status = PeekTurnVersion(cfg_.weights_path, &version, &error);
+  const bool target_rungs = cfg_.turn.target_rungs;
+  const int n_rungs = static_cast<int>(turn_m_ladder_.rungs.size());
+  TurnLoad status =
+      PeekTurnVersion(cfg_.weights_path, &version, &error, target_rungs);
   if (status == TurnLoad::kMissing) {
     if (first && cfg_.weights_required) {
       EnterFallback("weights required but missing: " + error);
@@ -1782,7 +1873,7 @@ void Controller::TurnWeights(uint64_t op, uint64_t now) {
   if (turn_have_net_ && version <= turn_net_.version) return;
   TurnNet net;
   status = LoadTurnNet(cfg_.weights_path, cfg_.turn.arch, cfg_.turn.acting,
-                       &net, &error, cfg_.turn.heads);
+                       &net, &error, cfg_.turn.heads, target_rungs, n_rungs);
   if (status == TurnLoad::kMissing) return;  // replaced between the reads
   if (status != TurnLoad::kOk) {
     EnterFallback(error);
@@ -1790,13 +1881,14 @@ void Controller::TurnWeights(uint64_t op, uint64_t now) {
   }
   turn_net_ = std::move(net);
   turn_have_net_ = true;
-  decisions_.Write(JsonLine("turn_weights")
-                       .Uint("op", op)
-                       .Uint("t_us", now)
-                       .Uint("version", turn_net_.version)
-                       .Str("arch", turn_net_.arch == 1 ? "vdn" : "factored")
-                       .Uint("nets", turn_net_.nets.size())
-                       .str());
+  JsonLine wline("turn_weights");
+  wline.Uint("op", op)
+      .Uint("t_us", now)
+      .Uint("version", turn_net_.version)
+      .Str("arch", turn_net_.arch == 1 ? "vdn" : "factored")
+      .Uint("nets", turn_net_.nets.size());
+  if (turn_net_.target_rungs) wline.Uint("rungs", turn_net_.n_rungs);
+  decisions_.Write(wline.str());
 }
 
 NeighbourView Controller::Neighbour(const View& v, int level,

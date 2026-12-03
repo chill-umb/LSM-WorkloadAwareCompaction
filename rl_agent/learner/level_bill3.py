@@ -135,6 +135,7 @@ for _tau in range(ST_HOLD):
     ST_B.append(ST_B[-1] + 1.0 - math.exp(-_tau / ST_TAU0))
 A4_FORMS = ("copies", "st", "none", "model")
 OWED_FORMS = ("decided", "capped")
+M_SCOPES = ("all", "local")
 H_TURNS = 8                       # h_i: mean of the last 8 turns
 G_TURNS = 64                      # G: rise over the last 64 turns
 MIN_BYTES = LB2.MIN_BYTES
@@ -263,17 +264,26 @@ class LevelBill3:
 
     def __init__(self, j: int, Y_turns: float = Y, out_floor: bool = False, a4_form: str = "copies",
                  owed: str = "decided", a3: bool = False, st_trap: float | None = None,
-                 probe_price: float | None = None):
+                 probe_price: float | None = None, m_scope: str = "all",
+                 l1_m0_baseline_turns: int | None = None):
         if isinstance(j, bool) or not isinstance(j, int) or j < 1:
             raise ValueError(f"Bill3r is for a level j >= 1, not {j!r}")
         if a4_form not in A4_FORMS:
             raise ValueError(f"the read account's form is one of {A4_FORMS}, not {a4_form!r}")
         if owed not in OWED_FORMS:
             raise ValueError(f"the owed bytes' form is one of {OWED_FORMS}, not {owed!r}")
+        if m_scope not in M_SCOPES:
+            raise ValueError(f"m_scope is one of {M_SCOPES}, not {m_scope!r}")
+        if l1_m0_baseline_turns is not None and (type(l1_m0_baseline_turns) is not int or l1_m0_baseline_turns < 1):
+            raise ValueError(f"l1_m0_baseline_turns is an integer >= 1, not {l1_m0_baseline_turns!r}")
         if st_trap is not None and (a4_form != "st" or not math.isfinite(st_trap) or st_trap < 0):
             raise ValueError(f"st_trap is the steal / trap form's trap weight, a number >= 0, not {st_trap!r}")
         if probe_price is not None and (a4_form != "st" or not math.isfinite(probe_price) or probe_price < 0):
             raise ValueError(f"probe_price is the steal / trap form's probe account's price, >= 0, not {probe_price!r}")
+        self.m_scope = m_scope
+        self.l1_m0_baseline_turns = l1_m0_baseline_turns
+        self.m0_base = 0.0
+        self.m0_turns = 0
         self.probe_price = None if probe_price is None else float(probe_price)
         self.a5_moves = []             # probe account: [rate, age] of the open moves
         self.A5 = 0.0
@@ -494,7 +504,19 @@ class LevelBill3:
             self.A5 = A5
         # ---- R, M, the bill
         Rs = sum(_get(reads, i) for i in range(1 if j == 1 else j - 1, len(reads)))
-        M = sum(_get(paid, i) for i in range(j - 1, len(paid)))
+        if self.m_scope == "local":
+            lo = 0 if j == 1 else j - 1
+            hi = min(3 if j == 1 else j + 2, len(paid))
+            M = sum(_get(paid, i) for i in range(lo, hi))
+        else:
+            M = sum(_get(paid, i) for i in range(j - 1, len(paid)))
+        m0_base = None
+        if j == 1 and self.l1_m0_baseline_turns is not None:
+            m0_base = self.m0_base
+            M -= m0_base
+            p0 = _get(paid, 0)
+            self.m0_turns += 1
+            self.m0_base += (p0 - self.m0_base) / min(self.m0_turns, self.l1_m0_baseline_turns)
         A1 = sum(self.bal)
         bill = Rs + M + sum(dA1) + dA2 + dA4 + dA3 + dA5
         parts = {"R": Rs, "M": M, "dA1": sum(dA1), "dA1_levels": dA1, "dA2": dA2, "dA4": dA4,
@@ -515,6 +537,10 @@ class LevelBill3:
             parts["den"] = den
         if self.owed != "decided":
             parts["owed"] = self.owed
+        if self.m_scope != "all":
+            parts["m_scope"] = self.m_scope
+        if m0_base is not None:
+            parts["m0_base"] = m0_base
         if self.probe_price is not None:
             parts.update({"dA5": dA5, "A5": self.A5, "a5_rate": rate5, "a5_open": len(self.a5_moves)})
         if self.a3:
@@ -538,7 +564,8 @@ class Bill3Run:
 
     def __init__(self, levels, Y_turns: float = Y, half_life: float = HALF_LIFE, out_floor: bool = False,
                  a4_form: str = "copies", owed: str = "decided", a3: bool = False, st_trap: float | None = None,
-                 probe_price: float | None = None):
+                 probe_price: float | None = None, m_scope: str = "all",
+                 l1_m0_baseline_turns: int | None = None):
         self.Y = float(Y_turns)
         self.half_life = half_life
         self.out_floor = bool(out_floor)
@@ -547,7 +574,10 @@ class Bill3Run:
         self.a3 = bool(a3)
         self.st_trap = st_trap
         self.probe_price = probe_price
-        self.bills = {int(j): LevelBill3(int(j), Y_turns, out_floor, a4_form, owed, a3, st_trap, probe_price)
+        self.m_scope = m_scope
+        self.l1_m0_baseline_turns = l1_m0_baseline_turns
+        self.bills = {int(j): LevelBill3(int(j), Y_turns, out_floor, a4_form, owed, a3, st_trap, probe_price,
+                                         m_scope=m_scope, l1_m0_baseline_turns=l1_m0_baseline_turns)
                       for j in levels}
         self.Q = deque(maxlen=H_TURNS)
         self.S = deque(maxlen=H_TURNS)

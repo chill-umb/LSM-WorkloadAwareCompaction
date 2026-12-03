@@ -19,9 +19,13 @@ from dataclasses import dataclass, field
 from .weights import features_hash, fnv1a64
 
 MAGIC = b"RLTW0002"
+MAGIC_V3 = b"RLTW0003"
 ARCHS = {"factored": 0, "vdn": 1}
 ACTIONS = ("hold", "compact", "defer", "expand")
 N_ACTIONS = 4
+SLOW_FEATURES = ("put_share_ema", "scan_share_ema", "fill_own_ema",
+                 "fill_above_ema", "fill_below_ema")
+N_SLOW = len(SLOW_FEATURES)
 GLOBAL = ("put_share", "get_share", "scan_share", "pending_soft",
           "stall_share", "busy_share")
 L0_BLOCK = ("l0_files_k", "l0_anchor", "l0_slow", "l0_flushes_hat",
@@ -69,6 +73,15 @@ class Net:
 
 
 @dataclass
+class DeepRungModel:
+    """One deep level's linear target-rung scorer (RLTW0003, turn.h)."""
+    mean: list            # N_SLOW floats
+    scale: list           # N_SLOW positive floats
+    bias: list            # n_rungs floats
+    w: list               # [n_rungs][N_SLOW] floats
+
+
+@dataclass
 class TurnWeights:
     version: int
     arch: int             # 0 factored, 1 vdn
@@ -79,6 +92,7 @@ class TurnWeights:
     nets: list = field(default_factory=list)
     spread: float = 1.0   # the reward's frozen spread (J per reward unit)
     heads: int = 1        # nets per level from 1 on (VDN; turn_heads)
+    deep_rungs: list | None = None   # RLTW0003: acting - 1 DeepRungModel entries
 
     @property
     def names(self) -> list:
@@ -119,9 +133,21 @@ def encode(w: TurnWeights) -> bytes:
         raise ValueError("spread must be positive and finite")
     if type(w.heads) is not int or w.heads < 1 or (w.heads > 1 and (w.arch != 1 or w.acting < 2)):
         raise ValueError(f"heads is a whole number >= 1, above 1 only for vdn with acting >= 2, not {w.heads!r}")
-    n_nets = want_nets(w.arch, w.acting, w.heads)
-    if len(w.nets) != n_nets:
-        raise ValueError(f"arch {w.arch} needs {n_nets} nets, not {len(w.nets)}")
+    is_v3 = w.deep_rungs is not None
+    if is_v3:
+        if w.arch != 1 or w.acting < 2 or w.heads != 1:
+            raise ValueError("RLTW0003 (deep_rungs) needs vdn, acting >= 2, heads 1")
+        if len(w.nets) != 1:
+            raise ValueError(f"RLTW0003 needs 1 L0 net, not {len(w.nets)}")
+        if len(w.deep_rungs) != w.acting - 1:
+            raise ValueError(f"RLTW0003 needs {w.acting - 1} deep rung models, not {len(w.deep_rungs)}")
+        n_rungs = len(w.deep_rungs[0].bias)
+        if n_rungs < 1:
+            raise ValueError("RLTW0003 needs at least 1 rung")
+    else:
+        n_nets = want_nets(w.arch, w.acting, w.heads)
+        if len(w.nets) != n_nets:
+            raise ValueError(f"arch {w.arch} needs {n_nets} nets, not {len(w.nets)}")
     want_out = 1 + N_ACTIONS * w.acting if w.arch == 0 else N_ACTIONS
     out = [struct.pack("<III", w.arch, w.acting, n_in),
            struct.pack("<Q", features_hash(w.names)),
@@ -143,14 +169,29 @@ def encode(w: TurnWeights) -> bytes:
             width = len(rows)
         if width != want_out:
             raise ValueError(f"the last layer needs {want_out} outputs, not {width}")
+    if is_v3:
+        out.append(struct.pack("<IIQ", n_rungs, N_SLOW, features_hash(SLOW_FEATURES)))
+        for dm in w.deep_rungs:
+            if len(dm.mean) != N_SLOW or len(dm.scale) != N_SLOW:
+                raise ValueError(f"deep slow mean/scale need {N_SLOW} entries")
+            if not all(s > 0 and math.isfinite(s) for s in dm.scale):
+                raise ValueError("deep slow scale must be positive and finite")
+            if len(dm.bias) != n_rungs or len(dm.w) != n_rungs or any(len(r) != N_SLOW for r in dm.w):
+                raise ValueError("deep rung model shape")
+            out.append(_f64s(dm.mean))
+            out.append(_f64s(dm.scale))
+            out.append(_f64s(dm.bias))
+            out.append(_f64s(v for r in dm.w for v in r))
     payload = b"".join(out)
-    return (MAGIC + struct.pack("<QQQ", w.version, len(payload), fnv1a64(payload))
+    magic = MAGIC_V3 if is_v3 else MAGIC
+    return (magic + struct.pack("<QQQ", w.version, len(payload), fnv1a64(payload))
             + payload)
 
 
 def decode(data: bytes) -> TurnWeights:
-    if len(data) < 32 or data[:8] != MAGIC:
+    if len(data) < 32 or data[:8] not in (MAGIC, MAGIC_V3):
         raise ValueError("bad header")
+    is_v3 = data[:8] == MAGIC_V3
     version, length, checksum = struct.unpack_from("<QQQ", data, 8)
     payload = data[32:]
     if length != len(payload) or fnv1a64(payload) != checksum:
@@ -186,14 +227,31 @@ def decode(data: bytes) -> TurnWeights:
             rows = [list(flat[r * n_inp:(r + 1) * n_inp]) for r in range(n_out)]
             layers.append((rows, list(take(f"<{n_out}d"))))
         nets.append(Net(view, layers))
+    deep_rungs = None
+    if is_v3:
+        if arch != 1 or acting < 2 or n_nets != 1:
+            raise ValueError("RLTW0003 requires vdn, acting >= 2, 1 L0 net")
+        n_rungs, n_slow, slow_hash = take("<IIQ")
+        if n_rungs < 1 or n_slow != N_SLOW or slow_hash != features_hash(SLOW_FEATURES):
+            raise ValueError("RLTW0003 slow feature header mismatch")
+        deep_rungs = []
+        for _ in range(acting - 1):
+            d_mean = list(take(f"<{N_SLOW}d"))
+            d_scale = list(take(f"<{N_SLOW}d"))
+            if not all(s > 0 and math.isfinite(s) for s in d_scale):
+                raise ValueError("deep slow scale must be positive and finite")
+            d_bias = list(take(f"<{n_rungs}d"))
+            flat_w = take(f"<{n_rungs * N_SLOW}d")
+            d_w = [list(flat_w[r * N_SLOW:(r + 1) * N_SLOW]) for r in range(n_rungs)]
+            deep_rungs.append(DeepRungModel(d_mean, d_scale, d_bias, d_w))
     if pos != len(payload):
         raise ValueError("trailing bytes")
     heads = 1
-    if arch == 1 and acting >= 2:
+    if not is_v3 and arch == 1 and acting >= 2:
         heads, rest = divmod(n_nets - 1, acting - 1)
         if rest or heads < 1:
             raise ValueError(f"{n_nets} nets do not fit {acting} acting levels")
-    return TurnWeights(version, arch, acting, clip, mean, scale, nets, spread, heads)
+    return TurnWeights(version, arch, acting, clip, mean, scale, nets, spread, heads, deep_rungs)
 
 
 def write_atomic(w: TurnWeights, path: str) -> None:
@@ -221,7 +279,55 @@ def forward(w: TurnWeights, x: list, hold_ref: bool = False) -> list:
     if w.arch == 0:
         o = run(w.nets[0])
         return [o[1 + N_ACTIONS * i:1 + N_ACTIONS * (i + 1)] for i in range(w.acting)]
+    if w.deep_rungs is not None:
+        o0 = run(w.nets[0])
+        l0 = [o0[0]] + [o0[0] + v for v in o0[1:]] if hold_ref else o0
+        return [l0] + [[0.0] * N_ACTIONS for _ in range(1, w.acting)]
     return [level[0] for level in _vdn_heads(w, run, hold_ref)]
+
+
+def rung_forward(w: TurnWeights, slow_x: list) -> list:
+    """TurnRungScores: per acting level, linear rung scores for RLTW0003
+    (level 0 empty; levels 1..acting-1 each have n_rungs scores) in turn.cc's
+    exact order of operations."""
+    if w.deep_rungs is None:
+        raise ValueError("rung_forward needs an RLTW0003 file (deep_rungs)")
+    out = [[]]
+    for level in range(1, w.acting):
+        dm = w.deep_rungs[level - 1]
+        sx = slow_x[level] if level < len(slow_x) else [0.0] * N_SLOW
+        xs = []
+        for f in range(N_SLOW):
+            raw = sx[f] if f < len(sx) else 0.0
+            v = (raw - dm.mean[f]) / dm.scale[f] if math.isfinite(raw) else 0.0
+            xs.append(min(w.clip, max(-w.clip, v)))
+        scores = []
+        for r, row in enumerate(dm.w):
+            s = dm.bias[r]
+            for f, wf in enumerate(row):
+                s += wf * xs[f]
+            scores.append(s)
+        out.append(scores)
+    return out
+
+
+def pick_target_rung(scores: list, mask: list, r_now: int, margin: float = 0.0) -> int:
+    """turn.cc PickTargetRung: switches from r_now to best valid rung only if
+    scores[best] > scores[r_now] + margin; ties go to r_now, then lowest index."""
+    nr = len(mask)
+    if nr == 0 or not 0 <= r_now < nr or len(scores) < nr:
+        return r_now
+    best = r_now
+    best_score = scores[r_now]
+    for r in range(nr):
+        if r == r_now or not mask[r]:
+            continue
+        if scores[r] > best_score:
+            best = r
+            best_score = scores[r]
+    if best != r_now and best_score > scores[r_now] + margin:
+        return best
+    return r_now
 
 
 def head_forward(w: TurnWeights, x: list, hold_ref: bool = False) -> list:

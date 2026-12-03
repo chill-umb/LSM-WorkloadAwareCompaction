@@ -274,7 +274,15 @@ def joint_prior(model: torch.nn.Module, xs: torch.Tensor, actions: torch.Tensor,
 
 
 def export(model: torch.nn.Module, version: int, mean: list, scale: list,
-           clip: float, spread: float = 1.0) -> TW.TurnWeights:
+           clip: float, spread: float = 1.0,
+           deep_rungs: list | None = None) -> TW.TurnWeights:
+    if deep_rungs is not None:
+        return TW.TurnWeights(version=version, arch=TW.ARCHS[model.arch],
+                              acting=model.acting, clip=float(clip),
+                              mean=[float(v) for v in mean],
+                              scale=[float(v) for v in scale],
+                              nets=[model.export_nets()[0]], spread=float(spread),
+                              heads=1, deep_rungs=deep_rungs)
     return TW.TurnWeights(version=version, arch=TW.ARCHS[model.arch],
                           acting=model.acting, clip=float(clip),
                           mean=[float(v) for v in mean],

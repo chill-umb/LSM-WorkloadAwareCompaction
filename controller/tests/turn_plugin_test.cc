@@ -1813,5 +1813,210 @@ TEST(TurnGolden, HeadScoresMatchThePythonForwardPass) {
   EXPECT_EQ(checked, 3);
 }
 
+// Stage 1 & 2 config parsing: turn_deep_clean_masks, turn_target_rungs,
+// turn_deep_switch_margin, and their refusals in invalid combos & other modes.
+TEST_F(TurnTest, CleanDeepMasksAndTargetRungsKeysParse) {
+  rlc::Config c;
+  std::string error;
+  const std::map<std::string, std::string> good = {
+      {"turn_decay", "0"},
+      {"turn_arch", "\"vdn\""},
+      {"turn_acting", "4"},
+      {"turn_periods", "\"1:4:4:4\""},
+      {"turn_slow_explore_decisions", "4"},
+      {"turn_deep_clean_masks", "1"},
+      {"turn_target_rungs", "1"},
+      {"turn_deep_switch_margin", "0.25"}};
+  auto with = [&](std::map<std::string, std::string> changes,
+                  std::vector<std::string> drop = {}) {
+    std::map<std::string, std::string> all = good;
+    for (const auto& kv : changes) all[kv.first] = kv.second;
+    for (const auto& key : drop) all.erase(key);
+    return Config(all);
+  };
+  ASSERT_TRUE(LoadConfig(with({}), &c, &error)) << error;
+  EXPECT_TRUE(c.turn.deep_clean_masks);
+  EXPECT_TRUE(c.turn.target_rungs);
+  EXPECT_DOUBLE_EQ(c.turn.deep_switch_margin, 0.25);
+
+  ASSERT_TRUE(LoadConfig(with({}, {"turn_deep_clean_masks", "turn_target_rungs",
+                                   "turn_deep_switch_margin"}),
+                         &c, &error))
+      << error;
+  EXPECT_FALSE(c.turn.deep_clean_masks);
+  EXPECT_FALSE(c.turn.target_rungs);
+  EXPECT_DOUBLE_EQ(c.turn.deep_switch_margin, 0.0);
+
+  for (const char* bad : {"2", "-1", "0.5", "\"1\""}) {
+    EXPECT_FALSE(LoadConfig(with({{"turn_deep_clean_masks", bad}}), &c, &error)) << bad;
+    EXPECT_FALSE(LoadConfig(with({{"turn_target_rungs", bad}}), &c, &error)) << bad;
+  }
+  for (const char* bad : {"-0.1", "\"0.1\""}) {
+    EXPECT_FALSE(LoadConfig(with({{"turn_deep_switch_margin", bad}}), &c, &error)) << bad;
+  }
+  EXPECT_FALSE(LoadConfig(with({{"turn_target_rungs", "0"}}), &c, &error));
+  EXPECT_FALSE(LoadConfig(with({{"turn_arch", "\"factored\""}}), &c, &error));
+  EXPECT_FALSE(LoadConfig(with({{"turn_acting", "1"}, {"turn_periods", "\"1\""}}), &c, &error));
+  EXPECT_FALSE(LoadConfig(with({{"turn_l0_explore_own", "1"},
+                                {"turn_heads", "4"},
+                                {"turn_head_turns", "8"}}),
+                          &c, &error));
+  EXPECT_FALSE(LoadConfig(with({}, {"turn_periods", "turn_slow_explore_decisions"}), &c, &error));
+  for (const char* key : {"turn_deep_clean_masks", "turn_target_rungs",
+                          "turn_deep_switch_margin"}) {
+    auto hold = BaseConfig(dir_);
+    hold[key] = "1";
+    EXPECT_FALSE(LoadConfig(WriteConfig(dir_, hold), &c, &error)) << key;
+    EXPECT_NE(error.find("is for turn"), std::string::npos) << error;
+  }
+}
+
+// End-to-end plugin test for Stage 2 turn_target_rungs: loads RLTW0003, jumps
+// L3 x1 -> x2 in 1 step, enforces turn_deep_switch_margin on L1, takes no deep
+// eps-greedy tries, and fires no deep 1-turn overrides.
+TEST_F(TurnTest, TargetRungsDrivesDeepLevelsDirectlyWithoutOverridesOrDeepTries) {
+  TurnNet net;
+  net.version = 1;
+  net.arch = 1;
+  net.acting = kActing;
+  net.n_in = static_cast<uint32_t>(TurnFeatureNames(kActing).size());
+  net.clip = 5.0;
+  net.spread = 1.0;
+  net.mean.assign(net.n_in, 0.0);
+  net.scale.assign(net.n_in, 1.0);
+  net.heads = 1;
+  net.target_rungs = true;
+  net.n_rungs = 5;
+  TurnNet::Net l0;
+  for (uint32_t j = 0; j < net.n_in; ++j) l0.view.push_back(static_cast<int32_t>(j));
+  TurnNet::Layer lay;
+  lay.out = 4;
+  lay.in = net.n_in;
+  lay.w.assign(static_cast<size_t>(4) * net.n_in, 0.0);
+  lay.b.assign(4, 0.0);
+  l0.layers = {lay};
+  net.nets = {l0};
+  for (int lv = 1; lv < kActing; ++lv) {
+    TurnNet::DeepRungModel dm;
+    dm.mean.assign(kNumSlowFeatures, 0.0);
+    dm.scale.assign(kNumSlowFeatures, 1.0);
+    dm.bias.assign(5, 0.0);
+    dm.w.assign(5 * kNumSlowFeatures, 0.0);
+    if (lv == 1) dm.bias[4] = 0.1;  // below margin 0.25 -> L1 holds
+    if (lv == 3) dm.bias[4] = 2.0;  // above margin 0.25 -> L3 jumps x1 -> x2
+    net.deep.push_back(dm);
+  }
+  WriteNet(weights(), net);
+
+  FakeHost host;
+  Tree(&host);
+  const std::map<std::string, std::string> cfg = {
+      {"turn_decay", "0"},
+      {"turn_arch", "\"vdn\""},
+      {"turn_l0_explore_own", "1"},
+      {"turn_periods", "\"1:4:4:4:4\""},
+      {"turn_slow_explore_decisions", "4"},
+      {"turn_explore_start", "0.9"},
+      {"turn_explore_end", "0.9"},
+      {"turn_target_rungs", "1"},
+      {"turn_deep_switch_margin", "0.25"}};
+  {
+    Controller controller(&host, Config(cfg), [this] { return clock_us_; });
+    Run(&controller, &host, 60, /*writes=*/true);
+    EXPECT_FALSE(controller.fallback());
+  }
+  const auto starts = Lines("turn_start");
+  ASSERT_EQ(starts.size(), 1u);
+  EXPECT_EQ(Number(starts[0], "target_rungs"), 1);
+  EXPECT_DOUBLE_EQ(Number(starts[0], "deep_switch_margin"), 0.25);
+
+  const auto turns = Lines("turn");
+  ASSERT_GT(turns.size(), 8u);
+  bool saw_l3_jump = false;
+  for (const std::string& line : turns) {
+    EXPECT_TRUE(Has(line, "slow_x")) << line;
+    EXPECT_TRUE(Has(line, "rung_masks")) << line;
+    if (Number(line, "final") == 1) continue;
+    EXPECT_TRUE(Has(line, "rung_scores")) << line;
+    EXPECT_TRUE(Has(line, "target_rung")) << line;
+    EXPECT_LE(Number(line, "explored"), 0) << line;
+    for (double e : Array(line, "explored_slow")) EXPECT_EQ(e, 0) << line;
+    const auto ovr = Array(line, "overridden");
+    for (size_t j = 1; j < ovr.size(); ++j) EXPECT_EQ(ovr[j], 0) << line;
+    if (Number(line, "weights") >= 1) {
+      const auto tr = Array(line, "target_rung");
+      const auto sm = Array(line, "sent_m");
+      ASSERT_GE(tr.size(), 4u);
+      EXPECT_EQ(tr[1], 2);  // L1 blocked by margin 0.25 -> held x1
+      if (tr[3] == 4) {
+        saw_l3_jump = true;
+        EXPECT_DOUBLE_EQ(sm[3], 2.0);
+      }
+    }
+  }
+  EXPECT_TRUE(saw_l3_jump);
+}
+
+// Golden C++/Python parity check for RLTW0003 (rl_agent/tests/test_turn_weights.py).
+TEST(TurnGolden, RungScoresMatchThePythonForwardPass) {
+  const std::string dir = RL_CONTROLLER_FIXTURES;
+  std::ifstream cases(dir + "/turn_golden_rungs.txt");
+  ASSERT_TRUE(cases.good());
+  int checked = 0;
+  for (std::string line; std::getline(cases, line);) {
+    std::istringstream in(line);
+    std::string token;
+    int acting = 0, n_rungs = 0, hold_ref = 0;
+    size_t n = 0;
+    in >> token >> acting >> n_rungs >> hold_ref >> n;
+    ASSERT_EQ(token, "rungs");
+    std::vector<double> x(n);
+    for (double& v : x) {
+      in >> token;
+      v = token == "nan" ? NAN : std::stod(token);
+    }
+    in >> token;
+    ASSERT_EQ(token, ";");
+    std::vector<std::array<double, kNumSlowFeatures>> slow_x(
+        static_cast<size_t>(acting),
+        std::array<double, kNumSlowFeatures>{0, 0, 0, 0, 0});
+    for (int lv = 1; lv < acting; ++lv) {
+      for (int f = 0; f < kNumSlowFeatures; ++f) {
+        in >> token;
+        slow_x[static_cast<size_t>(lv)][f] = token == "nan" ? NAN : std::stod(token);
+      }
+    }
+    in >> token;
+    ASSERT_EQ(token, "|");
+    TurnNet net;
+    std::string error;
+    ASSERT_EQ(LoadTurnNet(dir + "/turn_golden_rungs.bin", 1, acting, &net,
+                          &error, 1, /*target_rungs=*/true, n_rungs),
+              TurnLoad::kOk)
+        << error;
+    const auto l0 = TurnScores(&net, x, acting, hold_ref == 1);
+    for (int a = 0; a < kNumActions; ++a) {
+      double want = 0;
+      ASSERT_TRUE(static_cast<bool>(in >> want));
+      EXPECT_NEAR(l0[0][a], want, 1e-9 * (1 + std::fabs(want))) << "L0 a=" << a;
+    }
+    in >> token;
+    ASSERT_EQ(token, ";");
+    const auto rs = TurnRungScores(&net, slow_x, acting, n_rungs);
+    for (int lv = 1; lv < acting; ++lv) {
+      ASSERT_EQ(rs[static_cast<size_t>(lv)].size(), static_cast<size_t>(n_rungs));
+      for (int r = 0; r < n_rungs; ++r) {
+        double want = 0;
+        ASSERT_TRUE(static_cast<bool>(in >> want));
+        EXPECT_NEAR(rs[static_cast<size_t>(lv)][static_cast<size_t>(r)], want,
+                    1e-9 * (1 + std::fabs(want)))
+            << "level " << lv << " rung " << r;
+      }
+    }
+    ++checked;
+  }
+  EXPECT_EQ(checked, 3);
+}
+
 }  // namespace
 }  // namespace rlc

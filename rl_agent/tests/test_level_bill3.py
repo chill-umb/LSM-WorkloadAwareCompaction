@@ -1566,3 +1566,94 @@ class ReadModelTrainerTest(unittest.TestCase):
                         dict(level_bill3_a4="model", read_model_bundle=bp, read_model_turns=10, read_model_every=0)):
                 with self.assertRaises(ValueError, msg=bad):
                     run3(tmp, level_bill3=1, **bad)
+
+
+class BillCleanUnitTest(unittest.TestCase):
+    """Stage 1.3: local M scope + causal L1 M0 trailing baseline + Bill_clean."""
+
+    def test_local_m_scope_excludes_unledgered_deep_merges(self):
+        st = state([1, 1, 1, 1, 0, 0], 4)
+        B = [0, 100, 300, 900, 1000, 0]
+        paid = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0]
+        # L1: local = paid[0..2] = 60, all = sum(paid[0:]) = 210
+        b1_all = LB3.LevelBill3(1, a4_form="none", owed="capped", m_scope="all")
+        b1_loc = LB3.LevelBill3(1, a4_form="none", owed="capped", m_scope="local")
+        b1_all.start(B, C5, 100.0, Cn=C5)
+        b1_loc.start(B, C5, 100.0, Cn=C5)
+        r_all = b1_all.add(B, C5, 100.0, B, C5, 100.0, None, st, Z6, paid, Z6, Z6, Z6, 0, Cn=C5)
+        r_loc = b1_loc.add(B, C5, 100.0, B, C5, 100.0, None, st, Z6, paid, Z6, Z6, Z6, 0, Cn=C5)
+        self.assertAlmostEqual(r_all["M"], 210.0)
+        self.assertAlmostEqual(r_loc["M"], 60.0)
+        self.assertNotIn("m_scope", r_all)
+        self.assertEqual(r_loc["m_scope"], "local")
+        self.assertEqual(r_loc["dA4"], 0.0)
+        self.assertAlmostEqual(r_loc["bill"], 60.0)
+        # L2: local = paid[1..3] = 90 (drops paid[4], paid[5])
+        b2_loc = LB3.LevelBill3(2, a4_form="none", owed="capped", m_scope="local")
+        b2_loc.start(B, C5, 300.0, Cn=C5)
+        r2 = b2_loc.add(B, C5, 300.0, B, C5, 300.0, None, st, Z6, paid, Z6, Z6, Z6, 0, Cn=C5)
+        self.assertAlmostEqual(r2["M"], 20.0 + 30.0 + 40.0)
+        # L3: local = paid[2..4] = 120 (drops paid[5])
+        b3_loc = LB3.LevelBill3(3, a4_form="none", owed="capped", m_scope="local")
+        b3_loc.start(B, C5, 900.0, Cn=C5)
+        r3 = b3_loc.add(B, C5, 900.0, B, C5, 900.0, None, st, Z6, paid, Z6, Z6, Z6, 0, Cn=C5)
+        self.assertAlmostEqual(r3["M"], 30.0 + 40.0 + 50.0)
+
+    def test_l1_m0_causal_baseline_only_affects_l1_and_matches_formula(self):
+        st = state([1, 1, 1, 1, 0, 0], 4)
+        B = [0, 100, 300, 900, 1000, 0]
+        tau = 3
+        b1 = LB3.LevelBill3(1, a4_form="none", owed="capped", m_scope="local", l1_m0_baseline_turns=tau)
+        b2 = LB3.LevelBill3(2, a4_form="none", owed="capped", m_scope="local", l1_m0_baseline_turns=tau)
+        b1.start(B, C5, 100.0, Cn=C5)
+        b2.start(B, C5, 300.0, Cn=C5)
+        p0s = [10.0, 20.0, 30.0, 40.0, 50.0]
+        base_ref, k = 0.0, 0
+        for p0 in p0s:
+            paid = [p0, 5.0, 7.0, 9.0, 11.0, 0.0]
+            r1 = b1.add(B, C5, 100.0, B, C5, 100.0, st, st, Z6, paid, Z6, Z6, Z6, 0, Cn=C5)
+            r2 = b2.add(B, C5, 300.0, B, C5, 300.0, st, st, Z6, paid, Z6, Z6, Z6, 0, Cn=C5)
+            self.assertAlmostEqual(r1["m0_base"], base_ref, places=12)
+            self.assertAlmostEqual(r1["M"], (p0 + 5.0 + 7.0) - base_ref, places=12)
+            self.assertNotIn("m0_base", r2)
+            self.assertAlmostEqual(r2["M"], 5.0 + 7.0 + 9.0, places=12)
+            k += 1
+            base_ref += (p0 - base_ref) / min(k, tau)
+
+
+@unittest.skipIf(torch is None, "needs torch")
+class BillCleanTrainerTest(unittest.TestCase):
+    def test_bill_clean_settings_and_telescoping_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, log = run3(tmp, level_bill3=1, level_bill3_a4="none", level_bill3_a3=0,
+                          level_bill3_owed="capped", level_bill3_m_scope="local",
+                          level_bill3_l1_m0_baseline_turns=4)
+            levels = next(r for r in log if r["type"] == "levels")
+            self.assertEqual(levels["bill3_a4"], "none")
+            self.assertEqual(levels["bill3_owed"], "capped")
+            self.assertEqual(levels["bill3_m_scope"], "local")
+            self.assertEqual(levels["bill3_l1_m0_baseline_turns"], 4)
+            self.assertNotIn("bill3_a3", levels)
+            rows = [r for r in log if r["type"] == "bill3"]
+            self.assertTrue(rows)
+            for j in (1, 2, 3):
+                rs = sorted((r for r in rows if r["level"] == j), key=lambda r: r["t"])
+                self.assertTrue(all(r["dA4"] == 0.0 and "dA3" not in r for r in rs))
+                lhs = sum(x["bill"] + x["rb_sum"] for x in rs)
+                rhs = sum(x["R"] + x["M"] for x in rs) + rs[-1]["A"] - levels["bill3_A1_start"][str(j)]
+                self.assertAlmostEqual(lhs, rhs, delta=1e-9 * max(1.0, sum(abs(x["bill"]) for x in rs)))
+            # L1 has causal m0_base starting at 0; L2/L3 do not
+            l1 = sorted((r for r in rows if r["level"] == 1), key=lambda r: r["t"])
+            self.assertEqual(l1[0]["m0_base"], 0.0)
+            self.assertTrue(all("m0_base" not in r for r in rows if r["level"] != 1))
+
+    def test_bill_clean_refusals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in (dict(level_bill3=1, level_bill3_m_scope="wide"),
+                        dict(level_bill3=0, level_bill3_m_scope="local"),
+                        dict(level_bill3=1, level_bill3_l1_m0_baseline_turns=0),
+                        dict(level_bill3=1, level_bill3_l1_m0_baseline_turns=True),
+                        dict(level_bill3=1, level_bill3_l1_m0_baseline_turns=2.5),
+                        dict(level_bill3=0, level_bill3_l1_m0_baseline_turns=32)):
+                with self.assertRaises(ValueError, msg=bad):
+                    run3(tmp, **bad)

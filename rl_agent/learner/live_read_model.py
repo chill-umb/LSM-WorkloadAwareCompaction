@@ -688,9 +688,10 @@ class LiveReadModel:
         self.tree = (self.t, tree)
         return tree
 
-    def curve(self, targets: list, K: int) -> np.ndarray:
-        """Hidden steps per future turn (turns t+1 .. the run's last) under `targets` held from now."""
-        n = self.horizon()
+    def curve(self, targets: list, K: int, horizon: int | None = None) -> np.ndarray:
+        """Hidden steps per future turn (turns t+1 .. t+n) under `targets` held from now.
+        Uses `horizon` if provided, otherwise remaining run turns (`self.horizon()`)."""
+        n = self.horizon() if horizon is None else max(0, int(horizon))
         scans = float(np.mean(self.scans[-16:])) if self.scans else 0.0
         pr, q = self.put_ratio(), self.quantum()
         if n <= 0 or scans <= 0 or pr is None or q is None or not self.flush_w:
@@ -708,19 +709,21 @@ class LiveReadModel:
             return cf3_forecast(self.cf3[1], tree.rec, targets, K, n, puts, fp, scans, variant=self.closed)
         return forecast(tree, targets, K, n, puts, fp, q, scans)
 
-    def move(self, targets: list, j: int, c_from: float, c_to: float, K: int) -> np.ndarray:
+    def move(self, targets: list, j: int, c_from: float, c_to: float, K: int,
+             horizon: int | None = None) -> np.ndarray:
         """Extra hidden steps per future turn of level j's target c_from -> c_to, the other targets as given."""
+        n = self.horizon() if horizon is None else max(0, int(horizon))
         hold = list(targets)
         hold[j] = float(c_from)
-        key = (self.t, tuple(round(float(v)) for v in hold), int(K))
+        key = (self.t, tuple(round(float(v)) for v in hold), int(K), n)
         if self.hold_cache is not None and self.hold_cache[0] == key:
             h0 = self.hold_cache[1]
         else:
-            h0 = self.curve(hold, K)
+            h0 = self.curve(hold, K, horizon=n)
             self.hold_cache = (key, h0)
         moved = list(hold)
         moved[j] = float(c_to)
-        return self.curve(moved, K) - h0
+        return self.curve(moved, K, horizon=n) - h0
 
 
 # ---------------------------------------------------------------------- the closed-form forecast

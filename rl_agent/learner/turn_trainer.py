@@ -282,6 +282,9 @@ class TurnTrainer:
         elif prior_scale is not None:
             raise ValueError("head_prior_scale is a setting of turn_heads above 1")
         self.prior_scale = float(prior_scale or 0.0)
+        self.target_rungs = int(plugin_cfg.get("turn_target_rungs", 0)) == 1
+        if self.target_rungs and plugin_cfg.get("turn_periods") is None:
+            raise ValueError("turn_target_rungs 1 needs turn_periods (the level clock)")
         self.pricer = L2.HostLogPricer(from_plugin_config(plugin_cfg))
         self.decisions = LogTail(args.decisions)
         self.host = LogTail(args.host_log)
@@ -416,6 +419,8 @@ class TurnTrainer:
                     raise SystemExit("the plugin's turn_hold_ref differs from the trainer's")
                 if int(r.get("heads", 1)) != self.heads:
                     raise SystemExit("the plugin's turn_heads differs from the trainer's")
+                if (int(r.get("target_rungs", 0)) == 1) != self.target_rungs:
+                    raise SystemExit("the plugin's turn_target_rungs differs from the trainer's")
                 self.started = True
             elif t == "turn":
                 self.pending.append(parse_turn(r, self.names, self.acting))

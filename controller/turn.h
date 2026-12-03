@@ -281,16 +281,31 @@ struct TurnNet {
   std::vector<double> mean, scale;
   std::vector<Net> nets;
   int heads = 1;  // nets per level from 1 on (VDN)
+  // RLTW0003 (turn_target_rungs 1): L0 keeps nets[0], and deep levels
+  // 1..acting-1 each have a linear model over kNumSlowFeatures slow EMA inputs.
+  struct DeepRungModel {
+    std::vector<double> mean;   // kNumSlowFeatures
+    std::vector<double> scale;  // kNumSlowFeatures (> 0)
+    std::vector<double> bias;   // n_rungs
+    std::vector<double> w;      // n_rungs * kNumSlowFeatures, row-major
+  };
+  bool target_rungs = false;
+  uint32_t n_rungs = 0;
+  std::vector<DeepRungModel> deep;  // acting - 1 entries (levels 1..acting-1)
 };
 
 enum class TurnLoad { kOk, kMissing, kInvalid };
 TurnLoad PeekTurnVersion(const std::string& path, uint64_t* version,
-                         std::string* error);
+                         std::string* error, bool target_rungs = false);
 // `heads`: the config's turn_heads; a VDN file must hold
 // 1 + (acting - 1) heads nets (acting nets with one head).
+// With `target_rungs` true, loads RLTW0003: L0's net plus (acting - 1) linear
+// deep target-rung models, each with `n_rungs` outputs over kNumSlowFeatures.
 TurnLoad LoadTurnNet(const std::string& path, int arch, int acting,
-                     TurnNet* out, std::string* error, int heads = 1);
-// Serialises a net (tests, and the C++/Python agreement check).
+                     TurnNet* out, std::string* error, int heads = 1,
+                     bool target_rungs = false, int n_rungs = 0);
+// Serialises a net (tests, and the C++/Python agreement check). Emits RLTW0003
+// when net.target_rungs is true, RLTW0002 otherwise.
 std::string SerializeTurnNet(const TurnNet& net);
 
 // Four scores per acting level: the factored arm's advantages, or each VDN
@@ -403,5 +418,53 @@ std::vector<bool> ExploreSlow(const TurnConfig& cfg,
                               std::vector<uint64_t>* decisions,
                               std::vector<Action>* actions,
                               std::mt19937_64* rng);
+
+// --- Direct target-rung mode (turn_target_rungs; config.h) ------------------
+
+constexpr int kNumSlowFeatures = 5;
+// The 5 slow EMA features tracked per deep level (16-turn half-life):
+// [put_share_ema, scan_share_ema, fill_own_ema, fill_above_ema, fill_below_ema].
+std::vector<std::string> SlowFeatureNames();
+
+struct SlowEmaState {
+  std::array<double, kNumSlowFeatures> sum{};
+  double weight = 0;
+};
+// Updates `state` (resized to acting) with the turn tree `t` and returns the
+// bias-corrected 16-turn EMA vector per acting level (level 0 is all zeros).
+std::vector<std::array<double, kNumSlowFeatures>> UpdateSlowEma(
+    const TurnTree& t, int acting, std::vector<SlowEmaState>* state);
+
+// Allowed target rungs per acting level (level 0 empty; levels 1..acting-1
+// have m_ladder.rungs.size() entries). Non-acting or non-deciding levels allow
+// only their current rung. Higher rungs check safety/order; lower rungs check
+// DropBlocked(..., decay=false).
+std::vector<std::vector<bool>> RungMasks(
+    const TurnTree& t, const TurnConfig& cfg, const Ladder& k_ladder,
+    const Ladder& m_ladder, const std::vector<AnchorState>& anchors,
+    const TurnSettings& base, const std::vector<bool>& decided);
+
+// Linear rung scores per acting level (level 0 empty; levels 1..acting-1 have
+// n_rungs scores, all 0 without a loaded RLTW0003 net).
+std::vector<std::vector<double>> TurnRungScores(
+    const TurnNet* net,
+    const std::vector<std::array<double, kNumSlowFeatures>>& slow_x,
+    int acting, int n_rungs);
+
+// Switches from r_now to the highest-scoring valid rung r_best only if
+// scores[r_best] > scores[r_now] + margin; ties go to r_now, then lowest index.
+int PickTargetRung(const std::vector<double>& scores,
+                   const std::vector<bool>& mask, int r_now, double margin);
+
+// Encodes one turn in direct target-rung mode: L0 applies `l0_action` as in
+// Encode; deep levels i >= 1 target `target_rungs[i]` directly (downward drops
+// checked by DropBlocked and paced by GlideStep; no CompactTarget/DeferTarget
+// override; RepairOrder preserved).
+TurnSettings EncodeTargetRungs(const TurnTree& t, const TurnConfig& cfg,
+                               const Ladder& k_ladder, const Ladder& m_ladder,
+                               Action l0_action,
+                               const std::vector<int>& target_rungs,
+                               std::vector<AnchorState>* anchors,
+                               std::vector<TurnNote>* notes);
 
 }  // namespace rlc

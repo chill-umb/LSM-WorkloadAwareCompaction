@@ -345,6 +345,9 @@ const std::set<std::string>& KnownKeys() {
                                                "turn_heads",
                                                "turn_head_turns",
                                                "turn_head_agree",
+                                               "turn_deep_clean_masks",
+                                               "turn_target_rungs",
+                                               "turn_deep_switch_margin",
                                                "turn_margin",
                                                "turn_sigma_max",
                                                "turn_glide_share",
@@ -804,6 +807,41 @@ static bool ParseTurn(Reader* r, const Bounds& b, TurnConfig* t) {
     return r->Fail(
         "\"turn_head_turns\" and \"turn_head_agree\" need turn_heads above 1");
   }
+  // Clean deep masks & deep compact_step (turn_deep_clean_masks): optional;
+  // absent means off.
+  int deep_clean_masks = 0;
+  if (r->Has("turn_deep_clean_masks") &&
+      !integer("turn_deep_clean_masks", &deep_clean_masks, 0, 1)) {
+    return false;
+  }
+  t->deep_clean_masks = deep_clean_masks == 1;
+  // Direct target-rung action space for deep levels (turn_target_rungs,
+  // turn_deep_switch_margin): optional; absent means off.
+  int target_rungs = 0;
+  t->deep_switch_margin = 0;
+  if (r->Has("turn_target_rungs") &&
+      !integer("turn_target_rungs", &target_rungs, 0, 1)) {
+    return false;
+  }
+  t->target_rungs = target_rungs == 1;
+  if (t->target_rungs) {
+    if (!r->Check(t->arch == 1 && t->acting >= 2,
+                  "turn_target_rungs 1 needs turn_arch vdn and turn_acting >= 2") ||
+        !r->Check(!t->periods.empty(),
+                  "turn_target_rungs 1 needs turn_periods (the level clock)") ||
+        !r->Check(!t->decay, "turn_target_rungs 1 needs turn_decay 0") ||
+        !r->Check(t->heads == 1, "turn_target_rungs 1 needs turn_heads 1")) {
+      return false;
+    }
+    if (r->Has("turn_deep_switch_margin") &&
+        !number("turn_deep_switch_margin", &t->deep_switch_margin,
+                [](double v) { return v >= 0 && std::isfinite(v); },
+                "turn_deep_switch_margin >= 0")) {
+      return false;
+    }
+  } else if (r->Has("turn_deep_switch_margin")) {
+    return r->Fail("\"turn_deep_switch_margin\" needs turn_target_rungs 1");
+  }
   // The m ladder holds native (1); the K ladder's native is the host's
   // trigger, checked against it (CheckConfigAgainstHost).
   Ladder ladder;
@@ -950,7 +988,8 @@ bool ParseConfig(const std::string& text, Config* c, std::string* error) {
                             "turn_l0_explore_own",
                             "turn_deep_explore_trained", "turn_hold_ref",
                             "turn_heads", "turn_head_turns",
-                            "turn_head_agree"}) {
+                            "turn_head_agree", "turn_deep_clean_masks",
+                            "turn_target_rungs", "turn_deep_switch_margin"}) {
       if (r.Has(key)) return r.Fail(std::string("\"") + key + "\" is for turn");
     }
   }

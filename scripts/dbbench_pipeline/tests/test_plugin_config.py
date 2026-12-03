@@ -673,6 +673,47 @@ class ComposeTest(unittest.TestCase):
         self.assertEqual({k: v for k, v in fixture.items() if k not in rules},
                          {**config, "mode": fixture["mode"]})
 
+    def test_stage1_and_stage2_turn_flags(self):
+        """turn_deep_clean_masks, turn_target_rungs and turn_deep_switch_margin:
+        passed through when valid, omitted when absent, refused on invalid combos."""
+        base_learner = dict(pc.learner_values(SHIPPED_TURN),
+                            turn_acting=4, turn_periods="1:4:4:4",
+                            turn_slow_explore_decisions=4)
+        common = dict(contract=with_qbar(61234.5), prices=PRICES6,
+                      diagnostic=True, weights_path="/w.bin", seed=1, decay=0)
+        # Default-off: none of the new keys emitted
+        plain, _ = compose("turn_vdn", learner=base_learner, **common)
+        for key in ("turn_deep_clean_masks", "turn_target_rungs", "turn_deep_switch_margin"):
+            self.assertNotIn(key, plain)
+        # Stage 1 + Stage 2 enabled cleanly
+        on, _ = compose("turn_vdn",
+                        learner={**base_learner, "turn_deep_clean_masks": 1,
+                                 "turn_target_rungs": 1, "turn_deep_switch_margin": 0.15},
+                        **common)
+        self.assertEqual(on["turn_deep_clean_masks"], 1)
+        self.assertEqual(on["turn_target_rungs"], 1)
+        self.assertEqual(on["turn_deep_switch_margin"], 0.15)
+        # Refusals
+        bad_cases = [
+            ({**base_learner, "turn_deep_clean_masks": 2}, 0, "0 or 1"),
+            ({**base_learner, "turn_target_rungs": 2}, 0, "0 or 1"),
+            ({**base_learner, "turn_deep_switch_margin": 0.1}, 0, "turn_target_rungs 1"),
+            ({**base_learner, "turn_target_rungs": 0, "turn_deep_switch_margin": 0.1}, 0, "turn_target_rungs 1"),
+            ({**base_learner, "turn_target_rungs": 1, "turn_deep_switch_margin": -0.1}, 0, ">= 0"),
+            ({**base_learner, "turn_target_rungs": 1, "turn_acting": 1, "turn_periods": "1"}, 0, "turn_acting >= 2"),
+            ({**base_learner, "turn_target_rungs": 1, "turn_l0_explore_own": 1,
+              "turn_heads": 4, "turn_head_turns": 8}, 0, "turn_heads 1"),
+            ({k: v for k, v in base_learner.items()
+              if k not in ("turn_periods", "turn_slow_explore_decisions")}
+             | {"turn_target_rungs": 1}, 0, "turn_periods"),
+            ({**base_learner, "turn_target_rungs": 1}, 1, "decay 0"),
+        ]
+        for learner, dec, msg in bad_cases:
+            with self.subTest(msg=msg):
+                with self.assertRaisesRegex(ValueError, msg):
+                    compose("turn_vdn", learner=learner,
+                            **{**common, "decay": dec})
+
 
 if __name__ == "__main__":
     unittest.main()

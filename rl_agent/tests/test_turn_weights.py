@@ -24,8 +24,11 @@ FIXTURES = ROOT / "controller" / "tests" / "fixtures"
 GOLDEN_TXT = FIXTURES / "turn_golden.txt"
 HEADS_BIN = FIXTURES / "turn_golden_heads.bin"
 HEADS_TXT = FIXTURES / "turn_golden_heads.txt"
+RUNGS_BIN = FIXTURES / "turn_golden_rungs.bin"
+RUNGS_TXT = FIXTURES / "turn_golden_rungs.txt"
 ACTING = 5
 HEADS_ACTING, HEADS = 3, 3
+RUNGS_ACTING, N_RUNGS = 4, 5
 
 
 def value(seed, i, j, k):
@@ -79,6 +82,49 @@ def heads_lines():
         xs = " ".join("nan" if not math.isfinite(v) else repr(float(v)) for v in x)
         ss = " ".join(repr(float(s)) for level in every for head in level for s in head)
         lines.append(f"heads {HEADS_ACTING} {HEADS} 1 {n} {xs} | {ss}")
+    return lines
+
+
+def golden_rungs() -> TW.TurnWeights:
+    """An RLTW0003 file: L0's VDN net plus (RUNGS_ACTING - 1) deep linear rung
+    models over N_SLOW features."""
+    n = len(TW.feature_names(RUNGS_ACTING))
+    nets = [fixed_net(TW.vdn_view(0, RUNGS_ACTING), 4, 0.42)]
+    deep = []
+    for level in range(1, RUNGS_ACTING):
+        dm_mean = [value(0.25 + 0.05 * level, 60, f, 0) for f in range(TW.N_SLOW)]
+        dm_scale = [0.4 + abs(value(0.75 + 0.05 * level, 61, f, 0)) for f in range(TW.N_SLOW)]
+        dm_bias = [value(0.35 + 0.1 * level, 62, r, 0) for r in range(N_RUNGS)]
+        dm_w = [[value(0.55 + 0.1 * level, 63, r, f) for f in range(TW.N_SLOW)] for r in range(N_RUNGS)]
+        deep.append(TW.DeepRungModel(dm_mean, dm_scale, dm_bias, dm_w))
+    return TW.TurnWeights(version=7, arch=1, acting=RUNGS_ACTING, clip=5.0,
+                          mean=[value(0.3, 20, i, 0) for i in range(n)],
+                          scale=[0.5 + abs(value(0.9, 21, i, 0)) for i in range(n)],
+                          nets=nets, spread=1.75, heads=1, deep_rungs=deep)
+
+
+def rungs_lines():
+    n = len(TW.feature_names(RUNGS_ACTING))
+    w = golden_rungs()
+    lines = []
+    for c in range(3):
+        x = [value(1.2, 70 + c, i, 0) * (4 if c < 2 else 40) for i in range(n)]
+        if c == 2:
+            x[2] = math.nan
+        slow_x = [[0.0] * TW.N_SLOW]
+        for lv in range(1, RUNGS_ACTING):
+            row = [value(1.4, 80 + c, lv, f) * (3 if c < 2 else 50) for f in range(TW.N_SLOW)]
+            if c == 2 and lv == 2:
+                row[1] = math.nan
+            slow_x.append(row)
+        l0 = TW.forward(w, x, hold_ref=True)[0]
+        rs = TW.rung_forward(w, slow_x)
+        xs = " ".join("nan" if not math.isfinite(v) else repr(float(v)) for v in x)
+        sxs = " ".join("nan" if not math.isfinite(v) else repr(float(v))
+                       for row in slow_x[1:] for v in row)
+        l0s = " ".join(repr(float(v)) for v in l0)
+        rss = " ".join(repr(float(v)) for row in rs[1:] for v in row)
+        lines.append(f"rungs {RUNGS_ACTING} {N_RUNGS} 1 {n} {xs} ; {sxs} | {l0s} ; {rss}")
     return lines
 
 
@@ -217,6 +263,68 @@ class GoldenTest(unittest.TestCase):
             self.assertEqual((FIXTURES / f"turn_golden_{arch}.bin").read_bytes(),
                              TW.encode(golden(arch)), arch)
         self.assertEqual(GOLDEN_TXT.read_text().splitlines(), lines)
+
+
+class RungsV3Test(unittest.TestCase):
+    def test_rltw0003_round_trip_forward_pick_and_refusals(self):
+        w = golden_rungs()
+        raw = TW.encode(w)
+        self.assertEqual(raw[:8], TW.MAGIC_V3)
+        back = TW.decode(raw)
+        self.assertEqual((back.version, back.arch, back.acting, back.heads, back.spread),
+                         (7, 1, RUNGS_ACTING, 1, 1.75))
+        self.assertIsNotNone(back.deep_rungs)
+        self.assertEqual(len(back.deep_rungs), RUNGS_ACTING - 1)
+        self.assertEqual(TW.encode(back), raw)
+        # RLTW0002 stays byte-identical when deep_rungs is None
+        v2 = TW.encode(golden("vdn"))
+        self.assertEqual(v2[:8], TW.MAGIC)
+        self.assertIsNone(TW.decode(v2).deep_rungs)
+        # Forward pass and rung_forward
+        x = cases()[0][:w.n_in]
+        sx = [[0.0] * TW.N_SLOW] + [[0.5, 0.1, 1.0, 0.8, 0.6] for _ in range(1, RUNGS_ACTING)]
+        l0 = TW.forward(back, x, hold_ref=True)
+        self.assertEqual(len(l0), RUNGS_ACTING)
+        self.assertEqual(l0[1:], [[0.0] * TW.N_ACTIONS for _ in range(1, RUNGS_ACTING)])
+        rs = TW.rung_forward(back, sx)
+        self.assertEqual(rs[0], [])
+        self.assertEqual([len(r) for r in rs[1:]], [N_RUNGS] * (RUNGS_ACTING - 1))
+        self.assertEqual(rs, TW.rung_forward(w, sx))
+        # pick_target_rung: margin and tie-breaking
+        scores = [0.1, 0.5, 0.4, 0.6, 0.6]
+        mask = [True, True, True, True, True]
+        self.assertEqual(TW.pick_target_rung(scores, mask, 2, 0.0), 3)      # tie 3 vs 4 -> lowest index 3
+        self.assertEqual(TW.pick_target_rung(scores, mask, 2, 0.25), 2)     # 0.6 - 0.4 = 0.2 <= 0.25 -> hold
+        self.assertEqual(TW.pick_target_rung(scores, mask, 2, 0.19), 3)     # 0.6 - 0.4 = 0.2 > 0.19 -> switch
+        self.assertEqual(TW.pick_target_rung(scores, [True, True, True, False, True], 2, 0.0), 4)
+        self.assertEqual(TW.pick_target_rung([0.0] * 5, mask, 2, 0.0), 2)   # all tie -> hold r_now
+        # Checksum corruption & refusals
+        corrupt = bytearray(raw)
+        corrupt[-1] ^= 1
+        with self.assertRaises(ValueError):
+            TW.decode(bytes(corrupt))
+        with self.assertRaises(ValueError):
+            TW.rung_forward(golden("vdn"), sx)
+        bad = golden_rungs()
+        bad.deep_rungs[0].scale[0] = 0.0
+        with self.assertRaises(ValueError):
+            TW.encode(bad)
+        bad2 = golden_rungs()
+        bad2.nets = bad2.nets + bad2.nets
+        with self.assertRaises(ValueError):
+            TW.encode(bad2)
+        bad3 = golden_rungs()
+        bad3.heads = 2
+        with self.assertRaises(ValueError):
+            TW.encode(bad3)
+
+    def test_the_rungs_golden_files_are_current(self):
+        lines = rungs_lines()
+        if os.environ.get("RL_REGEN_GOLDEN") == "1":
+            RUNGS_BIN.write_bytes(TW.encode(golden_rungs()))
+            RUNGS_TXT.write_text("\n".join(lines) + "\n")
+        self.assertEqual(RUNGS_BIN.read_bytes(), TW.encode(golden_rungs()))
+        self.assertEqual(RUNGS_TXT.read_text().splitlines(), lines)
 
 
 if __name__ == "__main__":

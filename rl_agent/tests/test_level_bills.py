@@ -457,5 +457,255 @@ class HeadsTest(unittest.TestCase):
             tr.log.close()
 
 
+@unittest.skipIf(torch is None, "needs torch")
+class SlowLossTest(unittest.TestCase):
+    """Stage 1.2: slow_loss='mse' applies MSE to deep levels while keeping L0 on Huber."""
+
+    def test_mse_applies_to_deep_levels_only_and_keeps_grad_clip(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            tr_h = make(a, slow_loss="huber", grad_clip=10.0)
+            tr_m = make(b, slow_loss="mse", grad_clip=10.0)
+            x0 = torch.zeros(4, tr_h.model.n_in, dtype=torch.float64)
+            act = torch.zeros(4, dtype=torch.long)
+            y = torch.full((4,), 5.0, dtype=torch.float64)      # |q - y| = 5 >> huber=1
+            # L0 (level 0): both use huber_loss identically
+            r0_h = tr_h.level_step(0, x0, act, y)
+            r0_m = tr_m.level_step(0, x0, act, y)
+            self.assertAlmostEqual(r0_h["loss"], r0_m["loss"], places=12)
+            # Deep level 1: huber(5, delta=1) = 4.5 vs mse(5) = 25.0
+            r1_h = tr_h.level_step(1, x0, act, y)
+            r1_m = tr_m.level_step(1, x0, act, y)
+            self.assertAlmostEqual(r1_h["loss"], 4.5, places=9)
+            self.assertAlmostEqual(r1_m["loss"], 25.0, places=9)
+            self.assertGreater(r1_m["grad_norm"], r1_h["grad_norm"])
+            tr_h.log.close()
+            tr_m.log.close()
+
+    def test_slow_loss_logging_and_refusals(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            _, log_h = run(a)
+            _, log_m = run(b, slow_loss="mse")
+            lev_h = next(r for r in log_h if r["type"] == "levels")
+            lev_m = next(r for r in log_m if r["type"] == "levels")
+            self.assertNotIn("slow_loss", lev_h)
+            self.assertEqual(lev_m["slow_loss"], "mse")
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in ("l1", "MAE", 1, None, True):
+                with self.assertRaisesRegex(ValueError, "slow_loss", msg=bad):
+                    make(tmp, slow_loss=bad)
+
+
+@unittest.skipIf(torch is None, "needs torch")
+class TargetRungsTrainerTest(unittest.TestCase):
+    """Stage 2 end-to-end trainer test: RLTW0003 export, calibrated physics
+    prior, Thompson sampling, Bill_clean per-turn mean holds, and refusals."""
+
+    def _run_tr(self, tmp, *, cfg_extra=None, host=None, **settings_extra):
+        from tests import test_level_bill3 as lb3t
+        acting = 4
+        nl = lb3t.NL
+        cfg = plugin_config(
+            turn_acting=acting,
+            turn_periods="1:2:4:4",
+            turn_m_rungs="0.5:0.7071067811865476:1:1.4142135623730951:2",
+            turn_target_rungs=1,
+            **(cfg_extra or {}),
+        )
+        names = TW.feature_names(acting)
+        rungs_seq = [1.0, 1.0, 1.4142135623730951, 2.0]
+        C = [float(v) for v in lb3t.dbt.TARGETS]
+        B = [float(v) for v in lb3t.dbt.START]
+        lines = []
+        for t in range(TURNS):
+            final = t == TURNS - 1
+            rm = [1.0] * nl
+            rm[2] = rungs_seq[(t // 4) % len(rungs_seq)]
+            sx = [[0.0] * TW.N_SLOW] + [[0.4, 0.1, 0.8 + 0.01 * t, 0.7, 0.6] for _ in range(1, acting)]
+            line = {
+                "type": "turn", "t": t, "op0": t * base.TURN, "op1": (t + 1) * base.TURN,
+                "final": int(final),
+                "x": {n: (0.1 if n == "scan_share" else 0.01 * ((i * 7 + t) % 13))
+                      for i, n in enumerate(names)},
+                "masks": [[1, 1, 0, 1]] * nl,
+                "owed": [0.0] * nl, "mid_applies": 0, "inflow": [0] * nl,
+                "B": B, "C": C, "applied_m": rm, "rung_m": rm,
+                "applied_k": 4,
+                "decided": [1, int(t % 2 == 1), int(t % 4 == 3), int(t % 4 == 3)] + [1] * (nl - 4),
+                "slow_x": sx,
+                "level_reads": {k: [(i + 1) * (t + 2) * (n + 1) for n in range(nl)]
+                                for i, k in enumerate(READ_KEYS)},
+            }
+            if not final:
+                line.update({"action": ["hold"] * nl, "set": 0, "explored": -1, "eps": 0.1})
+            lines.append(line)
+        s_kw = dict(level_bill3=1, level_bill3_a4="none", level_bill3_a3=0,
+                    level_bill3_owed="capped", level_bill3_m_scope="local",
+                    level_bill3_l1_m0_baseline_turns=4, deep_ts_turns=4,
+                    push_every_turns=2, min_replay=4)
+        s_kw.update(settings_extra)
+        tr = make(tmp, cfg=cfg, **s_kw)
+        base.write(tr.args.host_log, host if host is not None else lb3t.live_host_log())
+        base.write(tr.args.decisions, [{"type": "turn_start", "arch": "vdn", "acting": acting,
+                                        "features": names, "target_rungs": 1}]
+                   + lines + [{"type": "stop"}])
+        tr.step()
+        tr.finish("plugin stop")
+        log = [json.loads(line) for line in Path(tr.args.log).read_text().splitlines()]
+        return tr, log
+
+    def test_end_to_end_exports_rltw0003_and_trains_deep_ts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tr, log = self._run_tr(tmp)
+            raw = Path(tr.args.weights).read_bytes()
+            self.assertEqual(raw[:8], TW.MAGIC_V3)
+            w = TW.decode(raw)
+            self.assertEqual((w.arch, w.acting, w.heads, len(w.nets)), (1, 4, 1, 1))
+            self.assertIsNotNone(w.deep_rungs)
+            self.assertEqual(len(w.deep_rungs), 3)
+            for dm in w.deep_rungs:
+                self.assertEqual(len(dm.bias), 5)
+                self.assertTrue(all(math.isfinite(v) for v in dm.bias))
+                self.assertTrue(all(math.isfinite(v) for row in dm.w for v in row))
+            # L0 trained via DQN; deep levels did NOT run PyTorch MLP steps
+            self.assertGreater(tr.steps, 0)
+            self.assertEqual(tr.level_steps[1:], [0, 0, 0])
+            # Holds recorded per-turn bill and actual held rung index
+            holds = [r for r in log if r["type"] == "hold"]
+            self.assertTrue(holds)
+            for h in holds:
+                self.assertIn("r_held", h)
+                self.assertAlmostEqual(h["bill_per_turn"], h["bill_total"] / h["turns"], places=12)
+                self.assertEqual(len(h["slow_x"]), TW.N_SLOW)
+            # Thompson redraws fired and levels summary carries Stage 2 metadata
+            ts_lines = [r for r in log if r["type"] == "deep_ts"]
+            self.assertTrue(ts_lines)
+            self.assertTrue(any(r["drew"] == 1 for r in ts_lines))
+            levels = next(r for r in log if r["type"] == "levels")
+            self.assertEqual(levels["target_rungs"], 1)
+            self.assertEqual(levels["deep_ts_turns"], 4)
+
+    def test_with_live_read_model_prior(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tr, log = self._run_tr(tmp, deep_prior_read_model=1, deep_prior_horizon=16)
+            self.assertIsNotNone(tr.prior_rm)
+            raw = Path(tr.args.weights).read_bytes()
+            self.assertEqual(raw[:8], TW.MAGIC_V3)
+            w = TW.decode(raw)
+            self.assertEqual(len(w.deep_rungs), 3)
+            levels = next(r for r in log if r["type"] == "levels")
+            self.assertEqual(levels["deep_prior_read_model"], 1)
+            self.assertEqual(levels["deep_prior_horizon"], 16)
+
+    def test_push_between_ts_redraws_stays_synced_and_uses_end_of_turn_targets(self):
+        """Regression for (1) push_due && !ts_due with push_every_turns=5,
+        deep_ts_turns=8: non-redraw pushes keep delta_theta aligned with newly
+        frozen slow_mean/slow_scale/lspread/prior without extra TS draws; and
+        (2) last_prior_ctx['C'] reflects line.t's applied_m, not prev's."""
+        from tests import test_level_bill3 as lb3t
+        with tempfile.TemporaryDirectory() as tmp:
+            push_snaps = []
+            orig_push = LB.LevelBillsTrainer.push
+
+            def spy_push(self_tr):
+                orig_push(self_tr)
+                w_now = TW.decode(Path(self_tr.args.weights).read_bytes())
+                snap = {"t": self_tr.last_prior_ctx["t"], "version": self_tr.version, "levels": {}}
+                for j in self_tr.b3_levels:
+                    lr = self_tr.deep_learners[j]
+                    dm = w_now.deep_rungs[j - 1]
+                    b_exp, w_exp = lr.export_params(self_tr.prior_score[j])
+                    # Refitting with redraw=False right at push time must be bit-identical
+                    z_before = None if lr._z is None else [z.copy() for z in lr._z]
+                    lr.sync(self_tr.prior_money_pt[j], self_tr.lspread[j],
+                            self_tr.slow_mean[j], self_tr.slow_scale[j],
+                            float(self_tr.s["clip"]), redraw=False)
+                    b_refit, w_refit = lr.export_params(self_tr.prior_score[j])
+                    snap["levels"][j] = {
+                        "draws": lr.draws,
+                        "mean_ok": dm.mean == self_tr.slow_mean[j],
+                        "scale_ok": dm.scale == self_tr.slow_scale[j],
+                        "bias_match": dm.bias == b_exp == b_refit,
+                        "w_match": dm.w == w_exp == w_refit,
+                        "z": z_before,
+                    }
+                push_snaps.append(snap)
+
+            LB.LevelBillsTrainer.push = spy_push
+            try:
+                tr, log = self._run_tr(tmp, push_every_turns=5, deep_ts_turns=8,
+                                       deep_ts_scale=0.5)
+            finally:
+                LB.LevelBillsTrainer.push = orig_push
+            # Pushes fire on t=5, 8 (ts), 10 (non-ts), 15 (non-ts), 16 (ts);
+            # deep_ts fires ONLY at t=8 and t=16 (draws == 2 per level).
+            ts_turns = sorted({r["t"] for r in log if r["type"] == "deep_ts"})
+            self.assertEqual(ts_turns, [8, 16])
+            self.assertEqual([s["t"] for s in push_snaps], [5, 8, 10, 15, 16])
+            for s in push_snaps:
+                for j, info in s["levels"].items():
+                    self.assertTrue(info["mean_ok"], (s["t"], j))
+                    self.assertTrue(info["scale_ok"], (s["t"], j))
+                    self.assertTrue(info["bias_match"], (s["t"], j))
+                    self.assertTrue(info["w_match"], (s["t"], j))
+            # Cold start at t=5 (before first redraw at t=8): draws==0, _z is None
+            for j in tr.b3_levels:
+                self.assertEqual(push_snaps[0]["levels"][j]["draws"], 0)
+                self.assertIsNone(push_snaps[0]["levels"][j]["z"])
+            # Between t=8 and t=15 (t=10 and t=15 are push_due && !ts_due):
+            # draws stays 1 and pinned _z is bit-identical to t=8!
+            for j in tr.b3_levels:
+                z8 = push_snaps[1]["levels"][j]["z"]
+                self.assertIsNotNone(z8)
+                for idx in (2, 3):  # t=10, t=15
+                    self.assertEqual(push_snaps[idx]["levels"][j]["draws"], 1)
+                    for za, zb in zip(z8, push_snaps[idx]["levels"][j]["z"]):
+                        self.assertEqual(za.tolist(), zb.tolist())
+                self.assertEqual(push_snaps[4]["levels"][j]["draws"], 2)
+        # Explicitly verify last_prior_ctx["C"] uses line.t's applied_m when
+        # applied_m changes between prev.t and line.t (t=8, 12, 16).
+        with tempfile.TemporaryDirectory() as tmp:
+            seen_diff = []
+            orig = LB.LevelBillsTrainer.bill3_turn
+
+            def spy(self_tr, prev, line, price, reads):
+                orig(self_tr, prev, line, price, reads)
+                if self_tr.applied[line.t] != self_tr.applied[prev.t]:
+                    seen_diff.append((line.t, list(self_tr.last_prior_ctx["C"]),
+                                      LB.targets(lb3t.dbt.TARGETS, self_tr.applied[line.t]),
+                                      LB.targets(lb3t.dbt.TARGETS, self_tr.applied[prev.t])))
+
+            orig_fn = LB.LevelBillsTrainer.bill3_turn
+            LB.LevelBillsTrainer.bill3_turn = spy
+            try:
+                self._run_tr(tmp, push_every_turns=5, deep_ts_turns=8)
+            finally:
+                LB.LevelBillsTrainer.bill3_turn = orig_fn
+            self.assertTrue(seen_diff)
+            for t, got_c, want_c, stale_c in seen_diff:
+                self.assertEqual(got_c, want_c, f"turn {t}")
+                self.assertNotEqual(got_c, stale_c, f"turn {t}")
+
+    def test_target_rungs_refusals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Stray Stage 2 keys rejected when turn_target_rungs is 0
+            with self.assertRaisesRegex(ValueError, "turn_target_rungs 1"):
+                make(tmp, deep_ts_turns=16)
+            # Missing level_bill3 1 rejected
+            cfg = plugin_config(turn_target_rungs=1)
+            with self.assertRaisesRegex(ValueError, "level_bill3 1"):
+                make(tmp, cfg=cfg)
+            # Bad parameter values rejected
+            for bad in (dict(deep_prior_horizon=0), dict(deep_prior_merge=2),
+                        dict(deep_prior_read_model=2), dict(deep_ts_turns=0),
+                        dict(deep_ts_scale=-0.1), dict(deep_ts_obs_std=0.0),
+                        dict(deep_ts_prior_prec=-1.0), dict(deep_ts_slope_prec=0.0)):
+                with self.assertRaises(ValueError, msg=bad):
+                    make(tmp, cfg=cfg, level_bill3=1, **bad)
+            # Combining deep_prior_read_model=1 with level_bill3_a4="model" rejected
+            with self.assertRaisesRegex(ValueError, "cannot be combined"):
+                make(tmp, cfg=cfg, level_bill3=1, level_bill3_a4="model",
+                     read_model_live=1, read_model_turns=20, deep_prior_read_model=1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -131,6 +131,24 @@ struct TurnConfig {
   // action is a move keeps it only if at least this share of its heads score
   // that move above hold (AgreeHeads); otherwise it holds.
   double head_agree = 0;
+  // Clean deep masks & deep compact_step (turn_deep_clean_masks; optional, 0
+  // or 1; absent: 0, as before). On, for deep levels i >= 1: kExpand is
+  // masked OFF at top rung when decay == false; kCompact is masked OFF at
+  // bottom rung (idx == 0) and when DropBlocked(..., decay=false) is true;
+  // kDefer is masked OFF; and compact steps the anchor down 1 rung through
+  // GlideStep with no one-turn CompactTarget override. L0 is unchanged.
+  bool deep_clean_masks = false;
+  // Direct target-rung action space for deep levels (turn_target_rungs;
+  // optional, 0 or 1; absent: 0, as before). On, L0 stays unchanged and deep
+  // levels i >= 1 choose directly among the rungs of turn_m_rungs using a
+  // linear model over 5 slow 16-turn EMA features loaded from RLTW0003; no
+  // deep eps-greedy tries. Requires turn_arch vdn, turn_acting >= 2,
+  // turn_periods, turn_decay 0, turn_heads 1.
+  bool target_rungs = false;
+  // Switching hysteresis for direct target-rung mode (turn_deep_switch_margin;
+  // optional with turn_target_rungs 1, >= 0; absent: 0.0). Switch r_now ->
+  // r_best only when score[r_best] > score[r_now] + deep_switch_margin.
+  double deep_switch_margin = 0;
   double margin = 0;        // epsilon of the encoding
   double sigma_max = 0;     // compact's score cap (4/3)
   double glide_share = 0;   // R_i's share of the slot's merge bytes (1/2)

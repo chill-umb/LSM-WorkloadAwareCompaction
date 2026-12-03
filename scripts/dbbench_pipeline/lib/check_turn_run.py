@@ -98,11 +98,12 @@ def greedy(scores: list, masks: list) -> list:
     return out
 
 
-def arch6(decisions: list, archive: Path, acting: int, hold_ref: bool = False) -> dict:
+def arch6(decisions: list, archive: Path, acting: int, hold_ref: bool = False,
+          switch_margin: float = 0.0, target_rungs: bool | None = None) -> dict:
     turns = [r for r in decisions if r["type"] == "turn" and r.get("final") != 1
              and int(r.get("weights", 0)) > 0]
     cache, missing, score_bad, greedy_bad, judged = {}, set(), [], [], 0
-    spread_bad = []
+    spread_bad, format_bad = [], []
     names = TW.feature_names(acting)
     for r in turns:
         v = int(r["weights"])
@@ -114,7 +115,54 @@ def arch6(decisions: list, archive: Path, acting: int, hold_ref: bool = False) -
             missing.add(v)
             continue
         judged += 1
+        if target_rungs is not None and (w.deep_rungs is not None) != target_rungs:
+            format_bad.append(r["t"])
+            continue
         x = [float(r["x"][n]) for n in names]
+        if w.deep_rungs is not None:
+            ours = TW.forward(w, x, hold_ref)
+            theirs = r.get("scores")
+            if not (isinstance(theirs, list) and len(theirs) >= 1 and
+                    isinstance(theirs[0], list) and len(theirs[0]) == len(ours[0]) and
+                    all(isinstance(b, (int, float)) and not isinstance(b, bool) and
+                        math.isclose(a, b, rel_tol=TOLERANCE, abs_tol=TOLERANCE)
+                        for a, b in zip(ours[0], theirs[0]))):
+                score_bad.append(r["t"])
+            acted0 = list(ours[0])
+            prior = r.get("prior")
+            if isinstance(prior, list):
+                if not math.isclose(float(r.get("prior_spread", math.nan)), w.spread,
+                                    rel_tol=TOLERANCE, abs_tol=TOLERANCE):
+                    spread_bad.append(r["t"])
+                acted0 = [a - float(b) / w.spread for a, b in zip(acted0, prior)]
+            l0_ok = (isinstance(r.get("greedy"), list) and len(r["greedy"]) >= 1 and
+                     greedy([acted0], [r["masks"][0]])[0] == r["greedy"][0])
+            slow_x = r.get("slow_x")
+            r_logged = r.get("rung_scores")
+            r_masks = r.get("rung_masks")
+            r_now = r.get("rung_now")
+            r_greedy = r.get("greedy_rung")
+            if not (isinstance(slow_x, list) and len(slow_x) >= acting and
+                    isinstance(r_logged, list) and len(r_logged) >= acting):
+                score_bad.append(r["t"])
+                continue
+            ours_rungs = TW.rung_forward(w, slow_x)
+            if any(not isinstance(lb, list) or len(la) != len(lb) or
+                   any(not (isinstance(b, (int, float)) and not isinstance(b, bool) and
+                            math.isclose(a, b, rel_tol=TOLERANCE, abs_tol=TOLERANCE))
+                       for a, b in zip(la, lb))
+                   for la, lb in zip(ours_rungs[1:], r_logged[1:acting])):
+                score_bad.append(r["t"])
+            deep_ok = (isinstance(r_masks, list) and len(r_masks) >= acting and
+                       isinstance(r_now, list) and len(r_now) >= acting and
+                       isinstance(r_greedy, list) and len(r_greedy) >= acting and
+                       all(type(r_now[i]) is int and type(r_greedy[i]) is int and
+                           TW.pick_target_rung(ours_rungs[i], [bool(m) for m in r_masks[i]],
+                                               r_now[i], switch_margin) == r_greedy[i]
+                           for i in range(1, acting)))
+            if not (l0_ok and deep_ok):
+                greedy_bad.append(r["t"])
+            continue
         if w.heads > 1:
             # Bootstrapped heads: every head's scores, and the active heads'.
             every = TW.head_forward(w, x, hold_ref)
@@ -158,6 +206,8 @@ def arch6(decisions: list, archive: Path, acting: int, hold_ref: bool = False) -
         problems.append(f"turns whose greedy choice differs: {greedy_bad[:10]}")
     if spread_bad:
         problems.append(f"turns whose prior_spread is not the weights': {spread_bad[:10]}")
+    if format_bad:
+        problems.append(f"turns whose weights format mismatches turn_target_rungs: {format_bad[:10]}")
     return {"passed": not problems, "problems": problems, "judged": judged,
             "turns_with_weights": len(turns)}
 
@@ -206,6 +256,103 @@ def heads(decisions: list, config: dict) -> dict | None:
         problems.append(f"turns whose blocked move was not held: {bad_agree[:10]}")
     return {"passed": not problems, "problems": problems, "lines": len(turns),
             "redraws": redraws}
+
+
+def deep_clean_masks(decisions: list, config: dict) -> dict | None:
+    """turn_deep_clean_masks 1 (None when off): deep levels never allow defer,
+    never fire a 1-turn override on compact, and (with decay 0) never execute a
+    no-op expand/compact (moved == 0 without guard_blocked)."""
+    if int(config.get("turn_deep_clean_masks", 0)) != 1:
+        return None
+    acting = int(config["turn_acting"])
+    no_decay = int(config.get("turn_decay", 1)) == 0
+    turns = [r for r in decisions if r["type"] == "turn" and r.get("final") != 1]
+    bad_defer, bad_ovr, bad_noop = [], [], []
+    for r in turns:
+        masks = r.get("masks", [])
+        actions = r.get("action", [])
+        ovr = r.get("overridden", [])
+        moved = r.get("moved", [])
+        blocked = r.get("guard_blocked", [])
+        for i in range(1, min(acting, len(masks))):
+            if len(masks[i]) >= 3 and masks[i][2]:
+                bad_defer.append(r["t"])
+                break
+        for i in range(1, min(acting, len(actions))):
+            if actions[i] == "compact" and i < len(ovr) and ovr[i]:
+                bad_ovr.append(r["t"])
+                break
+            if no_decay and actions[i] in ("compact", "expand"):
+                is_blocked = i < len(blocked) and bool(blocked[i])
+                is_moved = i < len(moved) and bool(moved[i])
+                if not is_blocked and not is_moved:
+                    bad_noop.append(r["t"])
+                    break
+    problems = []
+    if bad_defer:
+        problems.append(f"turns with deep defer allowed: {bad_defer[:10]}")
+    if bad_ovr:
+        problems.append(f"turns with deep compact override: {bad_ovr[:10]}")
+    if bad_noop:
+        problems.append(f"turns with deep no-op move: {bad_noop[:10]}")
+    return {"passed": not problems, "problems": problems, "lines": len(turns)}
+
+
+def target_rungs(decisions: list, config: dict) -> dict | None:
+    """turn_target_rungs 1 (None when off): every non-final turn logs slow_x,
+    rung_masks, rung_scores, rung_now, greedy_rung and target_rung; deep levels
+    take no random tries, never use 1-turn overrides, and pick valid rungs."""
+    if int(config.get("turn_target_rungs", 0)) != 1:
+        return None
+    acting = int(config["turn_acting"])
+    n_rungs = len(str(config.get("turn_m_rungs", "")).split(":"))
+    turns = [r for r in decisions if r["type"] == "turn" and r.get("final") != 1]
+    bad_fields, bad_try, bad_ovr, bad_pick = [], [], [], []
+    for r in turns:
+        sx = r.get("slow_x")
+        rm = r.get("rung_masks")
+        rs = r.get("rung_scores")
+        rn = r.get("rung_now")
+        gr = r.get("greedy_rung")
+        tr = r.get("target_rung")
+        valid = (isinstance(sx, list) and len(sx) == acting and
+                 isinstance(rm, list) and len(rm) == acting and
+                 isinstance(rs, list) and len(rs) == acting and
+                 isinstance(rn, list) and len(rn) == acting and
+                 isinstance(gr, list) and len(gr) == acting and
+                 isinstance(tr, list) and len(tr) == acting and
+                 all(isinstance(sx[i], list) and len(sx[i]) == TW.N_SLOW and
+                     all(isinstance(v, (int, float)) and math.isfinite(v) for v in sx[i]) and
+                     isinstance(rm[i], list) and len(rm[i]) == n_rungs and
+                     isinstance(rs[i], list) and len(rs[i]) == n_rungs and
+                     all(isinstance(v, (int, float)) and math.isfinite(v) for v in rs[i])
+                     for i in range(1, acting)))
+        if not valid:
+            bad_fields.append(r["t"])
+            continue
+        if any(r.get("explored_slow", [])[1:]) or int(r.get("explored", -1)) > 0:
+            bad_try.append(r["t"])
+        if any(r.get("overridden", [])[1:acting]):
+            bad_ovr.append(r["t"])
+        for i in range(1, acting):
+            pick = tr[i]
+            cur = rn[i]
+            g_pick = gr[i]
+            if not (type(pick) is int and type(cur) is int and type(g_pick) is int and
+                    0 <= cur < n_rungs and 0 <= pick < n_rungs and
+                    rm[i][pick] and pick == g_pick):
+                bad_pick.append(r["t"])
+                break
+    problems = []
+    if bad_fields:
+        problems.append(f"turns with missing/invalid target-rung fields: {bad_fields[:10]}")
+    if bad_try:
+        problems.append(f"turns with a random try below L0: {bad_try[:10]}")
+    if bad_ovr:
+        problems.append(f"turns with a deep 1-turn override: {bad_ovr[:10]}")
+    if bad_pick:
+        problems.append(f"turns with an invalid/masked target rung: {bad_pick[:10]}")
+    return {"passed": not problems, "problems": problems, "lines": len(turns)}
 
 
 DEBT_KEYS = ("bill_debt", "bill_debt_levels", "debt")
@@ -383,6 +530,11 @@ def check(result: Path, prices: dict, options_bytes: float | None,
     bad_scores = [r["t"] for r in decisions if r["type"] == "turn" and r.get("final") != 1
                   and not all(isinstance(v, (int, float)) and math.isfinite(v)
                               for level in r.get("scores", []) for v in level)]
+    if int(config.get("turn_target_rungs", 0)) == 1:
+        bad_rungs = [r["t"] for r in decisions if r["type"] == "turn" and r.get("final") != 1
+                     and not all(isinstance(v, (int, float)) and math.isfinite(v)
+                                 for level in r.get("rung_scores", []) for v in level)]
+        bad_scores = sorted(set(bad_scores) | set(bad_rungs))
     bad_loss = [r.get("t") for r in trainer if r["type"] == "train"
                 and not math.isfinite(float(r.get("loss", math.nan)))]
     problems = ([f"turns with a score not finite: {bad_scores[:10]}"] if bad_scores else []) + \
@@ -390,7 +542,9 @@ def check(result: Path, prices: dict, options_bytes: float | None,
     checks["arch1"] = {"passed": not problems, "problems": problems,
                        "train_lines": sum(1 for r in trainer if r["type"] == "train")}
     checks["arch6"] = arch6(decisions, result / "weights", acting,
-                            int(config.get("turn_hold_ref", 0)) == 1)
+                            int(config.get("turn_hold_ref", 0)) == 1,
+                            float(config.get("turn_deep_switch_margin", 0.0)),
+                            target_rungs=int(config.get("turn_target_rungs", 0)) == 1)
     checks["l0_bill"] = l0_bill(decisions, trainer, config)
     host = result / host_log.FILE_NAME
     reads = level_reads.check_turn(
@@ -401,8 +555,15 @@ def check(result: Path, prices: dict, options_bytes: float | None,
     head_check = heads(decisions, config)
     if head_check is not None:
         checks["heads"] = head_check
+    clean_check = deep_clean_masks(decisions, config)
+    if clean_check is not None:
+        checks["deep_clean_masks"] = clean_check
+    rung_check = target_rungs(decisions, config)
+    if rung_check is not None:
+        checks["target_rungs"] = rung_check
     checks["c_set"] = c_set(decisions, prices, options_bytes)
-    failed = sorted(k for k in ("pushes", "arch1", "arch6", "l0_bill", "level_reads", "heads")
+    failed = sorted(k for k in ("pushes", "arch1", "arch6", "l0_bill", "level_reads",
+                                "heads", "deep_clean_masks", "target_rungs")
                     if k in checks and not checks[k]["passed"])
     return {"arch": config["turn_arch"], "verdict": "failed" if failed else "passed",
             "failed_checks": failed, "checks": checks}
