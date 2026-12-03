@@ -155,3 +155,8 @@ graphify-out/
 
 ## Worker private IP
 worker_private_ip.txt
+
+## Markdowns
+GEMINI.md
+INDEPENDENT_LEARNERS_PLAN.md
+READ_AND_MERGE_MODEL.md
