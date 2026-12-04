@@ -500,7 +500,7 @@ class TargetRungsTrainerTest(unittest.TestCase):
     """Stage 2 end-to-end trainer test: RLTW0003 export, calibrated physics
     prior, Thompson sampling, Bill_clean per-turn mean holds, and refusals."""
 
-    def _run_tr(self, tmp, *, cfg_extra=None, host=None, **settings_extra):
+    def _run_tr(self, tmp, *, cfg_extra=None, host=None, applied_override=None, **settings_extra):
         from tests import test_level_bill3 as lb3t
         acting = 4
         nl = lb3t.NL
@@ -520,6 +520,9 @@ class TargetRungsTrainerTest(unittest.TestCase):
             final = t == TURNS - 1
             rm = [1.0] * nl
             rm[2] = rungs_seq[(t // 4) % len(rungs_seq)]
+            am = list(rm)
+            if applied_override is not None:
+                applied_override(t, rm, am)
             sx = [[0.0] * TW.N_SLOW] + [[0.4, 0.1, 0.8 + 0.01 * t, 0.7, 0.6] for _ in range(1, acting)]
             line = {
                 "type": "turn", "t": t, "op0": t * base.TURN, "op1": (t + 1) * base.TURN,
@@ -528,7 +531,7 @@ class TargetRungsTrainerTest(unittest.TestCase):
                       for i, n in enumerate(names)},
                 "masks": [[1, 1, 0, 1]] * nl,
                 "owed": [0.0] * nl, "mid_applies": 0, "inflow": [0] * nl,
-                "B": B, "C": C, "applied_m": rm, "rung_m": rm,
+                "B": B, "C": C, "applied_m": am, "rung_m": rm,
                 "applied_k": 4,
                 "decided": [1, int(t % 2 == 1), int(t % 4 == 3), int(t % 4 == 3)] + [1] * (nl - 4),
                 "slow_x": sx,
@@ -698,13 +701,127 @@ class TargetRungsTrainerTest(unittest.TestCase):
             for bad in (dict(deep_prior_horizon=0), dict(deep_prior_merge=2),
                         dict(deep_prior_read_model=2), dict(deep_ts_turns=0),
                         dict(deep_ts_scale=-0.1), dict(deep_ts_obs_std=0.0),
-                        dict(deep_ts_prior_prec=-1.0), dict(deep_ts_slope_prec=0.0)):
+                        dict(deep_ts_prior_prec=-1.0), dict(deep_ts_slope_prec=0.0),
+                        dict(deep_spread_mode="median"), dict(deep_res_bill="plain"),
+                        dict(deep_res_stay_only=2), dict(deep_ts_use_slow_features=2),
+                        dict(deep_slow_min_scale=-0.01), dict(deep_ts_eff_turns=-1),
+                        dict(deep_ts_decay_turns=-1), dict(deep_refresh_turns=-1)):
                 with self.assertRaises(ValueError, msg=bad):
                     make(tmp, cfg=cfg, level_bill3=1, **bad)
+            for stray_kw in (dict(deep_spread_mode="local"), dict(deep_res_bill="flow"),
+                             dict(deep_res_stay_only=1), dict(deep_ts_use_slow_features=0),
+                             dict(deep_refresh_turns=16)):
+                with self.assertRaisesRegex(ValueError, "turn_target_rungs 1"):
+                    make(tmp, **stray_kw)
             # Combining deep_prior_read_model=1 with level_bill3_a4="model" rejected
             with self.assertRaisesRegex(ValueError, "cannot be combined"):
                 make(tmp, cfg=cfg, level_bill3=1, level_bill3_a4="model",
                      read_model_live=1, read_model_turns=20, deep_prior_read_model=1)
+
+    def test_stage2_residual_fixes_end_to_end(self):
+        """Verify local diff spread, flow-only stay filtering (skipping rung
+        changes and glides), intercept-only zero slopes, slow scale floor, and
+        decoupled deep_refresh_turns (L0 keeps pushing every 2 turns while deep
+        weights stay bit-identical between refreshes)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            push_snaps = []
+            orig_push = LB.LevelBillsTrainer.push
+
+            def spy_push(self_tr):
+                orig_push(self_tr)
+                w_now = TW.decode(Path(self_tr.args.weights).read_bytes())
+                push_snaps.append((
+                    self_tr.last_prior_ctx["t"],
+                    self_tr.version,
+                    [(list(dm.mean), list(dm.scale), list(dm.bias), [list(r) for r in dm.w])
+                     for dm in w_now.deep_rungs],
+                ))
+
+            LB.LevelBillsTrainer.push = spy_push
+            try:
+                tr, log = self._run_tr(
+                    tmp,
+                    push_every_turns=2,
+                    deep_ts_turns=8,
+                    deep_refresh_turns=8,
+                    deep_ts_scale=0.25,
+                    deep_ts_prior_prec=2.0,
+                    deep_spread_mode="local",
+                    deep_res_bill="flow",
+                    deep_res_stay_only=1,
+                    deep_ts_use_slow_features=0,
+                    deep_slow_min_scale=0.05,
+                    deep_ts_eff_turns=16,
+                    deep_ts_decay_turns=96,
+                )
+            finally:
+                LB.LevelBillsTrainer.push = orig_push
+
+            # Intercept-only: every deep level exports zero slope weights on every push
+            for t_push, _, deep_models in push_snaps:
+                for mean, scale, bias, wmat in deep_models:
+                    self.assertEqual(wmat, [[0.0] * TW.N_SLOW for _ in range(5)], f"t={t_push}")
+                    self.assertTrue(all(s >= 0.05 for s in scale), f"scale floor violated at t={t_push}: {scale}")
+
+            # Warmup refreshes at first push (t=2); t=4, 6 stay bit-identical to t=2;
+            # t=8 refreshes; t=10, 12, 14 stay bit-identical to t=8; t=16 refreshes.
+            by_t = {t_p: dm for t_p, _, dm in push_snaps}
+            self.assertIn(2, by_t)
+            self.assertIn(8, by_t)
+            for mid_t in (4, 6):
+                if mid_t in by_t:
+                    self.assertEqual(by_t[mid_t], by_t[2], f"deep weights drifted at non-refresh t={mid_t}")
+            for mid_t in (10, 12, 14):
+                if mid_t in by_t:
+                    self.assertEqual(by_t[mid_t], by_t[8], f"deep weights drifted at non-refresh t={mid_t}")
+
+            # Flow-only & stay-only filtering on L2 (which changes rungs at t=8, 12, 16)
+            holds_l2 = [r for r in log if r["type"] == "hold" and r["level"] == 2]
+            self.assertTrue(holds_l2)
+            for h in holds_l2:
+                self.assertAlmostEqual(h["res_bill_per_turn"], (h["R"] + h["M"]) / h["turns"], places=12)
+            # Some L2 holds changed rungs -> must be excluded (res_used == 0)
+            self.assertTrue(any(h["res_used"] == 0 for h in holds_l2))
+            self.assertEqual(len(tr.deep_learners[2].holds), sum(h["res_used"] for h in holds_l2))
+            # L1 never changes rungs -> all settled stays used
+            holds_l1 = [r for r in log if r["type"] == "hold" and r["level"] == 1]
+            self.assertTrue(all(h["res_used"] == 1 for h in holds_l1))
+            self.assertEqual(len(tr.deep_learners[1].holds), len(holds_l1))
+
+            # Levels finish record logs every non-default Stage 2 setting
+            levels = next(r for r in log if r["type"] == "levels")
+            self.assertEqual(levels["deep_spread_mode"], "local")
+            self.assertEqual(levels["deep_res_bill"], "flow")
+            self.assertEqual(levels["deep_res_stay_only"], 1)
+            self.assertEqual(levels["deep_ts_use_slow_features"], 0)
+            self.assertEqual(levels["deep_slow_min_scale"], 0.05)
+            self.assertEqual(levels["deep_ts_eff_turns"], 16.0)
+            self.assertEqual(levels["deep_ts_decay_turns"], 96.0)
+            self.assertEqual(levels["deep_refresh_turns"], 8)
+
+    def test_stay_only_skips_gliding_holds_even_on_same_rung(self):
+        """Even when rung_m stays unchanged across a hold [t0, t1], any turn
+        t in [t0, t1) where applied_m != rung_m (mid-glide or order clamp) must
+        be marked res_used == 0 and excluded from RungThompsonLearner."""
+        def glide_l1_at_t5(t, rm, am):
+            if t == 5:
+                am[1] = 0.85  # L1 hold [5, 7] has rung_m == 1.0 but applied_m[5] == 0.85
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tr, log = self._run_tr(
+                tmp,
+                applied_override=glide_l1_at_t5,
+                deep_res_bill="flow",
+                deep_res_stay_only=1,
+                deep_spread_mode="local",
+                deep_ts_use_slow_features=0,
+            )
+            holds_l1 = [r for r in log if r["type"] == "hold" and r["level"] == 1]
+            glide_hold = next(h for h in holds_l1 if h["t0"] == 5 and h["t1"] == 7)
+            self.assertEqual(glide_hold["res_used"], 0)
+            other_holds = [h for h in holds_l1 if not (h["t0"] == 5 and h["t1"] == 7)]
+            self.assertTrue(all(h["res_used"] == 1 for h in other_holds))
+            self.assertEqual(len(tr.deep_learners[1].holds), len(other_holds))
 
 
 if __name__ == "__main__":

@@ -278,23 +278,78 @@ class _HoldObs:
     slow_x: list[float]
     r_held: int
     b_bar: float
+    turns: int = 1
+    t_end: int = 0
+
+
+class LocalDiffSpread:
+    """Strictly causal local noise estimator via successive differences:
+        sigma_loc = sqrt(0.5 * mean((x_k - x_{k-1})^2))
+    Immune to secular drift and phase shifts. Prefers consecutive settled
+    observations from the same group (same target rung), falling back cleanly
+    to all consecutive finite pairs before enough same-group pairs exist."""
+
+    def __init__(self) -> None:
+        self._prev_val: float | None = None
+        self._prev_group: int | None = None
+        self._prev_settled: bool = False
+        self.same_n: int = 0
+        self.same_sum_d2: float = 0.0
+        self.all_n: int = 0
+        self.all_sum_d2: float = 0.0
+
+    def add(self, val: float, group: int | None = None, settled: bool = True) -> None:
+        if not math.isfinite(val):
+            return
+        v = float(val)
+        if self._prev_val is not None:
+            d2 = (v - self._prev_val) ** 2
+            self.all_n += 1
+            self.all_sum_d2 += d2
+            if (settled and self._prev_settled
+                    and (group is None or group == self._prev_group)):
+                self.same_n += 1
+                self.same_sum_d2 += d2
+        self._prev_val = v
+        self._prev_group = group
+        self._prev_settled = bool(settled)
+
+    def std(self, min_pairs: int = 2) -> float | None:
+        if self.same_n >= min_pairs:
+            s = math.sqrt(0.5 * self.same_sum_d2 / self.same_n)
+            if math.isfinite(s) and s > MIN_SPREAD:
+                return s
+        if self.all_n >= min_pairs:
+            s = math.sqrt(0.5 * self.all_sum_d2 / self.all_n)
+            if math.isfinite(s) and s > MIN_SPREAD:
+                return s
+        return None
 
 
 class RungThompsonLearner:
     """Per-level Bayesian linear regression (Thompson Sampling) over
-    phi = [1, slow_5_scaled] for each of `n_rungs` target rungs.
+    phi = [1, slow_5_scaled] (or intercept-only phi = [1] when
+    `use_slow_features=False`) for each of `n_rungs` target rungs.
 
-    Trained online on each closed hold's per-turn mean `Bill_clean` (`b_bar`,
-    money/turn, higher = worse) for the rung `r_held` actually held during
-    that hold.
+    Trained online on each closed hold's per-turn cost (`b_bar`, money/turn,
+    higher = worse) for the rung `r_held` actually held during that hold.
+
+    Optional general autocorrelation & non-stationarity weighting:
+    - `eff_turns > 0`: scales each hold's likelihood weight by
+      `min(1.0, turns / eff_turns)` so correlated short holds do not overstate
+      effective sample size relative to the prior.
+    - `decay_half_life > 0`: applies exponential recency decay
+      `0.5 ** (max(0, t_now - t_end) / decay_half_life)` to both the weighted
+      baseline centre `c_j` and the posterior likelihood, preventing secular
+      drift or workload phase changes from confounding old and recent rungs.
 
     Bayesian prior on rung r's weights theta_r = [bias_r, w_r]:
         theta_r ~ N(theta_{0,r}, diag(1/prior_prec, 1/slope_prec, ...))
     where theta_{0,r} = [prior_score_r, 0, ..., 0]. Writing
     delta_theta_r = theta_r - theta_{0,r}, we fit delta_theta_r on the
-    baseline-centred residual targets:
+    weighted baseline-centred residual targets:
         e_k = -b_bar_k - prior_money_per_turn[r_k]
-        c_j = mean_k(e_k)
+        c_j = sum(w_k * e_k) / sum(w_k)
         y_res_k = (e_k - c_j) / lspread_turn
     so that:
     - Before any hold closes: delta_theta_r = 0 (clean cold start on prior).
@@ -302,42 +357,62 @@ class RungThompsonLearner:
       all rungs regardless of visitation proportions, so unvisited rungs stay
       unbiased relative to visited rungs.
     - As holds accumulate for rung r, posterior mean interpolates smoothly from
-      prior_score_r to the observed per-turn mean Bill_clean, overriding any
-      prior bias without double-counting.
+      prior_score_r to the observed per-turn cost, overriding any prior bias
+      without double-counting.
     """
 
     def __init__(self, n_rungs: int, n_slow: int = 5, obs_std: float = 1.0,
                  prior_prec: float = 4.0, slope_prec: float = 16.0,
-                 ts_scale: float = 1.0):
+                 ts_scale: float = 1.0, *,
+                 use_slow_features: bool = True,
+                 eff_turns: float = 0.0,
+                 decay_half_life: float = 0.0):
         if n_rungs < 1 or n_slow < 1:
             raise ValueError("n_rungs and n_slow must be >= 1")
         if not (obs_std > 0 and prior_prec > 0 and slope_prec > 0 and ts_scale >= 0):
             raise ValueError("obs_std, prior_prec, slope_prec must be > 0 and ts_scale >= 0")
+        if not (math.isfinite(eff_turns) and eff_turns >= 0.0
+                and math.isfinite(decay_half_life) and decay_half_life >= 0.0):
+            raise ValueError("eff_turns and decay_half_life must be finite >= 0")
         self.n_rungs = int(n_rungs)
         self.n_slow = int(n_slow)
-        self.dim = 1 + self.n_slow
+        self.use_slow_features = bool(use_slow_features)
+        self.dim = (1 + self.n_slow) if self.use_slow_features else 1
         self.obs_std = float(obs_std)
         self.prior_prec = float(prior_prec)
         self.slope_prec = float(slope_prec)
         self.ts_scale = float(ts_scale)
+        self.eff_turns = float(eff_turns)
+        self.decay_half_life = float(decay_half_life)
         self.holds: list[_HoldObs] = []
         self.counts = [0] * self.n_rungs
         self._z: list[np.ndarray] | None = None
         self.delta_theta = [np.zeros(self.dim, dtype=np.float64) for _ in range(self.n_rungs)]
         self.draws = 0
 
-    def add_hold(self, slow_x: list[float], r_held: int, b_bar: float) -> None:
+    def add_hold(self, slow_x: list[float], r_held: int, b_bar: float, *,
+                 turns: int = 1, t_end: int = 0) -> None:
         if not (0 <= r_held < self.n_rungs):
             raise ValueError(f"r_held {r_held} out of range [0, {self.n_rungs})")
         if not math.isfinite(b_bar):
             return
-        self.holds.append(_HoldObs(list(slow_x[:self.n_slow]), int(r_held), float(b_bar)))
+        self.holds.append(_HoldObs(
+            list(slow_x[:self.n_slow]), int(r_held), float(b_bar),
+            turns=max(1, int(turns)), t_end=int(t_end),
+        ))
         self.counts[r_held] += 1
 
     def _prior_prec_diag(self) -> np.ndarray:
         d = np.full(self.dim, self.slope_prec, dtype=np.float64)
         d[0] = self.prior_prec
         return d
+
+    def _hold_weight(self, h: _HoldObs, t_now: int | None) -> float:
+        w = min(1.0, float(h.turns) / self.eff_turns) if self.eff_turns > 0.0 else 1.0
+        if self.decay_half_life > 0.0 and t_now is not None:
+            age = max(0.0, float(t_now - h.t_end))
+            w *= 0.5 ** (age / self.decay_half_life)
+        return w
 
     def fit_posteriors(
         self,
@@ -346,6 +421,8 @@ class RungThompsonLearner:
         slow_mean: list[float],
         slow_scale: list[float],
         clip: float,
+        *,
+        t_now: int | None = None,
     ) -> tuple[list[np.ndarray], list[np.ndarray], float]:
         """Compute exact Bayesian linear posterior (mean, cov) of residual
         delta_theta_r for every rung r, plus baseline centre c_j (money/turn)."""
@@ -356,17 +433,26 @@ class RungThompsonLearner:
             return ([np.zeros(self.dim, dtype=np.float64) for _ in range(self.n_rungs)],
                     [cov0.copy() for _ in range(self.n_rungs)],
                     0.0)
+        weights = [self._hold_weight(h, t_now) for h in self.holds]
+        w_tot = sum(weights)
+        if not (math.isfinite(w_tot) and w_tot > 0.0):
+            return ([np.zeros(self.dim, dtype=np.float64) for _ in range(self.n_rungs)],
+                    [cov0.copy() for _ in range(self.n_rungs)],
+                    0.0)
         errors = [-h.b_bar - float(prior_money_pt[h.r_held]) for h in self.holds]
-        c_j = sum(errors) / len(errors)
+        c_j = sum(w * e for w, e in zip(weights, errors)) / w_tot
         inv_var = 1.0 / (self.obs_std * self.obs_std)
         eye = np.eye(self.dim, dtype=np.float64)
-        by_rung: list[list[tuple[np.ndarray, float]]] = [[] for _ in range(self.n_rungs)]
-        for h, e in zip(self.holds, errors):
+        by_rung: list[list[tuple[np.ndarray, float, float]]] = [[] for _ in range(self.n_rungs)]
+        for h, w, e in zip(self.holds, weights, errors):
+            if not (w > 0.0):
+                continue
             phi = np.empty(self.dim, dtype=np.float64)
             phi[0] = 1.0
-            phi[1:] = scale_slow(h.slow_x, slow_mean, slow_scale, clip)
+            if self.use_slow_features:
+                phi[1:] = scale_slow(h.slow_x, slow_mean, slow_scale, clip)
             y_res = (e - c_j) / lspread_turn
-            by_rung[h.r_held].append((phi, y_res))
+            by_rung[h.r_held].append((phi, y_res, w))
         means, covs = [], []
         for r in range(self.n_rungs):
             obs = by_rung[r]
@@ -374,10 +460,11 @@ class RungThompsonLearner:
                 means.append(np.zeros(self.dim, dtype=np.float64))
                 covs.append(cov0.copy())
                 continue
-            X = np.stack([p for p, _ in obs], axis=0)
-            y = np.array([v for _, v in obs], dtype=np.float64)
-            Lam = lam0 + inv_var * (X.T @ X)
-            rhs = inv_var * (X.T @ y)
+            X = np.stack([p for p, _, _ in obs], axis=0)
+            y = np.array([v for _, v, _ in obs], dtype=np.float64)
+            w_arr = np.array([wt for _, _, wt in obs], dtype=np.float64)
+            Lam = lam0 + inv_var * (X.T @ (w_arr[:, None] * X))
+            rhs = inv_var * (X.T @ (w_arr * y))
             mean_r = np.linalg.solve(Lam, rhs)
             cov_r = np.linalg.solve(Lam, eye)
             cov_r = 0.5 * (cov_r + cov_r.T)
@@ -395,6 +482,7 @@ class RungThompsonLearner:
         *,
         redraw: bool = False,
         rng: np.random.Generator | None = None,
+        t_now: int | None = None,
     ) -> bool:
         """Keep `delta_theta` synchronized with newly frozen `(prior_money_pt,
         lspread_turn, slow_mean, slow_scale)` on every push while pinning the
@@ -425,7 +513,9 @@ class RungThompsonLearner:
         elif self._z is None:
             self.delta_theta = [np.zeros(self.dim, dtype=np.float64) for _ in range(self.n_rungs)]
             return False
-        means, covs, _ = self.fit_posteriors(prior_money_pt, lspread_turn, slow_mean, slow_scale, clip)
+        means, covs, _ = self.fit_posteriors(
+            prior_money_pt, lspread_turn, slow_mean, slow_scale, clip, t_now=t_now,
+        )
         eye = np.eye(self.dim, dtype=np.float64)
         updated = []
         for r in range(self.n_rungs):
@@ -453,12 +543,14 @@ class RungThompsonLearner:
         slow_scale: list[float],
         clip: float,
         rng: np.random.Generator,
+        *,
+        t_now: int | None = None,
     ) -> bool:
         """Draw a fresh posterior Thompson sample for every rung from `rng`.
         Before the first hold closes, leaves delta_theta at 0 (clean cold start)
         and returns False."""
         return self.sync(prior_money_pt, lspread_turn, slow_mean, slow_scale,
-                         clip, redraw=True, rng=rng)
+                         clip, redraw=True, rng=rng, t_now=t_now)
 
     def export_params(self, prior_score: list[float]) -> tuple[list[float], list[list[float]]]:
         """Fold `prior_score[r]` into `bias[r]` and return (bias[R], w[R][n_slow])."""
@@ -468,5 +560,8 @@ class RungThompsonLearner:
             dt = self.delta_theta[r]
             b = p + float(dt[0])
             bias.append(b if math.isfinite(b) else 0.0)
-            weights.append([float(v) if math.isfinite(v) else 0.0 for v in dt[1:]])
+            if self.use_slow_features:
+                weights.append([float(v) if math.isfinite(v) else 0.0 for v in dt[1:]])
+            else:
+                weights.append([0.0] * self.n_slow)
         return bias, weights

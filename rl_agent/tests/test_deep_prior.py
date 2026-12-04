@@ -423,6 +423,106 @@ class RungThompsonLearnerTest(unittest.TestCase):
             np.testing.assert_array_equal(a, b)
         self.assertEqual(rng_a.standard_normal(), rng_b.standard_normal())
 
+    def test_local_diff_spread_immune_to_drift_and_prefers_settled_same_group(self):
+        sp = DP.LocalDiffSpread()
+        self.assertIsNone(sp.std())
+        # Strong linear drift (0 -> 100) + tiny alternating local noise (+/- 0.5, diff = +/-1 => sigma_loc ~ 0.707)
+        for k in range(80):
+            drift = 1.25 * k
+            noise = 0.5 if (k % 2 == 0) else -0.5
+            sp.add(drift + noise, group=0, settled=True)
+        loc = sp.std()
+        self.assertIsNotNone(loc)
+        # Global std of 0..100 is ~29, whereas local diff std stays ~1.1 (true local diff)
+        self.assertLess(loc, 2.0)
+        self.assertGreater(loc, 0.5)
+
+        # Prefers settled same-group pairs over large cross-group / unsettled jumps
+        sp2 = DP.LocalDiffSpread()
+        sp2.add(10.0, group=0, settled=True)
+        sp2.add(10.2, group=0, settled=True)   # same pair 1: d=0.2
+        sp2.add(50.0, group=1, settled=False)  # huge transition jump (unsettled, diff group)
+        sp2.add(10.0, group=0, settled=False)  # unsettled return
+        sp2.add(10.0, group=0, settled=True)
+        sp2.add(10.2, group=0, settled=True)   # same pair 2: d=0.2
+        # Same-group settled std = sqrt(0.5 * 0.04) = 0.1414 (completely unaffected by the 50.0 jump!)
+        self.assertAlmostEqual(sp2.std(min_pairs=2), math.sqrt(0.5 * 0.04), places=12)
+        # Non-finite ignored; zero variance returns None
+        sp3 = DP.LocalDiffSpread()
+        for _ in range(4):
+            sp3.add(5.0, group=0, settled=True)
+        sp3.add(math.nan, group=0, settled=True)
+        self.assertIsNone(sp3.std())
+
+    def test_intercept_only_eff_turns_and_recency_decay(self):
+        # 1. Intercept-only exports zero slopes even with varying slow_x and ts_scale > 0
+        lr = DP.RungThompsonLearner(
+            n_rungs=5, n_slow=5, obs_std=1.0, prior_prec=2.0, slope_prec=16.0,
+            ts_scale=0.3, use_slow_features=False, eff_turns=16.0, decay_half_life=96.0,
+        )
+        self.assertEqual(lr.dim, 1)
+        for k in range(10):
+            lr.add_hold([float(k), -float(k), 1.0, 2.0, 3.0], 2, 10.0, turns=4, t_end=4 * (k + 1))
+        self.assertTrue(lr.redraw([0.0] * 5, 1.0, [0.0] * 5, [1.0] * 5, 5.0,
+                                  np.random.default_rng(5), t_now=40))
+        bias, w = lr.export_params([0.0] * 5)
+        self.assertEqual(w, [[0.0] * 5 for _ in range(5)])
+        self.assertTrue(all(math.isfinite(b) for b in bias))
+
+        # 2. Exact eff_turns weighting: 8 holds of 4 turns with eff_turns=16 -> total weight W = 2.0
+        lr_w = DP.RungThompsonLearner(
+            n_rungs=5, n_slow=5, obs_std=1.0, prior_prec=2.0,
+            ts_scale=0.0, use_slow_features=False, eff_turns=16.0, decay_half_life=0.0,
+        )
+        for k in range(8):
+            lr_w.add_hold([0.0] * 5, 2, 10.0, turns=4, t_end=4 * (k + 1))
+            lr_w.add_hold([0.0] * 5, 4, 8.0, turns=4, t_end=4 * (k + 1))
+        means, covs, _ = lr_w.fit_posteriors([0.0] * 5, 1.0, [0.0] * 5, [1.0] * 5, 5.0)
+        # Each rung has W = 8 * (4/16) = 2.0, y_res(2) = -1, y_res(4) = +1, shrink = 2/(2+2) = 0.5
+        self.assertAlmostEqual(float(means[4][0]), 0.5, places=12)
+        self.assertAlmostEqual(float(means[2][0]), -0.5, places=12)
+        self.assertAlmostEqual(float(covs[4][0, 0]), 1.0 / 4.0, places=12)
+
+        # 3. Heavy secular drift invariance: early x1 holds decay away while staying on x0.5
+        lr_d = DP.RungThompsonLearner(
+            n_rungs=5, n_slow=5, obs_std=1.0, prior_prec=2.0,
+            ts_scale=0.0, use_slow_features=False, eff_turns=16.0, decay_half_life=96.0,
+        )
+        ls = 3.5e-6
+        prior_pt = [3.6e-6, 2.0e-6, 0.0, -3.0e-6, -6.0e-6]
+        prior_sc = [v / ls for v in prior_pt]
+        rng = np.random.default_rng(7)
+        for t in range(4, 604, 4):
+            r = 2 if t <= 16 else 0
+            drift = 5e-5 + 8e-5 * (t / 600.0)
+            b_true = drift - prior_pt[r] + float(rng.normal(0, 0.2 * ls))
+            lr_d.add_hold([0.0] * 5, r, b_true, turns=4, t_end=t)
+            if t in (64, 128, 256, 384, 512, 600):
+                lr_d.redraw(prior_pt, ls, [0.0] * 5, [1.0] * 5, 5.0,
+                            np.random.default_rng(1), t_now=t)
+                b_out, _ = lr_d.export_params(prior_sc)
+                self.assertEqual(int(np.argmax(b_out)), 0, f"drifted off 0.5 at t={t}: {b_out}")
+
+        # 4. Wrong-prior override still works cleanly with eff_turns + recency decay
+        lr_wp = DP.RungThompsonLearner(
+            n_rungs=5, n_slow=5, obs_std=1.0, prior_prec=2.0,
+            ts_scale=0.0, use_slow_features=False, eff_turns=16.0, decay_half_life=96.0,
+        )
+        for t in range(4, 260, 4):
+            r = 0 if ((t // 32) % 2 == 0) else 2
+            true_sav = -2.0 * ls if r == 0 else 0.0
+            lr_wp.add_hold([0.0] * 5, r, 5e-5 - true_sav, turns=4, t_end=t)
+        lr_wp.redraw(prior_pt, ls, [0.0] * 5, [1.0] * 5, 5.0,
+                     np.random.default_rng(1), t_now=256)
+        b_wp, _ = lr_wp.export_params(prior_sc)
+        self.assertGreater(b_wp[2], b_wp[0])
+
+        # 5. Bad constructor args rejected
+        for kw in (dict(eff_turns=-1.0), dict(decay_half_life=-1.0),
+                   dict(eff_turns=math.nan), dict(decay_half_life=math.inf)):
+            with self.assertRaises(ValueError):
+                DP.RungThompsonLearner(n_rungs=5, n_slow=5, **kw)
+
 
 if __name__ == "__main__":
     unittest.main()
