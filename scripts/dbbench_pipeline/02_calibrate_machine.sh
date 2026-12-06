@@ -64,6 +64,103 @@ else PY="$PROJECT_ROOT/$PYTHON_VENV/bin/python"; fi
 [[ -x "$PY" ]] || PY="$(command -v python3)"
 PYTHON="$PY"   # config.sh's programme1_load_operations reads it
 DB_BENCH="$DBBENCH_BUILD_DIR/db_bench"
+
+# 02_calibrate_machine.sh workers SPEC, from the prime: the calibration spec
+# (lib/calibration_spec.py: which machine of worker_private_ip.txt calibrates
+# which T, and which workloads) on every machine it names at once, each in
+# tmux session fleet-calibrate there (lib/workers.sh). A machine runs its T
+# one after another, each a calibration of its own into
+# ~/node_ops/machine-cal/<name>-T<T> (CAL_TAG <tag>t<T>), NVME the
+# repository's db/ there (ALLOW_ROOT_DISK=1, as the batches run). It prints
+# one line when its last T ends; last line MACHINE_CAL_EXIT=0 when every
+# machine calibrated every T, else 5.
+if [[ "${1:-}" == workers ]]; then
+  [[ -n "${2:-}" && -z "${3:-}" ]] || { echo "usage: $0 workers <calibration spec.json>" >&2; exit 2; }
+  [[ "${CONFIRM_MACHINE_CALIBRATION:-}" == YES ]] || {
+    echo "This calibrates every machine the spec names (hours each; nothing else may run" \
+         "there). Set CONFIRM_MACHINE_CALIBRATION=YES to start." >&2
+    exit 2
+  }
+  WORKERS_STEP=02
+  # shellcheck source=lib/workers.sh
+  source "$LIB/workers.sh"
+  workers_load
+  plan="$(for i in "${!WORKER_IPS[@]}"; do echo "${WORKER_INDEXES[$i]} ${WORKER_IPS[$i]}"; done |
+          "$PY" "$LIB/calibration_spec.py" "$2")" || exit 2
+  declare -A CAL_SET=() CAL_TS=()
+  WORKER_INDEXES=()
+  WORKER_IPS=()
+  while read -r kind key value; do
+    case "$kind" in
+      set) CAL_SET[$key]="$value" ;;
+      machine)
+        read -r ip ts <<< "$value"
+        WORKER_INDEXES+=("$key")
+        WORKER_IPS+=("$ip")
+        CAL_TS[$ip]="$ts" ;;
+    esac
+  done <<< "$plan"
+  home_path() {  # a spec's path as the job writes it: ~/ becomes the machine's $HOME
+    if [[ "$1" == "~/"* ]]; then echo "\"\$HOME/${1#\~/}\""; else printf '%q' "$1"; fi
+  }
+  calibrate_job() {  # $1 = the machine's T values: the job's script
+    local root T clog short=""
+    root="$(printf %q "$WORKERS_REMOTE_ROOT")"
+    [[ "${CAL_SET[preflight]}" == 1 ]] || short="PREFLIGHT_SHORT_RUN_MAX_M=${CAL_SET[ops]##*:}"
+    echo 'ulimit -n "$(ulimit -Hn)" 2>/dev/null'
+    echo "cd $root || exit 1"
+    echo 'all=0'
+    for T in $1; do
+      clog="\"\$HOME/node_ops/fleet-jobs/calibrate-T$T.log\""
+      echo "env CONFIRM_MACHINE_CALIBRATION=YES NVME=$root/db ALLOW_ROOT_DISK=1 CAL_T=$T" \
+           "CAL_OPS=$(printf %q "${CAL_SET[ops]}") CAL_TAG=${CAL_SET[tag]}t$T" \
+           "MACHINE_CAL_DIR=\"\$HOME/node_ops/machine-cal/${CAL_SET[name]}-T$T\"" \
+           "CAL_SETTING=${CAL_SET[setting]} BASE_PRICES_FILE=$(home_path "${CAL_SET[base_prices]}")" \
+           "PRICES_FILE=$(home_path "${CAL_SET[prices]}") $short" \
+           "bash scripts/dbbench_pipeline/02_calibrate_machine.sh > $clog 2>&1"
+      echo 'rc=$?'
+      echo "reason=\$(grep -a -E '^\\[38\\]|FAILED' $clog | tail -n 1)"
+      echo "echo \"CAL T$T MACHINE_CAL_EXIT=\$rc \$reason\""
+      echo '[ "$rc" = 0 ] || all=1'
+    done
+    echo 'exit $all'
+  }
+  calibrate_worker() {  # $1 = index, $2 = IP, $3 = log
+    local ip="$2" log="$3" host why="" started="$SECONDS" rc=0 T line ok=() bad=()
+    WORKERS_WHY=""
+    : > "$log"
+    if ! host="$(workers_reach "$ip" "$log")"; then
+      why="$host"
+      host=""
+    else
+      workers_job "$ip" fleet-calibrate "$log" "$(calibrate_job "${CAL_TS[$ip]}")" || rc=$?
+      if [[ -n "$WORKERS_WHY" ]]; then
+        why="$WORKERS_WHY"
+      else
+        for T in ${CAL_TS[$ip]}; do
+          line="$(grep -a "^CAL T$T MACHINE_CAL_EXIT=" "$log" | tail -n 1 || true)"
+          if [[ "$line" == "CAL T$T MACHINE_CAL_EXIT=0"* ]]; then
+            ok+=("T$T")
+          elif [[ -z "$line" ]]; then
+            bad+=("T$T did not run")
+          else
+            bad+=("T$T ${line#CAL T$T }")
+          fi
+        done
+        if (( ${#bad[@]} )); then
+          why="$(printf '%s; ' "${bad[@]}")"
+          why="${why%; }"
+        elif [[ "$rc" != 0 ]]; then
+          why="the job ended with exit $rc"
+        fi
+      fi
+    fi
+    workers_report "$ip" "$host" "$why" "calibrated $(printf '%s, ' "${ok[@]}" | sed 's/, $//') (${CAL_SET[ops]}; ~/node_ops/machine-cal/${CAL_SET[name]}-T<T>)" \
+      "$log" "$started"
+  }
+  workers_run_all calibrate_worker calibrate calibrated MACHINE_CAL_EXIT 5
+fi
+
 CAL_T="${CAL_T:-}"
 CAL_SETTING="${CAL_SETTING:-128:4}"
 CAL_OPS="${CAL_OPS:-W1:40 W2:40 W3:40 W4:40 W5:40}"

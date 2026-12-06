@@ -10,6 +10,10 @@ PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
 source "$LIB/config.sh"
+# The suites start pipeline steps against stub machines. An operator's
+# CONFIRM_* (exported by the 01 or 02 that runs this) must not reach them, or
+# a test of a refusal without confirmation sees a confirmed run instead.
+unset "${!CONFIRM_@}"
 
 if [[ "$PYTHON_VENV" = /* ]]; then
   PYTHON="$PYTHON_VENV/bin/python"

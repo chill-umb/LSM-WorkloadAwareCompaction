@@ -6,11 +6,27 @@ is `git show 6ed3323:scripts/dbbench_pipeline/README.md`; the map from the old s
 
 ## The loop
 
+All three `workers` modes (`lib/workers.sh`) read `worker_private_ip.txt` in the repository: one machine per line,
+`<index> <ip>` (or a bare IP), blank lines and `#` comments skipped; a listed address of the prime runs on the prime.
+They need `CONFIRM_PREFLIGHT_VERIFICATION=YES` / `CONFIRM_MACHINE_CALIBRATION=YES` as the single-machine runs do. The
+long ones keep going on the machines if the prime's terminal closes; running the same command again waits for the
+running sessions. Logs: `~/node_ops/fleet/<step>-<time>/<ip>.log` on the prime.
+
+The calibration spec (`config/calibration_spec.json`, checked by `lib/calibration_spec.py`): `"workloads"` (W1-W5)
+and `"machines"`, each machine's index in `worker_private_ip.txt` with its T values (`{"1": [2, 3], "2": [4]}`);
+optional `"ops_m"` (40), `"name"` (`this-machine`: a batch finds `this-machine-T<T>` by itself; another name, its
+spec names the folder), `"setting"` (`128:4`), `"base_prices"`, `"prices"` (`~/node_ops/prices/...v5.json`) and
+`"preflight"` (1; 0 = the machines have no pass marker). Calibration reads `c_set` from the preflight's step 5, so the
+preflight comes first.
+
 | When | Step | Where | What it does |
 |---|---|---|---|
 | once per machine | `00_setup_machine.sh [check]` | each machine | packages, GCC 14, CPU settings kept across reboots, venv; `check` changes nothing |
+| new machines | `00_setup_machine.sh workers [check]` | the prime | every machine in `worker_private_ip.txt` (one per line, IP last), all at once: copies the repo (no `db/`, preflight evidence, keys) and `~/node_ops/prices`, runs `00` there; one SUCCESS/FAILED line per machine as it ends |
 | first, then every round | `01_preflight.sh` | each machine | rebuilds RocksDB, db_bench and the plugin, runs the tests and short test runs, writes the pass marker |
+| new machines | `01_preflight.sh workers` | the prime | the preflight on every machine of `worker_private_ip.txt` at once, each in tmux `fleet-preflight` there; one line per machine as it ends, with the steps it skipped |
 | once per machine | `02_calibrate_machine.sh` | each machine | measures the machine's prices, q̄ per workload and `c_set` (~2.5 h), sealed to the machine |
+| new machines | `02_calibrate_machine.sh workers config/calibration_spec.json` | the prime | each machine the spec names calibrates its T values one after another (tmux `fleet-calibrate` there), into `~/node_ops/machine-cal/<name>-T<T>`; one line per machine as it ends |
 | every round | `10_run_batch.py SPEC MACHINE` | each machine | one machine's part of a batch: preflight, the whole queue checked, the blocks, the checks, the run summaries |
 | every round | `11_machines.py SPEC deploy\|start\|status\|collect` | prime | drives every machine of the spec |
 | every round | `12_report.py SPEC` | prime | the standard report |
@@ -86,8 +102,8 @@ start the plugin would refuse is caught here, not after the batch.
   smoke stops that machine.
 - **Machines.** A machine's calibration is its own sealed one: `~/node_ops/machine-cal/this-machine-T<T>`
   where it calibrated several T, else `this-machine`. A spec may name one (`"calibration"`).
-  `"preflight": false` runs that machine with `--no-preflight` (the owner's call when a parity check stays
-  undecided).
+  `"preflight": false` runs that machine with `--no-preflight` (the owner's call; the preflight has no parity
+  runs since 2026-12-05).
 
 Results go to `db/<name>/<tag>-<priority>-<W>/T<T>-l1<MiB>-k<K>/<ops>M/T<T>/<arm>/`. The runner's log is
 `~/node_ops/<name>.log`; its last lines are `SKIPPED=<blocks not started>` and `EXIT=<failed runs>`, or
@@ -187,7 +203,7 @@ The turn settings' optional plugin flags are `turn_compact_step`, `turn_guard_ad
 | `run_experiment.sh` | one matrix of db_bench runs (arms, sizes, T), with every check of a run |
 | `preload_tree.sh`, `tree_identity.py` | a setting's preloaded tree, and its identity |
 | `build_rocksdb.sh`, `build_db_bench.sh`, `build_test_trees.sh`, `build_stock_db_bench.sh` | the builds the preflight runs |
-| `check_actuation.py`, `check_native_parity.sh/.py`, `check_suite_generator.sh` | the preflight's checks (ACT-1, ACT-4/ARCH-5, the suite generator) |
+| `check_actuation.py`, `check_native_parity.sh/.py`, `check_suite_generator.sh` | the preflight's checks (ACT-1, the suite generator); parity (ACT-4/ARCH-5) by hand only since 2026-12-05 |
 | `check_plugin_run.py`, `check_turn_run.py`, `level_reads.py` | a controller run's checks (logs, masks, ACT-3, fallback; the turn learner's pushes, ARCH-1, ARCH-6) |
 | `run_summary.py`, `batch_spec.py` | one run's standard summary and the cross-run sums; the spec |
 | `summarize_runs.py` | db_bench's own numbers per run (summary.csv: RA, WA, SA, latency, throughput, stalls) |

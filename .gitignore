@@ -97,6 +97,8 @@ gate1
 *.json
 !config/research_objective_contract.json
 !config/admission_test.json
+# 02_calibrate_machine.sh workers' calibration spec (lib/calibration_spec.py).
+!config/calibration_spec.json
 # The controller arms' inputs (03, plugin_config.py): D-18's bounds and the
 # Gate N3 settings, committed when preregistered.
 !config/action_bounds.json

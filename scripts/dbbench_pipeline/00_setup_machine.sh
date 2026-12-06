@@ -7,6 +7,20 @@
 #   00_setup_machine.sh check    change nothing: report every item and
 #                                       exit 1 if one is not ready (after a
 #                                       reboot, or before a long run)
+#   00_setup_machine.sh workers [check]
+#                                from the prime: every machine listed in
+#                                worker_private_ip.txt, all at once (below)
+#
+# workers: the machines of worker_private_ip.txt, at once (lib/workers.sh:
+# the list's format, SSH, the result lines and logs). Setting up first copies
+# this repository to the same path there (rsync -aH, so the venv and the build
+# trees come too) without db/, this node's preflight evidence, keys and the
+# worker list, and ~/node_ops/prices (02's price inputs) when it exists; then
+# runs this script there and refreshes git's file cache in the repository and
+# lib/rocksdb (a copied tree's stale cache stamps HAS_GIT_CHANGES 1 into the
+# next build and changes the binary's identity). `workers check` copies
+# nothing and runs `check` there. Last line SETUP_EXIT=0 when every machine is
+# ready.
 #
 # Every item is checked first and changed only when it is not ready, so a
 # re-run on a prepared node changes nothing. Setting up refuses while a
@@ -61,10 +75,13 @@
 # let the tests point the script at a fake tree.
 set -Eeuo pipefail
 
+usage() { echo "usage: $0 [check] | $0 workers [check]" >&2; exit 2; }
 MODE="${1:-setup}"
 case "$MODE" in
   setup|check) ;;
-  *) echo "usage: $0 [check]" >&2; exit 2 ;;
+  workers) WORKERS_MODE="${2:-setup}"
+           [[ "$WORKERS_MODE" == setup || "$WORKERS_MODE" == check ]] || usage ;;
+  *) usage ;;
 esac
 
 PIPELINE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -73,6 +90,61 @@ PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
 source "$LIB/config.sh"
+
+# --- workers: every machine of worker_private_ip.txt, from the prime ------------
+
+# $1 = index, $2 = IP, $3 = log: copy the repository and ~/node_ops/prices
+# there (setup only), run this script there, refresh git's file cache.
+setup_worker() {
+  local ip="$2" log="$3" host why="" started="$SECONDS" root word
+  local target="$MACHINES_USER@$2"
+  root="$(printf %q "$WORKERS_REMOTE_ROOT")"
+  : > "$log"
+  if ! host="$(workers_reach "$ip" "$log")"; then
+    why="$host"
+    host=""
+  elif workers_is_self "$ip"; then
+    bash "$PIPELINE_DIR/00_setup_machine.sh" "$WORKERS_MODE" >> "$log" 2>&1 || true
+  else
+    if [[ "$WORKERS_MODE" == setup ]]; then
+      local build="${DBBENCH_BUILD_DIR%/}" node_ops="${NODE_OPS_DIR:-$HOME/node_ops}"
+      local excludes=(--exclude=/db/ --exclude=/worker_private_ip.txt --exclude='/*.pem'
+                      --exclude='/.dbbench_pipeline_*')
+      [[ "$build" == /* ]] ||
+        excludes+=(--exclude="/$build/PREFLIGHT_PASSED" --exclude="/$build/preflight/")
+      echo "[workers] copying the repository from $(hostname)" >> "$log"
+      if ! workers_on "$ip" "mkdir -p $root/db $(printf %q "$node_ops")" >> "$log" 2>&1 ||
+         ! rsync -aH -e "ssh ${WORKERS_SSH_OPTS[*]}" "${excludes[@]}" "$PROJECT_ROOT/" \
+             "$target:$WORKERS_REMOTE_ROOT/" >> "$log" 2>&1; then
+        why="copying the repository failed"
+      elif [[ -d "$node_ops/prices" ]] &&
+           ! rsync -a -e "ssh ${WORKERS_SSH_OPTS[*]}" "$node_ops/prices" "$target:$node_ops/" >> "$log" 2>&1; then
+        why="copying $node_ops/prices failed"
+      fi
+    fi
+    if [[ -z "$why" ]]; then
+      workers_on "$ip" "cd $root && bash scripts/dbbench_pipeline/00_setup_machine.sh $WORKERS_MODE" \
+        >> "$log" 2>&1 || true
+      [[ "$WORKERS_MODE" != setup ]] ||
+        workers_on "$ip" "cd $root && git update-index -q --refresh;
+          git -C lib/rocksdb update-index -q --refresh; true" >> "$log" 2>&1 || true
+    fi
+  fi
+  if [[ -z "$why" && "$(tail -n 1 "$log")" != SETUP_EXIT=0 ]]; then
+    why="$(grep -m1 '^Not ready:' "$log" || tail -n 1 "$log")"
+  fi
+  word="ready"
+  [[ "$WORKERS_MODE" != setup ]] || word="set up and ready"
+  workers_report "$ip" "$host" "$why" "$word" "$log" "$started"
+}
+
+if [[ "$MODE" == workers ]]; then
+  WORKERS_STEP=00
+  # shellcheck source=lib/workers.sh
+  source "$LIB/workers.sh"
+  workers_load
+  workers_run_all setup_worker "$WORKERS_MODE" ready SETUP_EXIT 1
+fi
 
 if ! command -v apt-get >/dev/null 2>&1; then
   echo "This script supports Ubuntu/Debian (apt-get) only." >&2
@@ -486,6 +558,6 @@ if (( ${#NOT_READY[@]} )); then
   exit 1
 fi
 echo
-echo "Node ready. Next: build_rocksdb.sh, build_db_bench.sh,"
-echo "build_test_trees.sh, then the preflight (13): README's node runbook."
+echo "Node ready. Next: 01_preflight.sh (it builds), then 02_calibrate_machine.sh:"
+echo "README's node runbook."
 echo "SETUP_EXIT=0"

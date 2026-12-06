@@ -3,8 +3,12 @@
 # order and writes the marker PREFLIGHT_PASSED, bound to the db_bench, plugin
 # and code hashes, which run_experiment.sh requires before any long run.
 #
-#   1 rebuild the Release db_bench (and the plugin)   4 parity, ACT-4 and ARCH-5,
-#   2 tier 1 and tier 2 suites                          and the evaluator smoke
+#   CONFIRM_PREFLIGHT_VERIFICATION=YES 01_preflight.sh           this machine
+#   CONFIRM_PREFLIGHT_VERIFICATION=YES 01_preflight.sh workers   from the prime:
+#       every machine of worker_private_ip.txt at once (below, lib/workers.sh)
+#
+#   1 rebuild the Release db_bench (and the plugin)   4 the evaluator smoke (no
+#   2 tier 1 and tier 2 suites                          parity runs since 2026-12-05)
 #   3 ACT-1 on the real binary                        5 controller smoke (turn_vdn)
 #                                                       and the plugin's fallbacks
 #                                                     6 the workload suite (D-29)
@@ -21,6 +25,47 @@ PROJECT_ROOT="$(cd "$PIPELINE_DIR/../.." && pwd)"
 cd "$PROJECT_ROOT"
 # shellcheck source=config.sh
 source "$LIB/config.sh"
+
+# 01_preflight.sh workers, from the prime: this preflight on every machine of
+# worker_private_ip.txt at once, each in tmux session fleet-preflight there
+# (lib/workers.sh). One line per machine as it ends, naming the steps it
+# skipped (a skipped step 5 leaves 02 without c_set); last line
+# PREFLIGHT_EXIT=0 when every machine passed.
+if [[ "${1:-}" == workers ]]; then
+  [[ "${CONFIRM_PREFLIGHT_VERIFICATION:-}" == YES ]] || {
+    echo "This runs the preflight on every machine of the worker list." \
+         "Set CONFIRM_PREFLIGHT_VERIFICATION=YES to start." >&2
+    exit 2
+  }
+  WORKERS_STEP=01
+  # shellcheck source=lib/workers.sh
+  source "$LIB/workers.sh"
+  preflight_worker() {  # $1 = index, $2 = IP, $3 = log
+    local ip="$2" log="$3" host why="" started="$SECONDS" rc=0 skipped
+    WORKERS_WHY=""
+    : > "$log"
+    if ! host="$(workers_reach "$ip" "$log")"; then
+      why="$host"
+      host=""
+    else
+      workers_job "$ip" fleet-preflight "$log" "ulimit -n \"\$(ulimit -Hn)\" 2>/dev/null
+cd $(printf %q "$WORKERS_REMOTE_ROOT") || exit 1
+CONFIRM_PREFLIGHT_VERIFICATION=YES bash scripts/dbbench_pipeline/01_preflight.sh" || rc=$?
+      if [[ -n "$WORKERS_WHY" ]]; then
+        why="$WORKERS_WHY"
+      elif (( rc != 0 )); then
+        why="$(grep -a 'FAIL' "$log" | tail -n 1 || true)"
+        [[ -n "$why" ]] || why="$(grep -av '^JOB_EXIT=' "$log" | tail -n 1 || true)"
+        why="exit $rc: $why"
+      fi
+    fi
+    skipped="$(grep -a '^skipped: ' "$log" | tail -n 1 || true)"
+    workers_report "$ip" "$host" "$why" "preflight passed${skipped:+ ($skipped)}" "$log" "$started"
+  }
+  workers_load
+  workers_run_all preflight_worker preflight passed PREFLIGHT_EXIT 1
+fi
+(( $# == 0 )) || { echo "usage: $0 [workers]" >&2; exit 2; }
 
 if [[ "${CONFIRM_PREFLIGHT_VERIFICATION:-}" != "YES" ]]; then
   echo "This rebuilds db_bench, builds the Debug test tree and runs the" >&2
@@ -78,23 +123,14 @@ echo "=== step 3: ACT-1 on the real binary ==="
   --output "$PREFLIGHT_WORK_DIR/act1_report.json"
 pass 3
 
-echo "=== step 4: parity at 1M, T=2 ==="
-# ACT-4: the patched binary at m = 1 against stock RocksDB. ARCH-5: the
-# plugin in hold-only mode against the patched binary's native arm, the same
-# pairs and checks (22 with PARITY_CHECK=arch5).
+echo "=== step 4: the evaluator smoke at 1M, T=2 ==="
+# Stock RocksDB is built here for step 6's generator check. The parity runs
+# that stood here (ACT-4: the patched binary at m = 1 against stock RocksDB;
+# ARCH-5: the plugin in hold-only mode against the native arm) were removed on
+# 2026-12-05 (owner): at PARITY_PAIRS pairs they ended undecided most of the
+# time, and batches then ran with no preflight at all. They still run by hand:
+# PARITY_CHECK=act4|arch5 lib/check_native_parity.sh.
 "$LIB/build_stock_db_bench.sh"
-parity_checks=(act4)
-[[ ! -d controller ]] || parity_checks+=(arch5)
-for check in "${parity_checks[@]}"; do
-  parity=0
-  PARITY_CHECK="$check" "$LIB/check_native_parity.sh" || parity=$?
-  if (( parity == 2 )); then
-    echo "[step 4] FAIL: $check undecided; the paired spread needs more pairs" \
-         "than PARITY_PAIRS=$PARITY_PAIRS (see required_pairs in" \
-         "$PREFLIGHT_WORK_DIR/$check/${check}_report.json)." >&2
-  fi
-  (( parity == 0 )) || exit 1
-done
 # The evaluator (Gate N0 item 5): one 03 native arm at 1M, T=2, run exactly
 # as a Gate N2 arm (settle, host log, stamps) and scored by 04, whose
 # self-checks must pass. 04 exits non-zero if it refuses the arm.

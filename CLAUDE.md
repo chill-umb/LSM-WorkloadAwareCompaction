@@ -6,6 +6,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Before starting a conversation, always check the model being used and if the model is Fable 5.1, always confirm whether I want to use this model. 
 
+**Never delete any log or any result** (owner, 2026-12-05), on any machine, in any copy, stash or archive.
+- **Logs** are every log file: RocksDB's `LOG`, `LOG.old.*`, `rocksdb_LOG*.txt` and `LOG.load`; `host_log*.jsonl`; `run.log`; the decision, transition and trainer logs; `load.out`; and batch, preflight, fleet and transfer logs.
+- **Results** are everything a run, batch, calibration, report or diagnosis wrote: summaries, `run_summary.json`, graphs, reports, learner weight snapshots (`weights/*.bin`), manifests, `tree.json`, kits and handoffs.
+- **Only these may be deleted, and only on the owner's order:** database files (a tree's `db/` folder, run databases, `suite-dbs`, `machine-cal-dbs`, `.sst` files inside archives), build folders, Python environments and tool installs.
+- **Calibration scratch is the exception** (owner, 2026-12-06): a calibration applies only to its own machine, so once it is done its prices are kept and its database files and the RocksDB logs inside them (`machine-cal-dbs`, price trees, cost masters and work copies) are deleted. The calibration's own folder, `~/node_ops/machine-cal/<name>-T<T>`, is a result and stays.
+- **Before a machine goes away,** copy its logs and results off and verify the copy.
+- **Removing a copy or an archive** is allowed only once every log and result in it is verified, file by file, elsewhere.
+- **Compressing logs** replaces files, so it needs the owner's go, and the originals stay until the compressed copy is verified.
+
 ## Context length and handoffs
 
 After each response, check how much context the session has used. Once it is above 350k tokens, write a handoff for the next Claude Code session before doing anything else, and give the owner its path.
@@ -58,6 +67,9 @@ On the node (Ubuntu/Debian only, run from the repo root), the pipeline's steps b
 ```bash
 git submodule update --init --recursive
 scripts/dbbench_pipeline/00_setup_machine.sh   # once: apt deps, GCC 14, CPU settings (kept across reboots), linger, venv; `check` changes nothing
+scripts/dbbench_pipeline/00_setup_machine.sh workers [check]   # from the prime: every machine in worker_private_ip.txt at once (repo copied, then 00 there)
+CONFIRM_PREFLIGHT_VERIFICATION=YES scripts/dbbench_pipeline/01_preflight.sh workers   # from the prime: every listed machine's preflight, in tmux there
+CONFIRM_MACHINE_CALIBRATION=YES scripts/dbbench_pipeline/02_calibrate_machine.sh workers config/calibration_spec.json   # from the prime: each machine's T values, per the spec
 CONFIRM_PREFLIGHT_VERIFICATION=YES scripts/dbbench_pipeline/01_preflight.sh   # rebuilds librocksdb, db_bench and the plugin, then the checks
 ```
 
@@ -113,7 +125,7 @@ are required.
 ## Running experiments
 
 `scripts/dbbench_pipeline/README.md` gives the exact commands. The top level of `scripts/dbbench_pipeline/` is the research loop; everything it calls is in `lib/`:
-1. Once per machine: `00_setup_machine.sh`, then `01_preflight.sh` (tiers 1–2, ACT-1, ACT-4 and ARCH-5, the evaluator smoke, the turn_vdn smoke with the plugin's fallbacks, the workload suite; it writes the `PREFLIGHT_PASSED` marker), then `02_calibrate_machine.sh` (the machine's prices, q̄ and `c_set`, sealed).
+1. Once per machine: `00_setup_machine.sh`, then `01_preflight.sh` (tiers 1–2, ACT-1, the evaluator smoke; no parity runs since 2026-12-05, the turn_vdn smoke with the plugin's fallbacks, the workload suite; it writes the `PREFLIGHT_PASSED` marker), then `02_calibrate_machine.sh` (the machine's prices, q̄ and `c_set`, sealed).
 2. Every batch: a kit in `~/node_ops/workers/<date>-<name>/` with `RULES.md` and `spec.json` (arms, settings edits, workloads, priorities, per-machine blocks); from the prime `11_machines.py <spec> deploy`, `start`, `status`, `collect`. Each machine runs `10_run_batch.py` (preflight, the queue checked whole, the blocks, the checks, the run summaries).
 3. Every batch ends in `12_report.py`'s standard report, `~/node_ops/reports/<name>/report.md` (summary, problems, the per-workload and priority tables, appendix). Report results in that format.
 

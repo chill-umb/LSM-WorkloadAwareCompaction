@@ -314,6 +314,141 @@ class SetupNodeTest(unittest.TestCase):
         ran = self.setup_node("bogus")
         self.assertEqual(ran.returncode, 2)
         self.assertIn("usage", ran.stderr)
+        ran = self.setup_node("workers", "bogus")
+        self.assertEqual(ran.returncode, 2)
+        self.assertIn("usage", ran.stderr)
+
+
+# `workers` mode: stand-ins for ssh, rsync and hostname. ssh answers
+# `hostname` and runs nothing else but a fake 00 (SETUP_EXIT=1 for the IPs in
+# $NOT_READY); $UNREACHABLE and $NEW_KEY make it fail as a dead machine and a
+# changed host key do. `hostname -I` gives $SELF_IPS.
+SSH_STUB = r"""#!/usr/bin/env bash
+echo "ssh $*" >> "$CALLS"
+while (( $# )); do
+  case "$1" in -n) shift ;; -o|-i) shift 2 ;; *) break ;; esac
+done
+ip="${1#*@}"; shift; cmd="$*"
+case " $UNREACHABLE " in *" $ip "*)
+  echo "ssh: connect to host $ip port 22: Connection timed out" >&2; exit 255 ;; esac
+case " $NEW_KEY " in *" $ip "*)
+  echo "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @" >&2; exit 255 ;; esac
+case "$cmd" in
+  hostname) echo "node-$ip" ;;
+  *00_setup_machine.sh*)
+    echo "[00] ${cmd##* } on node-$ip"
+    case " $NOT_READY " in *" $ip "*)
+      echo "[venv] NOT READY: no venv"; echo; echo "Not ready: venv"; echo "SETUP_EXIT=1"; exit 1 ;; esac
+    echo "SETUP_EXIT=0" ;;
+esac
+exit 0
+"""
+RSYNC_STUB = """#!/usr/bin/env bash
+echo "rsync $*" >> "$CALLS"
+"""
+HOSTNAME_STUB = """#!/usr/bin/env bash
+[[ "${1:-}" == -I ]] && echo "$SELF_IPS" || echo stubhost
+"""
+
+
+class WorkersTest(unittest.TestCase):
+    def setUp(self):
+        SetupNodeTest.setUp(self)  # the fake node, for an address of this machine
+        for name, text in (("ssh", SSH_STUB), ("rsync", RSYNC_STUB), ("hostname", HOSTNAME_STUB)):
+            (self.root / "bin" / name).write_text(text)
+            (self.root / "bin" / name).chmod(0o755)
+        self.ips = self.root / "worker_private_ip.txt"
+        key = self.root / "key.pem"
+        key.write_text("key\n")
+        self.prices = self.home / "node_ops" / "prices"
+        self.prices.mkdir(parents=True)
+        self.env.update(WORKER_IP_FILE=str(self.ips), MACHINES_SSH_KEY=str(key), MACHINES_USER="cc",
+                        SELF_IPS="10.9.9.9", UNREACHABLE="", NEW_KEY="", NOT_READY="")
+
+    def workers(self, listing, *args, **overrides):
+        self.ips.write_text(listing)
+        return subprocess.run(["bash", str(SCRIPT), "workers", *args], env={**self.env, **overrides},
+                              capture_output=True, text=True)
+
+    def calls(self, prefix):
+        path = self.root / "calls.txt"
+        lines = path.read_text().splitlines() if path.exists() else []
+        return [x for x in lines if x.startswith(prefix + " ")]
+
+    def result_lines(self, ran):
+        return {x.split()[1].rstrip(":"): x for x in ran.stdout.splitlines() if x.startswith("[00] 10.")}
+
+    def test_every_listed_machine_is_copied_set_up_and_reported(self):
+        ran = self.workers("1 10.0.0.11\n\n# spare\n2 10.0.0.12\n10.0.0.13\n")
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertEqual(ran.stdout.strip().splitlines()[-1], "SETUP_EXIT=0")
+        self.assertIn("3 machine(s)", ran.stdout)
+        lines = self.result_lines(ran)
+        self.assertEqual(sorted(lines), ["10.0.0.11", "10.0.0.12", "10.0.0.13"])
+        for ip, line in lines.items():
+            self.assertIn(f"({'node-' + ip}): SUCCESS, set up and ready", line)
+        repo = str(SCRIPT.parents[2])
+        copies = [x for x in self.calls("rsync") if x.endswith(f":{repo}/")]
+        self.assertEqual(len(copies), 3)
+        for x in copies:
+            for excluded in ("--exclude=/db/", "--exclude=/worker_private_ip.txt", "--exclude=/*.pem"):
+                self.assertIn(excluded, x)
+            self.assertIn("StrictHostKeyChecking=accept-new", x)
+        self.assertEqual(len([x for x in self.calls("rsync") if f"{self.prices} " in x]), 3)
+        runs = [x for x in self.calls("ssh") if "00_setup_machine.sh setup" in x]
+        self.assertEqual(sorted(next(w for w in x.split() if w.startswith("cc@")) for x in runs),
+                         ["cc@10.0.0.11", "cc@10.0.0.12", "cc@10.0.0.13"])
+        self.assertEqual(len([x for x in self.calls("ssh") if "update-index -q --refresh" in x]), 3)
+        logs = list((self.home / "node_ops" / "fleet").glob("setup-*/10.0.0.12.log"))
+        self.assertEqual(len(logs), 1)
+        self.assertIn("SETUP_EXIT=0", logs[0].read_text())
+
+    def test_each_failing_machine_is_named_and_the_rest_still_set_up(self):
+        ran = self.workers("10.0.0.11\n10.0.0.12\n10.0.0.13\n10.0.0.14\n",
+                           NOT_READY="10.0.0.12", UNREACHABLE="10.0.0.13", NEW_KEY="10.0.0.14")
+        self.assertEqual(ran.returncode, 1)
+        self.assertEqual(ran.stdout.strip().splitlines()[-1], "SETUP_EXIT=1")
+        lines = self.result_lines(ran)
+        self.assertIn("SUCCESS", lines["10.0.0.11"])
+        self.assertIn("FAILED, Not ready: venv", lines["10.0.0.12"])
+        self.assertIn("FAILED, unreachable: ssh: connect to host 10.0.0.13", lines["10.0.0.13"])
+        self.assertIn("ssh-keygen -R 10.0.0.14", lines["10.0.0.14"])
+        self.assertIn("ready: 1 of 4; not ready: 10.0.0.12 10.0.0.13 10.0.0.14", ran.stdout)
+        # a machine it cannot reach gets no copy
+        self.assertFalse([x for x in self.calls("rsync") if "@10.0.0.13:" in x or "@10.0.0.14:" in x])
+
+    def test_check_copies_nothing(self):
+        ran = self.workers("10.0.0.11\n10.0.0.12\n", "check")
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertEqual(self.calls("rsync"), [])
+        self.assertEqual(len([x for x in self.calls("ssh") if "00_setup_machine.sh check" in x]), 2)
+        self.assertFalse([x for x in self.calls("ssh") if "update-index" in x])
+        for line in self.result_lines(ran).values():
+            self.assertIn("SUCCESS, ready (", line)
+
+    def test_an_address_of_this_machine_is_set_up_here_without_a_copy(self):
+        ran = self.workers("10.9.9.9\n10.0.0.12\n")
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertIn("(stubhost): SUCCESS", self.result_lines(ran)["10.9.9.9"])
+        self.assertFalse([x for x in self.calls("ssh") + self.calls("rsync") if "10.9.9.9" in x])
+        self.assertTrue(list((self.home / "node_ops" / "node-setup").glob("stubhost-*.txt")))
+
+    def test_a_bad_list_is_refused_before_any_machine_is_touched(self):
+        for listing, says in (("", "lists no machine"), ("# none yet\n\n", "lists no machine"),
+                              ("1 not-an-ip\n", "is not an IPv4 address"),
+                              ("1 10.0.0.11\n2 10.0.0.11\n", "10.0.0.11 more than once")):
+            with self.subTest(listing=listing):
+                ran = self.workers(listing)
+                self.assertEqual(ran.returncode, 2)
+                self.assertIn(says, ran.stderr)
+        self.ips.unlink()
+        ran = subprocess.run(["bash", str(SCRIPT), "workers"], env=self.env, capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 2)
+        self.assertIn("no worker list", ran.stderr)
+        ran = self.workers("10.0.0.11\n", MACHINES_SSH_KEY=str(self.root / "missing.pem"))
+        self.assertEqual(ran.returncode, 2)
+        self.assertIn("no SSH key", ran.stderr)
+        self.assertEqual(self.calls("ssh") + self.calls("rsync"), [])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,10 @@
+{
+  "workloads": ["W1", "W2", "W3", "W4", "W5"],
+  "machines": {"1": [2], "2": [3], "3": [4], "4": [5, 6], "5": [7, 8], "6": [9, 10]},
+  "ops_m": 40,
+  "name": "calib-26-12-05",
+  "setting": "128:4",
+  "base_prices": "~/node_ops/prices/prices.base.v5.json",
+  "prices": "~/node_ops/prices/prices.provisional.v5.json",
+  "preflight": 1
+}
