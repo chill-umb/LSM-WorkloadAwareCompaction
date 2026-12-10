@@ -823,6 +823,123 @@ class TargetRungsTrainerTest(unittest.TestCase):
             self.assertTrue(all(h["res_used"] == 1 for h in other_holds))
             self.assertEqual(len(tr.deep_learners[1].holds), len(other_holds))
 
+    S2V2 = dict(deep_prior_merge_mode="v2", deep_prior_cap=3.0, deep_warmup_turns=6,
+                deep_ts_require_signal=1, deep_ts_joint=1, deep_res_bill="flow_own_owed",
+                deep_ts_use_slow_features=0, deep_res_stay_only=1, deep_spread_mode="local",
+                deep_ts_scale=0.25, deep_ts_eff_turns=16, deep_ts_decay_turns=96)
+
+    def test_s2v2_refusals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = plugin_config(turn_acting=4, turn_periods="1:2:4:4",
+                                turn_m_rungs="0.5:0.7071067811865476:1:1.4142135623730951:2",
+                                turn_target_rungs=1)
+            for stray in (dict(deep_prior_merge_mode="v2"), dict(deep_prior_cap=3.0),
+                          dict(deep_warmup_turns=32), dict(deep_ts_require_signal=1),
+                          dict(deep_ts_joint=1)):
+                with self.assertRaisesRegex(ValueError, "turn_target_rungs 1", msg=stray):
+                    make(tmp, **stray)
+            ok = dict(level_bill3=1, level_bill3_owed="capped", deep_ts_use_slow_features=0)
+            for bad in (dict(deep_prior_merge_mode="v3"), dict(deep_prior_cap=-1.0),
+                        dict(deep_prior_cap=float("inf")), dict(deep_warmup_turns=-1),
+                        dict(deep_warmup_turns=1.5), dict(deep_ts_require_signal=2),
+                        dict(deep_ts_joint=2), dict(deep_ts_joint=1, deep_ts_use_slow_features=1)):
+                with self.assertRaises(ValueError, msg=bad):
+                    make(tmp, cfg=cfg, **{**ok, **bad})
+            # flow_own_owed needs the capped ledgers
+            with self.assertRaisesRegex(ValueError, "capped"):
+                make(tmp, cfg=cfg, level_bill3=1, deep_res_bill="flow_own_owed")
+
+    def test_s2v2_end_to_end(self):
+        """All s2v2 settings together: the run trains and exports; the deep
+        biases stay native through the warmup; holds carry their own owed
+        charge (own ledger entry only) and their stored prior; the v2 push
+        telemetry and the levels summary are written."""
+        from tests import test_level_bill3 as lb3t
+        with tempfile.TemporaryDirectory() as tmp:
+            pushes = []
+            orig_push = LB.LevelBillsTrainer.push
+
+            def spy_push(self_tr):
+                orig_push(self_tr)
+                pushes.append((self_tr.last_prior_ctx["t"] if self_tr.last_prior_ctx else None,
+                               {j: self_tr.deep_learners[j].export_params(self_tr.prior_score[j])[0]
+                                for j in self_tr.b3_levels}))
+
+            LB.LevelBillsTrainer.push = spy_push
+            try:
+                tr, log = self._run_tr(tmp, deep_refresh_turns=4, **self.S2V2)
+            finally:
+                LB.LevelBillsTrainer.push = orig_push
+            self.assertTrue(pushes)
+            for t, biases in pushes:
+                if t is not None and t < 6:
+                    for j, b in biases.items():
+                        self.assertEqual(b, [0.0] * 5, f"turn {t} level {j}")
+            # no deep refresh before the warmup ends
+            self.assertTrue(all(r["t"] >= 6 for r in log if r.get("type") == "deep_ts"))
+            # holds: res = (R + M + own dA1) / turns, own entry only
+            holds = [r for r in log if r.get("type") == "hold" and "dA1_own" in r]
+            self.assertTrue(holds)
+            for h in holds:
+                j = h["level"]
+                own = sum(LB.own_dA1(tr.b3_turns[j][tt], j) for tt in range(h["t0"] + 1, h["t1"] + 1))
+                self.assertAlmostEqual(h["dA1_own"], own, places=9)
+                self.assertAlmostEqual(h["res_bill_per_turn"], (h["R"] + h["M"] + own) / h["turns"], places=9)
+                self.assertIn("prior_pt_stored", h)
+            idx = {j: lb3t.LB3.ledger_levels(j).index(j) for j in (1, 2, 3)}
+            self.assertEqual(idx, {1: 0, 2: 1, 3: 1})
+            # stored prior on each learner hold equals the prior in force when it closed
+            for j, lr in tr.deep_learners.items():
+                self.assertEqual(len(lr.holds),
+                                 sum(1 for r in log if r.get("type") == "hold" and r["level"] == j
+                                     and r["res_used"] == 1))
+            push_recs = [r for r in log if r.get("type") == "push" and "merged_out" in r]
+            self.assertTrue(push_recs)
+            self.assertIn("sat", push_recs[-1])
+            ts = [r for r in log if r.get("type") == "deep_ts"]
+            self.assertTrue(ts)
+            for r in ts:
+                self.assertIn("prior_raw", r)
+                self.assertIn("guarded", r)
+                self.assertTrue(all(abs(v) <= 3.0 for v in r["prior_score"]))
+                if r["drew"]:
+                    self.assertEqual(r["post_mean"][2], 0.0)       # native offset fixed at 0
+            lev = [r for r in log if r.get("type") == "levels"][-1]
+            for k, v in (("deep_prior_merge_mode", "v2"), ("deep_prior_cap", 3.0),
+                         ("deep_warmup_turns", 6), ("deep_ts_require_signal", 1), ("deep_ts_joint", 1)):
+                self.assertEqual(lev[k], v)
+            self.assertTrue(Path(tr.args.weights).exists())
+
+    def test_zero_signal_guard_holds_native(self):
+        """With no prior signal, nothing merged out and no scans, a redraw
+        exports native (delta 0) instead of a Thompson draw."""
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+            orig = LB.LevelBillsTrainer.update_deep_target_rungs
+
+            def spy(self_tr, t, redraw):
+                for j in self_tr.b3_levels:
+                    self_tr.merge_tracker.sout_tot[j] = 0.0          # nothing merged out yet
+                if self_tr.last_prior_ctx is not None:
+                    self_tr.last_prior_ctx["scan_share"] = 0.0
+                orig(self_tr, t, redraw)
+                calls.append(t)
+
+            LB.LevelBillsTrainer.update_deep_target_rungs = spy
+            try:
+                tr, log = self._run_tr(tmp, deep_refresh_turns=4, deep_prior_read_model=0,
+                                       deep_prior_merge=1, **self.S2V2)
+            finally:
+                LB.LevelBillsTrainer.update_deep_target_rungs = orig
+            self.assertTrue(calls)
+            # gated levels (j < n) have no merge prior; the bottom level is not gated
+            ts = [r for r in log if r.get("type") == "deep_ts" and r["prior_score"] == [0.0] * 5]
+            self.assertTrue(ts)
+            for r in ts:
+                self.assertEqual(r["guarded"], 1)
+                self.assertEqual(r["drew"], 0)
+                self.assertEqual(r["bias"], [0.0] * 5)
+
 
 if __name__ == "__main__":
     unittest.main()

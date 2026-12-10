@@ -248,6 +248,12 @@ def merge_sources(pricer: "L2.HostLogPricer", lo: int, hi: int, n: int) -> list:
     return out
 
 
+def own_dA1(parts: dict, j: int) -> float:
+    """Level j's own ledger change in one turn's Bill3r parts (its own entry of
+    dA1_levels; ledger_levels(j) orders them)."""
+    return float(parts["dA1_levels"][LB3.ledger_levels(j).index(j)])
+
+
 def targets(C: list, m: list) -> list:
     """The targets in force: the line's "C" (L0's 0) times the multipliers."""
     return [float(c) * (float(m[i]) if i >= 1 and i < len(m) else 1.0) for i, c in enumerate(C)]
@@ -493,7 +499,8 @@ class LevelBillsTrainer(TurnTrainer):
                        "deep_spread_mode", "deep_res_bill", "deep_res_stay_only",
                        "deep_ts_use_slow_features", "deep_slow_min_scale",
                        "deep_ts_eff_turns", "deep_ts_decay_turns",
-                       "deep_refresh_turns")
+                       "deep_refresh_turns", "deep_prior_merge_mode", "deep_prior_cap",
+                       "deep_warmup_turns", "deep_ts_require_signal", "deep_ts_joint")
         if not self.target_rungs:
             stray = [k for k in stage2_keys if k in settings]
             if stray:
@@ -520,6 +527,11 @@ class LevelBillsTrainer(TurnTrainer):
             ts_eff = settings.get("deep_ts_eff_turns", 0)
             ts_decay = settings.get("deep_ts_decay_turns", 0)
             ref_turns = settings.get("deep_refresh_turns", 0)
+            merge_mode = settings.get("deep_prior_merge_mode", "v1")
+            p_cap = settings.get("deep_prior_cap", 0)
+            warm_turns = settings.get("deep_warmup_turns", 0)
+            ts_signal = settings.get("deep_ts_require_signal", 0)
+            ts_joint = settings.get("deep_ts_joint", 0)
             if self.acting < 2 or self.heads != 1 or int(plugin_cfg.get("turn_decay", 1)) != 0:
                 problem = "turn_target_rungs 1 needs turn_acting >= 2, turn_heads 1 and turn_decay 0"
             elif self.b3 is None:
@@ -541,8 +553,23 @@ class LevelBillsTrainer(TurnTrainer):
                 problem = "deep_ts_obs_std, deep_ts_prior_prec and deep_ts_slope_prec must be finite > 0"
             elif sp_mode not in ("global", "local"):
                 problem = f"deep_spread_mode is 'global' or 'local', not {sp_mode!r}"
-            elif res_bill not in ("bill", "flow"):
-                problem = f"deep_res_bill is 'bill' or 'flow', not {res_bill!r}"
+            elif res_bill not in ("bill", "flow", "flow_own_owed"):
+                problem = f"deep_res_bill is 'bill', 'flow' or 'flow_own_owed', not {res_bill!r}"
+            elif res_bill == "flow_own_owed" and owed3 != "capped":
+                problem = "deep_res_bill 'flow_own_owed' needs level_bill3_owed 'capped'"
+            elif merge_mode not in ("v1", "v2"):
+                problem = f"deep_prior_merge_mode is 'v1' or 'v2', not {merge_mode!r}"
+            elif (isinstance(p_cap, bool) or not isinstance(p_cap, (int, float))
+                  or not math.isfinite(p_cap) or p_cap < 0):
+                problem = f"deep_prior_cap is a finite number >= 0 (0: no cap), not {p_cap!r}"
+            elif type(warm_turns) is not int or warm_turns < 0:
+                problem = f"deep_warmup_turns is an integer >= 0, not {warm_turns!r}"
+            elif type(ts_signal) is not int or ts_signal not in (0, 1):
+                problem = f"deep_ts_require_signal is 0 or 1, not {ts_signal!r}"
+            elif type(ts_joint) is not int or ts_joint not in (0, 1):
+                problem = f"deep_ts_joint is 0 or 1, not {ts_joint!r}"
+            elif ts_joint == 1 and ts_slow != 0:
+                problem = "deep_ts_joint 1 is intercept-only: it needs deep_ts_use_slow_features 0"
             elif type(res_stay) is not int or res_stay not in (0, 1):
                 problem = f"deep_res_stay_only is 0 or 1, not {res_stay!r}"
             elif type(ts_slow) is not int or ts_slow not in (0, 1):
@@ -578,6 +605,13 @@ class LevelBillsTrainer(TurnTrainer):
             self.deep_ts_eff_turns = float(ts_eff)
             self.deep_ts_decay_turns = float(ts_decay)
             self.deep_refresh_turns = ref_turns
+            self.deep_prior_merge_mode = merge_mode
+            self.deep_prior_cap = float(p_cap)
+            self.deep_warmup_turns = warm_turns
+            self.deep_ts_require_signal = ts_signal == 1
+            self.deep_ts_joint = ts_joint == 1
+            self.native_rung = DP.rung_index(m_rungs, 1.0)
+            self.prior_raw = {j: [0.0] * len(m_rungs) for j in range(1, self.acting)}
             self.deep_prior_ready = False
             self.prior_rm = LRM.LiveReadModel(10 ** 9, closed="fixed") if self.deep_prior_read_model else None
             self.prior_rm_cursor = 0
@@ -591,6 +625,7 @@ class LevelBillsTrainer(TurnTrainer):
                     use_slow_features=self.deep_ts_use_slow_features,
                     eff_turns=self.deep_ts_eff_turns,
                     decay_half_life=self.deep_ts_decay_turns,
+                    joint=self.deep_ts_joint, native=self.native_rung,
                 )
                 for j in range(1, self.acting)
             }
@@ -720,9 +755,14 @@ class LevelBillsTrainer(TurnTrainer):
                                      f"with scans sampled (--rl_scan_sample_stride > 0); this one has schema "
                                      f"{x.schema}, scan stride {x.scan_stride}")
             if self.merge_tracker is not None:
-                self.merge_tracker.update(self.b3.B, Cn, paid, moved, fed, mergeout)
+                self.merge_tracker.update(self.b3.B, Cn, paid, moved, fed, mergeout, C_app=C)
             for j, parts in out.items():
-                val = (parts["R"] + parts["M"]) if self.deep_res_bill == "flow" else parts["bill"]
+                if self.deep_res_bill == "flow":
+                    val = parts["R"] + parts["M"]
+                elif self.deep_res_bill == "flow_own_owed":
+                    val = parts["R"] + parts["M"] + own_dA1(parts, j)
+                else:
+                    val = parts["bill"]
                 if math.isfinite(val):
                     self.turn_b_stats[j].add([-val])
                     self.turn_diff_spread[j].add(val, group=None, settled=True)
@@ -881,8 +921,9 @@ class LevelBillsTrainer(TurnTrainer):
         step_price = self.pricer.p.beta_r * self.pricer.p.v2.base["step"]
         for j in self.b3_levels:
             if ctx is not None and self.merge_tracker is not None:
-                dm = (self.merge_tracker.delta_rungs(j, self.m_rungs, ctx["B"], ctx["Cn"],
-                                                     ctx["st"], ctx["w"], H=float(H))
+                delta_fn = (self.merge_tracker.delta_rungs_v2 if self.deep_prior_merge_mode == "v2"
+                            else self.merge_tracker.delta_rungs)
+                dm = (delta_fn(j, self.m_rungs, ctx["B"], ctx["Cn"], ctx["st"], ctx["w"], H=float(H))
                       if self.deep_prior_merge else [0.0] * len(self.m_rungs))
                 dr = (DP.phi_read_v3_rungs(self.prior_rm, j, self.m_rungs, ctx["C"], ctx["Cn"],
                                            ctx["K"], step_price, H=H, scan_share=ctx["scan_share"])
@@ -893,21 +934,48 @@ class LevelBillsTrainer(TurnTrainer):
             delta = [a + b for a, b in zip(dm, dr)]
             self.prior_delta_merge[j] = dm
             self.prior_delta_read[j] = dr
-            self.prior_money_pt[j] = DP.prior_money_per_turn(delta, float(H))
-            self.prior_score[j] = DP.prior_to_per_turn_reward(delta, float(H), self.lspread[j])
-            synced = self.deep_learners[j].sync(
-                self.prior_money_pt[j], self.lspread[j],
-                self.slow_mean[j], self.slow_scale[j], float(self.s["clip"]),
-                redraw=redraw, rng=self.ts_rng, t_now=t,
-            )
+            raw = DP.prior_to_per_turn_reward(delta, float(H), self.lspread[j])
+            self.prior_raw[j] = raw
+            if self.deep_prior_cap > 0.0:
+                # the capped score and its money/turn twin stay on one scale
+                self.prior_score[j] = DP.cap_scores(raw, self.deep_prior_cap)
+                self.prior_money_pt[j] = [s * self.lspread[j] for s in self.prior_score[j]]
+            else:
+                self.prior_money_pt[j] = DP.prior_money_per_turn(delta, float(H))
+                self.prior_score[j] = raw
+            lr = self.deep_learners[j]
+            guarded = (redraw and self.deep_ts_require_signal
+                       and max(abs(v) for v in self.prior_score[j]) <= 1e-9
+                       and not (self.merge_tracker is not None and self.merge_tracker.merged_out(j))
+                       and not (ctx is not None and ctx["scan_share"] > 0.0))
+            if guarded:
+                # zero-signal guard: no prior, no merge out of the level, no scans: hold at native, no draw
+                lr.hold_native()
+                synced = False
+            else:
+                synced = lr.sync(
+                    self.prior_money_pt[j], self.lspread[j],
+                    self.slow_mean[j], self.slow_scale[j], float(self.s["clip"]),
+                    redraw=redraw, rng=self.ts_rng, t_now=t,
+                )
             if redraw:
-                bias, _ = self.deep_learners[j].export_params(self.prior_score[j])
-                self.emit({"type": "deep_ts", "t": t, "level": j, "drew": int(synced),
-                           "holds": len(self.deep_learners[j].holds),
-                           "counts": list(self.deep_learners[j].counts),
-                           "lspread_turn": self.lspread[j],
-                           "prior_score": list(self.prior_score[j]),
-                           "bias": bias})
+                bias, _ = lr.export_params(self.prior_score[j])
+                rec = {"type": "deep_ts", "t": t, "level": j, "drew": int(synced),
+                       "holds": len(lr.holds), "counts": list(lr.counts),
+                       "lspread_turn": self.lspread[j],
+                       "prior_score": list(self.prior_score[j]),
+                       "bias": bias}
+                if self.deep_ts_require_signal:
+                    rec["guarded"] = int(guarded)
+                if self.deep_prior_cap > 0.0:
+                    rec["prior_raw"] = list(raw)
+                if self.deep_ts_joint:
+                    mu_d, cov_d, c_j = lr.fit_joint(self.lspread[j], t_now=t)
+                    sd = [0.0] * len(self.m_rungs)
+                    for i, r in enumerate(r for r in range(len(self.m_rungs)) if r != self.native_rung):
+                        sd[r] = math.sqrt(max(0.0, float(cov_d[i, i])))
+                    rec.update(c_j=c_j, post_mean=[float(v) for v in mu_d], post_std=sd)
+                self.emit(rec)
         if ctx is not None and self.merge_tracker is not None:
             rm_ready = (not self.deep_prior_read_model
                         or ctx["scan_share"] <= 0.0
@@ -941,8 +1009,17 @@ class LevelBillsTrainer(TurnTrainer):
                "lspread_turn": list(self.lspread[1:]),
                "prior_score": {str(j): list(self.prior_score[j]) for j in self.b3_levels}}
         if self.merge_tracker is not None and self.last_prior_ctx is not None:
-            rec["k_byte"] = {str(j): self.merge_tracker.k_byte(j, self.last_prior_ctx["w"])
-                             for j in self.b3_levels}
+            mt = self.merge_tracker
+            if self.deep_prior_merge_mode == "v2":
+                Cn = self.last_prior_ctx["Cn"]
+                rec["k_byte"] = {str(j): mt.k_byte_live(j) for j in self.b3_levels}
+                rec["merged_out"] = {str(j): int(mt.merged_out(j)) for j in self.b3_levels}
+                rec["sat"] = {str(j): mt.s_sat(j, Cn) for j in self.b3_levels}
+                rec["f_net_ratio"] = {str(j): (mt.f_net(j) / mt.f_in(j) if mt.f_in(j) > 0.0 else None)
+                                      for j in self.b3_levels}
+            else:
+                rec["k_byte"] = {str(j): mt.k_byte(j, self.last_prior_ctx["w"])
+                                 for j in self.b3_levels}
         self.emit(rec)
 
     def hold_reward(self, j: int, h: Hold) -> float:
@@ -1078,7 +1155,13 @@ class LevelBillsTrainer(TurnTrainer):
                         turns = max(1, line.t - d.t)
                         b_bar = parts["bill"] / turns
                         flow_bar = (parts["R"] + parts["M"]) / turns
-                        res_bar = flow_bar if self.deep_res_bill == "flow" else b_bar
+                        dA1_own = None
+                        if self.deep_res_bill == "flow_own_owed":
+                            # the level's own capped ledger: the bytes it holds above normal, charged as they come
+                            dA1_own = sum(own_dA1(self.b3_turns[j][tt], j) for tt in range(d.t + 1, line.t + 1))
+                            res_bar = flow_bar + dA1_own / turns
+                        else:
+                            res_bar = flow_bar if self.deep_res_bill == "flow" else b_bar
                         rm = self.rungs.get(line.t)
                         if rm is None or j >= len(rm):
                             raise SystemExit(f"turn {line.t} lacks rung_m for level {j}")
@@ -1098,20 +1181,23 @@ class LevelBillsTrainer(TurnTrainer):
                                   else [0.0] * TW.N_SLOW)
                         h = Hold(t0=d.t, t1=line.t, x0=d.x, m0=d.masks[j], a=r_held,
                                  x1=line.x, m1=line.masks[j], bill=res_bar)
+                        prior_pt = float(self.prior_money_pt[j][r_held])
                         self.emit({"type": "hold", "level": j, "t0": h.t0, "t1": h.t1, "a": h.a,
                                    "r_held": r_held, "turns": turns,
                                    "explored": d.explored, "r": self.hold_reward(j, h),
                                    "n": len(self.holds[j]) + 1, **parts,
                                    "bill_total": parts["bill"], "bill_per_turn": b_bar,
                                    "res_bill_per_turn": res_bar, "res_used": int(res_used),
-                                   "slow_x": slow_j})
+                                   "slow_x": slow_j,
+                                   **({"dA1_own": dA1_own} if dA1_own is not None else {}),
+                                   **({"prior_pt_stored": prior_pt} if self.deep_ts_joint else {})})
                         self.holds[j].append(h)
                         if math.isfinite(res_bar):
                             self.b_stats[j].add([-res_bar])
                             self.hold_diff_spread[j].add(res_bar, group=r_held, settled=is_settled_stay)
                         if res_used:
                             self.deep_learners[j].add_hold(
-                                slow_j, r_held, res_bar, turns=turns, t_end=line.t,
+                                slow_j, r_held, res_bar, turns=turns, t_end=line.t, prior_pt=prior_pt,
                             )
                     else:
                         h = Hold(t0=d.t, t1=line.t, x0=d.x, m0=d.masks[j], a=d.actions[j],
@@ -1210,6 +1296,8 @@ class LevelBillsTrainer(TurnTrainer):
                 deep_due = ts_due or deep_cadence or deep_warmup
             else:
                 deep_due = self.target_rungs
+            if self.target_rungs and line.t < self.deep_warmup_turns:
+                deep_due = False             # deep_warmup_turns: the deep levels export native until then
             self.freeze(update_deep=deep_due)
             if deep_due:
                 self.update_deep_target_rungs(line.t, redraw=ts_due)
@@ -1295,5 +1383,15 @@ class LevelBillsTrainer(TurnTrainer):
                 record["deep_ts_decay_turns"] = self.deep_ts_decay_turns
             if self.deep_refresh_turns > 0:
                 record["deep_refresh_turns"] = self.deep_refresh_turns
+            if self.deep_prior_merge_mode != "v1":
+                record["deep_prior_merge_mode"] = self.deep_prior_merge_mode
+            if self.deep_prior_cap > 0.0:
+                record["deep_prior_cap"] = self.deep_prior_cap
+            if self.deep_warmup_turns > 0:
+                record["deep_warmup_turns"] = self.deep_warmup_turns
+            if self.deep_ts_require_signal:
+                record["deep_ts_require_signal"] = 1
+            if self.deep_ts_joint:
+                record["deep_ts_joint"] = 1
         self.emit(record)
         return super().finish(why)

@@ -27,8 +27,10 @@ import numpy as np
 from learner import level_bill3 as LB3
 
 LAM64 = 0.5 ** (1.0 / 64.0)
+LAM32 = 0.5 ** (1.0 / 32.0)
 LAM16 = 0.5 ** (1.0 / 16.0)
 MIN_BYTES = 1e6
+JOINT_BASE_PREC = 1e-3      # deep_ts_joint: the weak prior precision of the baseline c_j
 K_BYTE_LO = 0.05
 K_BYTE_HI = 1.5
 DEFAULT_HORIZON = 128
@@ -117,6 +119,61 @@ def phi_merge_cal(
     return m_in + out_win * (p_win + casc) + out_cln * (p_cln + casc)
 
 
+def phi_merge_v2(
+    j: int,
+    m: float,
+    B: list[float],
+    Cn: list[float],
+    T: float,
+    n: int,
+    full: list[bool],
+    push: list[float],
+    w: float | None,
+    f_net: float,
+    ov_in_pt: float,
+    b_ema: float,
+    s_sat: float,
+    k_byte: float,
+    H: float = float(DEFAULT_HORIZON),
+) -> float:
+    """Backlog- and retention-aware merge potential of level j >= 1 held at
+    rung m (target m * Cn[j]) over H turns (money; positive = cost), the
+    deep_prior_merge_mode "v2" form of `phi_merge_cal`:
+    - the level settles at B_eq = s_sat * m * Cn[j], not at its target: under
+      write saturation the compaction slot holds every level above its target;
+    - it fills at the net surviving inflow f_net (overwrites removed);
+    - the incoming overlap cost per turn ov_in_pt is scaled by the level's
+      average size over its own running mean size b_ema;
+    - the clean-up price uses the rung-free ratio r_cln = r_win(1.0), so bytes
+      held above Cn[j] get no clean-up discount and shrinking no penalty."""
+    if H <= 0.0:
+        return 0.0
+    cn_j = max(_get(Cn, j, 1.0), 1.0)
+    bj = max(0.0, _get(B, j))
+    b_eq = s_sat * m * cn_j
+    if b_eq > bj and f_net > 0.0:
+        t_fill = min(H, (b_eq - bj) / f_net)
+        b_end = min(b_eq, bj + f_net * H)
+        b_avg = (t_fill * 0.5 * (bj + b_end) + (H - t_fill) * b_eq) / H
+    elif b_eq > bj:
+        b_end = b_avg = bj
+    else:
+        b_end = b_avg = b_eq
+    m_in = H * ov_in_pt * (b_avg / max(b_ema, 1.0))
+
+    if j >= n or w is None or not math.isfinite(w):
+        return m_in
+    b_below = max(0.0, _get(B, j + 1))
+    out_win = max(0.0, bj + f_net * H - b_end)
+    out_cln = max(0.0, b_end - cn_j)
+    r_win = min(b_below / max(b_eq, 1.0), 2.0 * T)
+    r_cln = min(b_below / max(s_sat * cn_j, 1.0), 2.0 * T)
+    casc = rest(push, full, n, j + 1)
+    p_win = w * (1.0 + k_byte * r_win)
+    p_cln = w * (1.0 + k_byte * r_cln)
+    return m_in + out_win * (p_win + casc) + out_cln * (p_cln + casc)
+
+
 class MergePriorTracker:
     """Strictly causal live tracker for `phi_merge_cal` and `k_byte`.
 
@@ -136,6 +193,21 @@ class MergePriorTracker:
         self.paid_e = [0.0] * self.n_levels
         self.b_e = [0.0] * self.n_levels
         self.b_w = 0.0
+        # deep_prior_merge_mode "v2" state (unused by v1's phi and k_byte)
+        self.c_e = [0.0] * self.n_levels         # applied target in force, LAM64 (weight b_w)
+        self.ov_in_e = {j: 0.0 for j in self.levels}
+        self.ov_in_w = {j: 0.0 for j in self.levels}
+        self.fnet_e = {j: 0.0 for j in self.levels}
+        self.fnet_w = {j: 0.0 for j in self.levels}
+        self.prev_B: list[float] | None = None
+        # One-way gate: a level's merges out of it this run, summed. Once above
+        # MIN_BYTES the level has shown its outgoing overlap; the flag never
+        # clears, unlike sout_e, which fades while a raised level fills.
+        self.sout_tot = [0.0] * self.n_levels
+
+    def merged_out(self, j: int) -> bool:
+        """True once level j's merges out of it this run exceed MIN_BYTES."""
+        return 0 <= j < self.n_levels and self.sout_tot[j] > MIN_BYTES
 
     def f_in(self, j: int) -> float:
         w = self.fw.get(j, 0.0)
@@ -158,9 +230,42 @@ class MergePriorTracker:
             return min(K_BYTE_HI, max(K_BYTE_LO, r_real / max(r_mod, 1e-6)))
         return 1.0
 
+    def k_byte_live(self, j: int) -> float | None:
+        """v2's k_byte: the same live ratio as `k_byte`, but no fallback. None
+        until level j has merged out (`merged_out`): before that this run has
+        no evidence of its outgoing overlap, and nothing is guessed."""
+        if not (0 <= j and j + 1 < self.n_levels and self.merged_out(j)
+                and self.sout_e[j] > 0.0 and self.b_w > 0.0):
+            return None
+        bj_e = max(self.b_e[j] / self.b_w, 1.0)
+        b1_e = max(self.b_e[j + 1] / self.b_w, 0.0)
+        r_mod = min(b1_e / bj_e, 2.0 * self.T)
+        r_real = max(0.0, (self.fed_e[j] - self.sout_e[j]) / self.sout_e[j])
+        return min(K_BYTE_HI, max(K_BYTE_LO, r_real / max(r_mod, 1e-6)))
+
+    def s_sat(self, j: int, Cn: list[float]) -> float:
+        """Backlog saturation: running mean size over running mean target in
+        force, at least 1 (1 on calm workloads)."""
+        if self.b_w <= 0.0 or not 0 <= j < self.n_levels:
+            return 1.0
+        cn_j = _get(Cn, j, 1.0)
+        den = max(self.c_e[j] / self.b_w, 0.25 * cn_j, 1.0)
+        return max(1.0, (self.b_e[j] / self.b_w) / den)
+
+    def f_net(self, j: int) -> float:
+        w = self.fnet_w.get(j, 0.0)
+        return self.fnet_e[j] / w if w > 0.0 else 0.0
+
+    def ov_in(self, j: int) -> float:
+        w = self.ov_in_w.get(j, 0.0)
+        return self.ov_in_e[j] / w if w > 0.0 else 0.0
+
     def update(self, B: list[float], Cn: list[float], paid: list[float],
-               moved: list[float], fed: list[float], mergeout: list[float]) -> None:
-        """Causal end-of-turn EMA update matching check_st1_tm1_cal.py."""
+               moved: list[float], fed: list[float], mergeout: list[float],
+               C_app: list[float] | None = None) -> None:
+        """Causal end-of-turn EMA update matching check_st1_tm1_cal.py, plus
+        v2's state (`C_app`: the targets in force during the turn; Cn where
+        missing)."""
         self.b_w = LAM64 * self.b_w + 1.0
         lim = min(self.n_levels, len(Cn), len(B))
         for i in range(lim):
@@ -168,6 +273,26 @@ class MergePriorTracker:
             self.fed_e[i] = LAM64 * self.fed_e[i] + _get(fed, i)
             self.sout_e[i] = LAM64 * self.sout_e[i] + _get(mergeout, i)
             self.paid_e[i] = LAM64 * self.paid_e[i] + _get(paid, i)
+            self.sout_tot[i] += max(0.0, _get(mergeout, i))
+            c = _get(C_app, i, 0.0) if C_app is not None else 0.0
+            if not (math.isfinite(c) and c > 0.0):
+                c = float(Cn[i])
+            self.c_e[i] = LAM64 * self.c_e[i] + c
+        for j in self.levels:
+            inflow = max(0.0, _get(moved, j - 1))
+            if self.prev_B is None:
+                net_in = inflow
+            else:
+                grow = max(0.0, _get(B, j)) - max(0.0, _get(self.prev_B, j))
+                net_in = min(inflow, max(0.0, grow + _get(moved, j)))
+            self.fnet_e[j] = LAM32 * self.fnet_e[j] + net_in
+            self.fnet_w[j] = LAM32 * self.fnet_w[j] + 1.0
+            f_prev = _get(fed, j - 1)
+            mo_prev = _get(mergeout, j - 1)
+            ov_share = max(0.0, 1.0 - mo_prev / f_prev) if f_prev > 0.0 else 0.0
+            self.ov_in_e[j] = LAM64 * self.ov_in_e[j] + _get(paid, j - 1) * ov_share
+            self.ov_in_w[j] = LAM64 * self.ov_in_w[j] + 1.0
+        self.prev_B = [max(0.0, float(v)) for v in B]
         for j in self.levels:
             self.fs[j] = LAM16 * self.fs[j] + _get(moved, j - 1)
             self.fw[j] = LAM16 * self.fw[j] + 1.0
@@ -200,6 +325,33 @@ class MergePriorTracker:
                 out.append(0.0)
             else:
                 v = self.phi(j, float(m) * cn_j, B, Cn, st, w, H=H) - base
+                out.append(v if math.isfinite(v) else 0.0)
+        return out
+
+    def delta_rungs_v2(self, j: int, m_rungs: list[float], B: list[float],
+                       Cn: list[float], st: dict, w: float | None,
+                       H: float = float(DEFAULT_HORIZON)) -> list[float]:
+        """phi_merge_v2(j, m) - phi_merge_v2(j, 1.0) per rung. Zero for a
+        non-bottom level (j < n) until it has merged out this run
+        (`merged_out`, a one-way flag)."""
+        zeros = [0.0] * len(m_rungs)
+        cn_j = _get(Cn, j, 0.0)
+        if not cn_j > 0.0 or H <= 0.0:
+            return zeros
+        n = st["n"]
+        k = self.k_byte_live(j)
+        if j < n and k is None:
+            return zeros
+        args = (B, Cn, self.T, n, st["full"], st["push"], w, self.f_net(j), self.ov_in(j),
+                max(self.b_e[j] / self.b_w if self.b_w > 0.0 else 0.0, 0.25 * cn_j),
+                self.s_sat(j, Cn), 0.0 if k is None else k)
+        base = phi_merge_v2(j, 1.0, *args, H=H)
+        out = []
+        for m in m_rungs:
+            if abs(m - 1.0) <= 1e-9:
+                out.append(0.0)
+            else:
+                v = phi_merge_v2(j, float(m), *args, H=H) - base
                 out.append(v if math.isfinite(v) else 0.0)
         return out
 
@@ -273,6 +425,14 @@ def prior_to_per_turn_reward(delta_cost_H: list[float], H: float,
     return out
 
 
+def cap_scores(scores: list[float], cap: float) -> list[float]:
+    """Smooth saturation cap * tanh(p / cap) of standardized prior scores;
+    cap <= 0 leaves them as they are."""
+    if not cap > 0.0:
+        return list(scores)
+    return [cap * math.tanh(float(p) / cap) if math.isfinite(p) else 0.0 for p in scores]
+
+
 @dataclass
 class _HoldObs:
     slow_x: list[float]
@@ -280,6 +440,7 @@ class _HoldObs:
     b_bar: float
     turns: int = 1
     t_end: int = 0
+    prior_pt: float = 0.0       # the held rung's prior (money/turn) when the hold closed
 
 
 class LocalDiffSpread:
@@ -366,9 +527,15 @@ class RungThompsonLearner:
                  ts_scale: float = 1.0, *,
                  use_slow_features: bool = True,
                  eff_turns: float = 0.0,
-                 decay_half_life: float = 0.0):
+                 decay_half_life: float = 0.0,
+                 joint: bool = False,
+                 native: int | None = None):
         if n_rungs < 1 or n_slow < 1:
             raise ValueError("n_rungs and n_slow must be >= 1")
+        if joint and (use_slow_features or native is None or not 0 <= native < n_rungs
+                      or n_rungs < 2):
+            raise ValueError("joint needs use_slow_features False, n_rungs >= 2 and "
+                             "native in [0, n_rungs)")
         if not (obs_std > 0 and prior_prec > 0 and slope_prec > 0 and ts_scale >= 0):
             raise ValueError("obs_std, prior_prec, slope_prec must be > 0 and ts_scale >= 0")
         if not (math.isfinite(eff_turns) and eff_turns >= 0.0
@@ -384,6 +551,8 @@ class RungThompsonLearner:
         self.ts_scale = float(ts_scale)
         self.eff_turns = float(eff_turns)
         self.decay_half_life = float(decay_half_life)
+        self.joint = bool(joint)
+        self.native = None if native is None else int(native)
         self.holds: list[_HoldObs] = []
         self.counts = [0] * self.n_rungs
         self._z: list[np.ndarray] | None = None
@@ -391,7 +560,7 @@ class RungThompsonLearner:
         self.draws = 0
 
     def add_hold(self, slow_x: list[float], r_held: int, b_bar: float, *,
-                 turns: int = 1, t_end: int = 0) -> None:
+                 turns: int = 1, t_end: int = 0, prior_pt: float = 0.0) -> None:
         if not (0 <= r_held < self.n_rungs):
             raise ValueError(f"r_held {r_held} out of range [0, {self.n_rungs})")
         if not math.isfinite(b_bar):
@@ -399,8 +568,82 @@ class RungThompsonLearner:
         self.holds.append(_HoldObs(
             list(slow_x[:self.n_slow]), int(r_held), float(b_bar),
             turns=max(1, int(turns)), t_end=int(t_end),
+            prior_pt=float(prior_pt) if math.isfinite(prior_pt) else 0.0,
         ))
         self.counts[r_held] += 1
+
+    def hold_native(self) -> None:
+        """Zero-signal guard: no exploration draw; every rung's residual is 0
+        until the next redraw."""
+        self._z = None
+        self.delta_theta = [np.zeros(self.dim, dtype=np.float64) for _ in range(self.n_rungs)]
+
+    def fit_joint(self, lspread_turn: float, *, t_now: int | None = None):
+        """deep_ts_joint: the exact joint conjugate posterior of
+        theta = [c_j, delta_r for r != native] (delta_native = 0) from
+        y_k = (-b_bar_k - prior_pt_k) / lspread_turn = c_j + delta_(r_k) + eps,
+        with each hold's prior frozen when it closed. Returns (mu_delta,
+        cov_delta, c_j): mu_delta has every rung (native 0), cov_delta is the
+        (R-1) x (R-1) marginal over the non-native rungs."""
+        R = self.n_rungs
+        others = [r for r in range(R) if r != self.native]
+        pos = {r: i + 1 for i, r in enumerate(others)}
+        lam0 = np.diag([JOINT_BASE_PREC] + [self.prior_prec] * (R - 1))
+        Lam = lam0.copy()
+        rhs = np.zeros(R, dtype=np.float64)
+        if math.isfinite(lspread_turn) and lspread_turn > MIN_SPREAD:
+            inv_var = 1.0 / (self.obs_std * self.obs_std)
+            for h in self.holds:
+                w = self._hold_weight(h, t_now)
+                if not w > 0.0:
+                    continue
+                phi = np.zeros(R, dtype=np.float64)
+                phi[0] = 1.0
+                if h.r_held != self.native:
+                    phi[pos[h.r_held]] = 1.0
+                y = (-h.b_bar - h.prior_pt) / lspread_turn
+                Lam += inv_var * w * np.outer(phi, phi)
+                rhs += inv_var * w * y * phi
+        eye = np.eye(R, dtype=np.float64)
+        mu = np.linalg.solve(Lam, rhs)
+        cov = np.linalg.solve(Lam, eye)
+        cov = 0.5 * (cov + cov.T)
+        mu_delta = np.zeros(R, dtype=np.float64)
+        for r in others:
+            mu_delta[r] = mu[pos[r]]
+        return mu_delta, cov[1:, 1:], float(mu[0])
+
+    def _sync_joint(self, lspread_turn: float, *, redraw: bool,
+                    rng: np.random.Generator | None, t_now: int | None) -> bool:
+        R = self.n_rungs
+        if redraw:
+            if self.ts_scale > 0.0:
+                if rng is None:
+                    raise ValueError("redraw=True with ts_scale > 0 requires rng")
+                self._z = [rng.standard_normal(R - 1)]
+            else:
+                self._z = [np.zeros(R - 1, dtype=np.float64)]
+            self.draws += 1
+        elif self._z is None:
+            self.delta_theta = [np.zeros(self.dim, dtype=np.float64) for _ in range(R)]
+            return False
+        mu_delta, cov_d, _ = self.fit_joint(lspread_turn, t_now=t_now)
+        others = [r for r in range(R) if r != self.native]
+        if self.ts_scale > 0.0:
+            try:
+                L = np.linalg.cholesky(cov_d)
+            except np.linalg.LinAlgError:
+                L = np.linalg.cholesky(cov_d + 1e-12 * np.eye(R - 1))
+            noise = self.ts_scale * (L @ self._z[0])
+        else:
+            noise = np.zeros(R - 1, dtype=np.float64)
+        sample = np.zeros(R, dtype=np.float64)
+        for i, r in enumerate(others):
+            sample[r] = mu_delta[r] + noise[i]
+        if not np.all(np.isfinite(sample)):
+            sample = np.zeros(R, dtype=np.float64)
+        self.delta_theta = [np.array([sample[r]], dtype=np.float64) for r in range(R)]
+        return True
 
     def _prior_prec_diag(self) -> np.ndarray:
         d = np.full(self.dim, self.slope_prec, dtype=np.float64)
@@ -502,6 +745,8 @@ class RungThompsonLearner:
             self._z = None
             self.delta_theta = [np.zeros(self.dim, dtype=np.float64) for _ in range(self.n_rungs)]
             return False
+        if self.joint:
+            return self._sync_joint(lspread_turn, redraw=redraw, rng=rng, t_now=t_now)
         if redraw:
             if self.ts_scale > 0.0:
                 if rng is None:
