@@ -262,6 +262,13 @@ int TurnBlockSize(int level);
 //   from 1 on (each a plain net: the trainer folds a head's fixed random prior
 //   into it, rl_agent/learner/turn_model.py VdnNet.export_nets). The file
 //   does not name the head count: the loader takes it from the config.
+// "RLTW0004" (turn_l0_target_rungs 1): the same header and payload prefix up
+//   to n_nets, which is 0 (no network at all; mean 0 and scale 1), then
+//     n_k_rungs uint32 >= 1 (the config's turn_k_rungs count),
+//     l0_bias float64[n_k_rungs] (finite; L0's score per K rung),
+//     n_deep_rungs uint32 (0 with acting 1; else the config's turn_m_rungs
+//     count, and then n_slow uint32 = kNumSlowFeatures, slow hash uint64 and
+//     the acting - 1 deep models exactly as RLTW0003 lays them out).
 // Inputs are scaled (x - mean) / scale, then clipped to [-clip, clip].
 struct TurnNet {
   struct Layer {
@@ -292,20 +299,30 @@ struct TurnNet {
   bool target_rungs = false;
   uint32_t n_rungs = 0;
   std::vector<DeepRungModel> deep;  // acting - 1 entries (levels 1..acting-1)
+  // RLTW0004 (turn_l0_target_rungs 1): no nets; L0 scores each K rung with a
+  // fixed bias the trainer's L0 learner sets.
+  bool l0_target_rungs = false;
+  uint32_t n_k_rungs = 0;
+  std::vector<double> l0_bias;  // n_k_rungs entries
 };
 
 enum class TurnLoad { kOk, kMissing, kInvalid };
 TurnLoad PeekTurnVersion(const std::string& path, uint64_t* version,
-                         std::string* error, bool target_rungs = false);
+                         std::string* error, bool target_rungs = false,
+                         bool l0_target_rungs = false);
 // `heads`: the config's turn_heads; a VDN file must hold
 // 1 + (acting - 1) heads nets (acting nets with one head).
 // With `target_rungs` true, loads RLTW0003: L0's net plus (acting - 1) linear
 // deep target-rung models, each with `n_rungs` outputs over kNumSlowFeatures.
+// With `l0_target_rungs` true, loads RLTW0004: no nets, `n_k_rungs` L0 biases,
+// and the deep models only with `target_rungs` (acting >= 2) as well.
 TurnLoad LoadTurnNet(const std::string& path, int arch, int acting,
                      TurnNet* out, std::string* error, int heads = 1,
-                     bool target_rungs = false, int n_rungs = 0);
-// Serialises a net (tests, and the C++/Python agreement check). Emits RLTW0003
-// when net.target_rungs is true, RLTW0002 otherwise.
+                     bool target_rungs = false, int n_rungs = 0,
+                     bool l0_target_rungs = false, int n_k_rungs = 0);
+// Serialises a net (tests, and the C++/Python agreement check). Emits RLTW0004
+// when net.l0_target_rungs is true, else RLTW0003 when net.target_rungs is
+// true, RLTW0002 otherwise.
 std::string SerializeTurnNet(const TurnNet& net);
 
 // Four scores per acting level: the factored arm's advantages, or each VDN
@@ -336,6 +353,7 @@ std::vector<std::array<double, kNumActions>> ActiveScores(
 bool RedrawHead(const TurnConfig& cfg, uint64_t turn, int current);
 // The masks the coins draw from with heads: every level from 1 on holds
 // only, so only L0 takes random tries. With one head, `masks` unchanged.
+// With turn_l0_target_rungs, L0 holds only as well: it takes no random tries.
 std::vector<TurnMask> HeadedMasks(const TurnConfig& cfg,
                                   std::vector<TurnMask> masks);
 // The agreement rule (turn_head_agree): for each level from 1 on whose
@@ -438,18 +456,22 @@ std::vector<std::array<double, kNumSlowFeatures>> UpdateSlowEma(
 // Allowed target rungs per acting level (level 0 empty; levels 1..acting-1
 // have m_ladder.rungs.size() entries). Non-acting or non-deciding levels allow
 // only their current rung. Higher rungs check safety/order; lower rungs check
-// DropBlocked(..., decay=false).
+// DropBlocked(..., decay=false). With turn_l0_target_rungs, level 0 has
+// k_ladder.rungs.size() entries: its current rung always; a higher rung unless
+// it is above native near slowdown or above the live cap; a lower rung unless
+// DropBlocked or above the live cap.
 std::vector<std::vector<bool>> RungMasks(
     const TurnTree& t, const TurnConfig& cfg, const Ladder& k_ladder,
     const Ladder& m_ladder, const std::vector<AnchorState>& anchors,
     const TurnSettings& base, const std::vector<bool>& decided);
 
 // Linear rung scores per acting level (level 0 empty; levels 1..acting-1 have
-// n_rungs scores, all 0 without a loaded RLTW0003 net).
+// n_rungs scores, all 0 without a loaded RLTW0003 net). With n_k_rungs > 0,
+// level 0 has n_k_rungs scores: an RLTW0004 net's L0 biases, else all 0.
 std::vector<std::vector<double>> TurnRungScores(
     const TurnNet* net,
     const std::vector<std::array<double, kNumSlowFeatures>>& slow_x,
-    int acting, int n_rungs);
+    int acting, int n_rungs, int n_k_rungs = 0);
 
 // Switches from r_now to the highest-scoring valid rung r_best only if
 // scores[r_best] > scores[r_now] + margin; ties go to r_now, then lowest index.
@@ -459,7 +481,9 @@ int PickTargetRung(const std::vector<double>& scores,
 // Encodes one turn in direct target-rung mode: L0 applies `l0_action` as in
 // Encode; deep levels i >= 1 target `target_rungs[i]` directly (downward drops
 // checked by DropBlocked and paced by GlideStep; no CompactTarget/DeferTarget
-// override; RepairOrder preserved).
+// override; RepairOrder preserved). With turn_l0_target_rungs, L0 too jumps
+// to `target_rungs[0]` (a drop checked by DropBlocked) and takes no one-turn
+// compact-now or defer; RungSettings caps the K it sends at the live cap.
 TurnSettings EncodeTargetRungs(const TurnTree& t, const TurnConfig& cfg,
                                const Ladder& k_ladder, const Ladder& m_ladder,
                                Action l0_action,

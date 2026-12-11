@@ -149,6 +149,18 @@ struct TurnConfig {
   // optional with turn_target_rungs 1, >= 0; absent: 0.0). Switch r_now ->
   // r_best only when score[r_best] > score[r_now] + deep_switch_margin.
   double deep_switch_margin = 0;
+  // Direct target-rung action space for L0 (turn_l0_target_rungs; optional,
+  // 0 or 1; absent: 0, as before). On, L0 jumps straight to the rung of
+  // turn_k_rungs whose RLTW0004 score is best (no random tries, no one-turn
+  // compact-now or defer), the trainer's Bayesian L0 learner sets the scores,
+  // and the weights hold no network. Requires turn_arch vdn, turn_periods,
+  // turn_decay 0, turn_heads 1, turn_prior 0, turn_l0_bill 0, and either
+  // turn_acting 1 with turn_target_rungs 0 or turn_acting >= 2 with
+  // turn_target_rungs 1.
+  bool l0_target_rungs = false;
+  // L0's switching hysteresis (turn_l0_switch_margin; optional with
+  // turn_l0_target_rungs 1, >= 0; absent: 0.0), as deep_switch_margin.
+  double l0_switch_margin = 0;
   double margin = 0;        // epsilon of the encoding
   double sigma_max = 0;     // compact's score cap (4/3)
   double glide_share = 0;   // R_i's share of the slot's merge bytes (1/2)

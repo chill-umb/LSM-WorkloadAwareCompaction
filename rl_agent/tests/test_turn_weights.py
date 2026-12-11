@@ -27,8 +27,12 @@ HEADS_TXT = FIXTURES / "turn_golden_heads.txt"
 RUNGS_BIN = FIXTURES / "turn_golden_rungs.bin"
 RUNGS_TXT = FIXTURES / "turn_golden_rungs.txt"
 ACTING = 5
+L0_ONLY_BIN = FIXTURES / "turn_golden_l0_only.bin"
+UNIFIED_BIN = FIXTURES / "turn_golden_unified.bin"
+L0_RUNGS_TXT = FIXTURES / "turn_golden_l0_rungs.txt"
 HEADS_ACTING, HEADS = 3, 3
 RUNGS_ACTING, N_RUNGS = 4, 5
+N_K_RUNGS = 5
 
 
 def value(seed, i, j, k):
@@ -101,6 +105,49 @@ def golden_rungs() -> TW.TurnWeights:
                           mean=[value(0.3, 20, i, 0) for i in range(n)],
                           scale=[0.5 + abs(value(0.9, 21, i, 0)) for i in range(n)],
                           nets=nets, spread=1.75, heads=1, deep_rungs=deep)
+
+
+def golden_l0_bias(seed: float) -> list:
+    return [value(seed, 90, r, 0) * 4 for r in range(N_K_RUNGS)]
+
+
+def golden_l0_only() -> TW.TurnWeights:
+    """An RLTW0004 file for L0 alone (acting 1): no nets, L0's biases."""
+    n = len(TW.feature_names(1))
+    return TW.TurnWeights(version=9, arch=1, acting=1, clip=5.0, mean=[0.0] * n,
+                          scale=[1.0] * n, nets=[], spread=1.25, heads=1,
+                          deep_rungs=None, l0_bias=golden_l0_bias(0.61))
+
+
+def golden_unified() -> TW.TurnWeights:
+    """An RLTW0004 file for L0 and L1..L3 (acting 4): no nets, L0's biases,
+    then the deep models of golden_rungs()."""
+    n = len(TW.feature_names(RUNGS_ACTING))
+    return TW.TurnWeights(version=11, arch=1, acting=RUNGS_ACTING, clip=5.0, mean=[0.0] * n,
+                          scale=[1.0] * n, nets=[], spread=2.5, heads=1,
+                          deep_rungs=golden_rungs().deep_rungs, l0_bias=golden_l0_bias(0.83))
+
+
+def l0_rungs_lines():
+    """Per case: file, acting, K rungs, deep rungs ; the deep levels' slow
+    inputs | L0's rung scores ; the deep levels' rung scores."""
+    lines = []
+    for name, w in (("l0_only", golden_l0_only()), ("unified", golden_unified())):
+        n_m = len(w.deep_rungs[0].bias) if w.deep_rungs else 0
+        for c in range(2):
+            slow_x = [[0.0] * TW.N_SLOW]
+            for lv in range(1, w.acting):
+                row = [value(1.7, 85 + c, lv, f) * (3 if c == 0 else 50) for f in range(TW.N_SLOW)]
+                if c == 1 and lv == 1:
+                    row[2] = math.nan
+                slow_x.append(row)
+            rs = TW.rung_forward(w, slow_x)
+            sxs = " ".join("nan" if not math.isfinite(v) else repr(float(v))
+                           for row in slow_x[1:] for v in row)
+            l0s = " ".join(repr(float(v)) for v in rs[0])
+            deep = " ".join(repr(float(v)) for level in rs[1:] for v in level)
+            lines.append(f"l0rungs {name} {w.acting} {len(w.l0_bias)} {n_m} ; {sxs} | {l0s} ; {deep}")
+    return lines
 
 
 def rungs_lines():
@@ -317,6 +364,70 @@ class RungsV3Test(unittest.TestCase):
         bad3.heads = 2
         with self.assertRaises(ValueError):
             TW.encode(bad3)
+
+    def test_rltw0004_round_trips_and_has_its_sizes(self):
+        for w, size in ((golden_l0_only(), 296), (golden_unified(), 1556)):
+            raw = TW.encode(w)
+            self.assertEqual(raw[:8], TW.MAGIC_V4)
+            self.assertEqual(len(raw), size)
+            back = TW.decode(raw)
+            self.assertEqual(back, w)
+            self.assertEqual(back.nets, [])
+            self.assertEqual(TW.encode(back), raw)
+        self.assertIsNone(TW.decode(TW.encode(golden_l0_only())).deep_rungs)
+        self.assertEqual(len(TW.decode(TW.encode(golden_unified())).deep_rungs), RUNGS_ACTING - 1)
+
+    def test_rltw0004_scores_are_the_biases_then_the_deep_models(self):
+        w = golden_unified()
+        sx = [[0.0] * TW.N_SLOW] + [[0.5] * TW.N_SLOW for _ in range(1, RUNGS_ACTING)]
+        rs = TW.rung_forward(w, sx)
+        self.assertEqual(rs[0], w.l0_bias)
+        v3 = golden_rungs()
+        self.assertEqual(rs[1:], TW.rung_forward(v3, sx)[1:])
+        self.assertEqual(TW.rung_forward(golden_l0_only(), []), [golden_l0_only().l0_bias])
+
+    def test_rltw0004_bad_files_are_refused(self):
+        def refused(mutate):
+            w = golden_unified()
+            mutate(w)
+            with self.assertRaises(ValueError):
+                TW.encode(w)
+        refused(lambda w: setattr(w, "nets", golden_rungs().nets))      # a net in a no-net file
+        refused(lambda w: setattr(w, "l0_bias", []))                     # no K rung
+        refused(lambda w: setattr(w, "heads", 2))
+        refused(lambda w: setattr(w, "arch", 0))
+        refused(lambda w: setattr(w, "deep_rungs", w.deep_rungs[:1]))    # deep model count
+        refused(lambda w: w.l0_bias.__setitem__(0, math.inf))
+        l0 = golden_l0_only()
+        l0.acting = 2
+        l0.mean, l0.scale = [0.0] * len(TW.feature_names(2)), [1.0] * len(TW.feature_names(2))
+        with self.assertRaises(ValueError):                              # L0 alone needs acting 1
+            TW.encode(l0)
+        raw = TW.encode(golden_l0_only())
+        for bad in (raw[:-1], raw + b"\0", bytearray(raw)):
+            if isinstance(bad, bytearray):
+                bad[-1] ^= 1
+            with self.assertRaises(ValueError):
+                TW.decode(bytes(bad))
+        # A file that claims a net: the checksum is right, the content is not.
+        payload = bytearray(raw[32:])
+        n_in = len(TW.feature_names(1))
+        at = 4 + 4 + 4 + 8 + 8 + 8 + 16 * n_in
+        payload[at:at + 4] = (1).to_bytes(4, "little")
+        forged = raw[:16] + len(payload).to_bytes(8, "little") + \
+            TW.fnv1a64(bytes(payload)).to_bytes(8, "little") + bytes(payload)
+        with self.assertRaises(ValueError):
+            TW.decode(forged)
+
+    def test_the_l0_rungs_golden_files_are_current(self):
+        lines = l0_rungs_lines()
+        if os.environ.get("RL_REGEN_GOLDEN") == "1":
+            L0_ONLY_BIN.write_bytes(TW.encode(golden_l0_only()))
+            UNIFIED_BIN.write_bytes(TW.encode(golden_unified()))
+            L0_RUNGS_TXT.write_text("\n".join(lines) + "\n")
+        self.assertEqual(L0_ONLY_BIN.read_bytes(), TW.encode(golden_l0_only()))
+        self.assertEqual(UNIFIED_BIN.read_bytes(), TW.encode(golden_unified()))
+        self.assertEqual(L0_RUNGS_TXT.read_text().splitlines(), lines)
 
     def test_the_rungs_golden_files_are_current(self):
         lines = rungs_lines()

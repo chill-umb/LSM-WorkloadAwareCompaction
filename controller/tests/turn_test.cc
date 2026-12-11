@@ -1862,5 +1862,245 @@ TEST(TurnTargetRungs, Rltw0003RoundTripScoresAndRefusals) {
   std::remove(path.c_str());
 }
 
+// --- L0 on target rungs (turn_l0_target_rungs) --------------------------------
+
+TurnConfig L0RungCfg(int acting) {
+  TurnConfig c = Cfg();
+  c.decay = false;
+  c.arch = 1;
+  c.acting = acting;
+  c.l0_target_rungs = true;
+  c.target_rungs = acting >= 2;
+  c.periods = acting >= 2 ? std::vector<int>{1, 4, 8, 8} : std::vector<int>{1};
+  return c;
+}
+
+TEST(TurnL0TargetRungs, RungMasksForL0) {
+  const TurnConfig c = L0RungCfg(1);
+  const Ladders l = MakeLadders(c, 4);  // native K = 4 (rung 2)
+  TurnTree t = Tree();
+  std::vector<AnchorState> an = Native(t.num_levels);
+  const TurnSettings base = AnchorSettings(t, c, l.k, l.m, an);
+  const std::vector<bool> dec = {true};
+
+  // Calm tree: every rung up to the live cap (8), current always.
+  auto rm = RungMasks(t, c, l.k, l.m, an, base, dec);
+  ASSERT_EQ(rm.size(), 1u);
+  EXPECT_EQ(rm[0], (std::vector<bool>{true, true, true, true, true}));
+
+  // Live cap 5: rungs above it (6, 8) are refused both ways.
+  TurnTree t_cap = t;
+  t_cap.k_live_cap = 5;
+  rm = RungMasks(t_cap, c, l.k, l.m, an, base, dec);
+  EXPECT_EQ(rm[0], (std::vector<bool>{true, true, true, false, false}));
+  // ...even when the anchor sits above the cap: its own rung stays, the
+  // other capped rung does not (both would send K 5), drops are allowed.
+  std::vector<AnchorState> an_hi = an;
+  an_hi[0].a = l.k.logs[4];
+  rm = RungMasks(t_cap, c, l.k, l.m, an_hi, base, dec);
+  EXPECT_EQ(rm[0], (std::vector<bool>{true, true, true, false, true}));
+
+  // Near the slowdown trigger: no rung above native; at or below native stays.
+  TurnTree t_slow = t;
+  t_slow.n0_all = t.K_slow - c.safety_l0_flushes;
+  rm = RungMasks(t_slow, c, l.k, l.m, an, base, dec);
+  EXPECT_EQ(rm[0], (std::vector<bool>{true, true, true, false, false}));
+
+  // A drop the guard blocks: K 2 with 3 files makes L0 owe its merge now.
+  TurnConfig c_guard = c;
+  c_guard.guard_owed_bytes = 1;
+  c_guard.guard_added = true;
+  TurnTree t_busy = t;
+  t_busy.n0 = 3;
+  t_busy.n0_all = 3;
+  rm = RungMasks(t_busy, c_guard, l.k, l.m, an, base, dec);
+  EXPECT_FALSE(rm[0][0]);  // K 2: 3 files due
+  EXPECT_FALSE(rm[0][1]);  // K 3: 3 files due
+  EXPECT_TRUE(rm[0][2]);   // current
+  EXPECT_TRUE(rm[0][3]);   // up is not guarded
+
+  // Not deciding: its current rung alone.
+  rm = RungMasks(t, c, l.k, l.m, an, base, {false});
+  EXPECT_EQ(rm[0], (std::vector<bool>{false, false, true, false, false}));
+
+  // Without the switch, level 0 has no rung mask (as before).
+  TurnConfig off = c;
+  off.l0_target_rungs = false;
+  off.acting = 4;
+  off.target_rungs = true;
+  off.periods = {1, 4, 4, 4};
+  EXPECT_TRUE(RungMasks(t, off, l.k, l.m, an, base, {true, true, true, true})[0].empty());
+}
+
+TEST(TurnL0TargetRungs, EncodeJumpsL0DirectlyWithoutOverrides) {
+  const TurnConfig c = L0RungCfg(1);
+  const Ladders l = MakeLadders(c, 8);  // native K = 8 (rung 4)
+  TurnTree t = Tree();
+  t.n0 = 7;
+  std::vector<AnchorState> an = Native(t.num_levels);
+  std::vector<TurnNote> notes;
+
+  // 8 -> 2 in one turn; no compact-now override even though compact is the direction.
+  TurnSettings s = EncodeTargetRungs(t, c, l.k, l.m, Action::kCompact, {0}, &an, &notes);
+  EXPECT_EQ(s.K, 2);
+  EXPECT_TRUE(notes[0].moved);
+  EXPECT_FALSE(notes[0].overridden);
+  EXPECT_FALSE(notes[0].renewed);
+  EXPECT_EQ(RungIndex(l.k, an[0].a), 0);
+
+  // 2 -> 6 in one turn; no defer override.
+  s = EncodeTargetRungs(t, c, l.k, l.m, Action::kDefer, {3}, &an, &notes);
+  EXPECT_EQ(s.K, 6);
+  EXPECT_TRUE(notes[0].moved);
+  EXPECT_FALSE(notes[0].overridden);
+
+  // Hold: no move.
+  s = EncodeTargetRungs(t, c, l.k, l.m, Action::kHold, {3}, &an, &notes);
+  EXPECT_EQ(s.K, 6);
+  EXPECT_FALSE(notes[0].moved);
+
+  // The live cap clamps the K sent; the anchor keeps its rung.
+  TurnTree t_cap = t;
+  t_cap.k_live_cap = 5;
+  s = EncodeTargetRungs(t_cap, c, l.k, l.m, Action::kExpand, {4}, &an, &notes);
+  EXPECT_EQ(s.K, 5);
+  EXPECT_EQ(RungIndex(l.k, an[0].a), 4);
+
+  // A guarded drop stays put and says so (K 2 with 3 files owes L0's merge).
+  TurnConfig c_guard = c;
+  c_guard.guard_owed_bytes = 1;
+  c_guard.guard_added = true;
+  TurnTree t_busy = t;
+  t_busy.n0 = 3;
+  t_busy.n0_all = 3;
+  s = EncodeTargetRungs(t_busy, c_guard, l.k, l.m, Action::kCompact, {0}, &an, &notes);
+  EXPECT_TRUE(notes[0].guard_blocked);
+  EXPECT_FALSE(notes[0].moved);
+  EXPECT_EQ(RungIndex(l.k, an[0].a), 4);
+
+  // With the deep levels on target rungs too, both move in one turn.
+  const TurnConfig cu = L0RungCfg(4);
+  std::vector<AnchorState> an4 = Native(t.num_levels);
+  s = EncodeTargetRungs(t, cu, l.k, l.m, Action::kHold, {1, 2, 2, 4}, &an4, &notes);
+  EXPECT_EQ(s.K, 3);
+  EXPECT_DOUBLE_EQ(s.m[3], 2.0);
+  EXPECT_FALSE(notes[0].overridden);
+}
+
+TEST(TurnL0TargetRungs, HeadedMasksHoldL0) {
+  const std::vector<TurnMask> masks(4, TurnMask{true, true, false, true});
+  const auto l0_only = HeadedMasks(L0RungCfg(1), std::vector<TurnMask>(1, masks[0]));
+  EXPECT_EQ(l0_only[0], (TurnMask{true, false, false, false}));
+  const auto unified = HeadedMasks(L0RungCfg(4), masks);
+  for (const TurnMask& m : unified) EXPECT_EQ(m, (TurnMask{true, false, false, false}));
+  // No random try can then move L0.
+  std::vector<Action> actions(1, Action::kHold);
+  std::mt19937_64 rng(7);
+  for (int i = 0; i < 50; ++i) {
+    EXPECT_EQ(Explore(1.0, l0_only, &actions, &rng), -1);
+    EXPECT_EQ(actions[0], Action::kHold);
+  }
+}
+
+TurnNet L0RungNet(int acting) {
+  TurnNet net;
+  net.version = 9;
+  net.arch = 1;
+  net.acting = acting;
+  net.n_in = static_cast<uint32_t>(TurnFeatureNames(acting).size());
+  net.clip = 5.0;
+  net.spread = 1.5;
+  net.mean.assign(net.n_in, 0.0);
+  net.scale.assign(net.n_in, 1.0);
+  net.heads = 1;
+  net.l0_target_rungs = true;
+  net.n_k_rungs = 5;
+  net.l0_bias = {-1.0, -0.5, 0.25, 0.75, 0.0};
+  if (acting >= 2) {
+    net.target_rungs = true;
+    net.n_rungs = 5;
+    for (int lv = 1; lv < acting; ++lv) {
+      TurnNet::DeepRungModel dm;
+      dm.mean = {0.5, 0.1, 1.0, 1.0, 0.5};
+      dm.scale = {0.5, 0.2, 0.5, 0.5, 0.5};
+      dm.bias = {0.1 * lv, 0.2 * lv, 0.0, -0.1 * lv, 0.5 * lv};
+      dm.w.assign(5 * kNumSlowFeatures, 0.0);
+      dm.w[4 * kNumSlowFeatures + 0] = 2.0;
+      net.deep.push_back(dm);
+    }
+  }
+  return net;
+}
+
+TEST(TurnL0TargetRungs, Rltw0004RoundTripScoresAndRefusals) {
+  for (const int acting : {1, 4}) {
+    SCOPED_TRACE(acting);
+    const TurnNet net = L0RungNet(acting);
+    const std::string raw = SerializeTurnNet(net);
+    EXPECT_EQ(raw.substr(0, 8), "RLTW0004");
+    EXPECT_EQ(raw.size(), acting == 1 ? 296u : 1556u);
+    const std::string path = "/tmp/turn_rltw0004_test_" + std::to_string(::getpid()) +
+                             "_" + std::to_string(acting) + ".bin";
+    {
+      std::ofstream out(path, std::ios::binary);
+      out << raw;
+    }
+    const bool deep = acting >= 2;
+    uint64_t ver = 0;
+    std::string error;
+    EXPECT_EQ(PeekTurnVersion(path, &ver, &error, deep, true), TurnLoad::kOk) << error;
+    EXPECT_EQ(ver, 9u);
+    EXPECT_EQ(PeekTurnVersion(path, &ver, &error, deep, false), TurnLoad::kInvalid);
+
+    TurnNet loaded;
+    ASSERT_EQ(LoadTurnNet(path, 1, acting, &loaded, &error, 1, deep, deep ? 5 : 0, true, 5),
+              TurnLoad::kOk)
+        << error;
+    EXPECT_TRUE(loaded.l0_target_rungs);
+    EXPECT_EQ(loaded.target_rungs, deep);
+    EXPECT_TRUE(loaded.nets.empty());
+    EXPECT_EQ(loaded.l0_bias, net.l0_bias);
+    EXPECT_EQ(loaded.deep.size(), static_cast<size_t>(acting - 1));
+    EXPECT_EQ(SerializeTurnNet(loaded), raw);
+    // Wrong K rung count, wrong m rung count, heads, mode: refused.
+    EXPECT_EQ(LoadTurnNet(path, 1, acting, &loaded, &error, 1, deep, deep ? 5 : 0, true, 4),
+              TurnLoad::kInvalid);
+    if (deep) {
+      EXPECT_EQ(LoadTurnNet(path, 1, acting, &loaded, &error, 1, true, 4, true, 5),
+                TurnLoad::kInvalid);
+      EXPECT_EQ(LoadTurnNet(path, 1, acting, &loaded, &error, 1, false, 0, true, 5),
+                TurnLoad::kInvalid);
+    } else {
+      EXPECT_EQ(LoadTurnNet(path, 1, 2, &loaded, &error, 1, false, 0, true, 5),
+                TurnLoad::kInvalid);
+    }
+    EXPECT_EQ(LoadTurnNet(path, 1, acting, &loaded, &error, 2, deep, deep ? 5 : 0, true, 5),
+              TurnLoad::kInvalid);
+    EXPECT_EQ(LoadTurnNet(path, 1, acting, &loaded, &error, 1, deep, deep ? 5 : 0, false, 0),
+              TurnLoad::kInvalid);
+    // Trailing bytes refused.
+    {
+      std::ofstream out(path, std::ios::binary);
+      out << raw << 'x';
+    }
+    EXPECT_EQ(LoadTurnNet(path, 1, acting, &loaded, &error, 1, deep, deep ? 5 : 0, true, 5),
+              TurnLoad::kInvalid);
+    std::remove(path.c_str());
+
+    // Scores: L0's are the biases; without a net, all 0.
+    const std::vector<std::array<double, kNumSlowFeatures>> sx(
+        static_cast<size_t>(acting), std::array<double, kNumSlowFeatures>{1.0, 0.1, 1.0, 1.0, 0.5});
+    const auto rs = TurnRungScores(&net, sx, acting, deep ? 5 : 0, 5);
+    EXPECT_EQ(rs[0], net.l0_bias);
+    if (deep) {
+      EXPECT_DOUBLE_EQ(rs[1][4], 0.5 + 2.0 * 1.0);
+    }
+    const auto cold = TurnRungScores(nullptr, sx, acting, deep ? 5 : 0, 5);
+    EXPECT_EQ(cold[0], std::vector<double>(5, 0.0));
+    // Without n_k_rungs, level 0 stays empty (RLTW0003's behaviour).
+    EXPECT_TRUE(TurnRungScores(&net, sx, acting, deep ? 5 : 0)[0].empty());
+  }
+}
+
 }  // namespace
 }  // namespace rlc

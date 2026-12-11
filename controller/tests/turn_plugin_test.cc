@@ -2052,5 +2052,248 @@ TEST(TurnGolden, RungScoresMatchThePythonForwardPass) {
   EXPECT_EQ(checked, 3);
 }
 
+// turn_l0_target_rungs and turn_l0_switch_margin (config.cc): L0 alone or
+// with the deep levels on target rungs; refused with a deep net, heads,
+// decay, the prior, L0's old bill, factored, no clock, or in another mode.
+TEST_F(TurnTest, L0TargetRungsKeysParse) {
+  rlc::Config c;
+  std::string error;
+  const std::map<std::string, std::string> l0_only = {
+      {"turn_decay", "0"},
+      {"turn_arch", "\"vdn\""},
+      {"turn_acting", "1"},
+      {"turn_periods", "\"1\""},
+      {"turn_slow_explore_decisions", "1"},
+      {"turn_l0_target_rungs", "1"},
+      {"turn_l0_switch_margin", "0.2"}};
+  auto with = [&](std::map<std::string, std::string> base,
+                  std::map<std::string, std::string> changes,
+                  std::vector<std::string> drop = {}) {
+    for (const auto& kv : changes) base[kv.first] = kv.second;
+    for (const auto& key : drop) base.erase(key);
+    return Config(base);
+  };
+  ASSERT_TRUE(LoadConfig(with(l0_only, {}), &c, &error)) << error;
+  EXPECT_TRUE(c.turn.l0_target_rungs);
+  EXPECT_FALSE(c.turn.target_rungs);
+  EXPECT_DOUBLE_EQ(c.turn.l0_switch_margin, 0.2);
+  ASSERT_TRUE(LoadConfig(with(l0_only, {}, {"turn_l0_switch_margin"}), &c, &error)) << error;
+  EXPECT_DOUBLE_EQ(c.turn.l0_switch_margin, 0.0);
+
+  std::map<std::string, std::string> unified = l0_only;
+  unified["turn_acting"] = "4";
+  unified["turn_periods"] = "\"1:4:8:8\"";
+  unified["turn_slow_explore_decisions"] = "4";
+  unified["turn_target_rungs"] = "1";
+  unified["turn_deep_switch_margin"] = "0.2";
+  unified["turn_l0_explore_own"] = "1";  // harmless: L0 holds in the coins' masks
+  ASSERT_TRUE(LoadConfig(with(unified, {}), &c, &error)) << error;
+  EXPECT_TRUE(c.turn.l0_target_rungs);
+  EXPECT_TRUE(c.turn.target_rungs);
+
+  ASSERT_TRUE(LoadConfig(with(l0_only, {}, {"turn_l0_target_rungs", "turn_l0_switch_margin"}),
+                         &c, &error))
+      << error;
+  EXPECT_FALSE(c.turn.l0_target_rungs);
+
+  for (const char* bad : {"2", "-1", "0.5", "\"1\""}) {
+    EXPECT_FALSE(LoadConfig(with(l0_only, {{"turn_l0_target_rungs", bad}}), &c, &error)) << bad;
+  }
+  for (const char* bad : {"-0.1", "\"0.1\""}) {
+    EXPECT_FALSE(LoadConfig(with(l0_only, {{"turn_l0_switch_margin", bad}}), &c, &error)) << bad;
+  }
+  const std::vector<std::map<std::string, std::string>> refused = {
+      {{"turn_l0_target_rungs", "0"}},                       // margin without the switch
+      {{"turn_arch", "\"factored\""}},
+      {{"turn_decay", "1"}, {"turn_periods", "\"1\""}},
+      {{"turn_prior", "1"}},
+      {{"turn_l0_bill", "1"}},
+      {{"turn_acting", "4"}, {"turn_periods", "\"1:4:8:8\""}},  // a deep net: refused
+  };
+  for (const auto& change : refused) {
+    EXPECT_FALSE(LoadConfig(with(l0_only, change), &c, &error)) << change.begin()->first;
+  }
+  EXPECT_FALSE(LoadConfig(with(unified, {{"turn_target_rungs", "0"}}, {"turn_deep_switch_margin"}),
+                          &c, &error));
+  EXPECT_FALSE(LoadConfig(with(unified, {{"turn_heads", "4"}, {"turn_head_turns", "8"},
+                                         {"turn_target_rungs", "0"}},
+                               {"turn_deep_switch_margin"}),
+                          &c, &error));
+  EXPECT_FALSE(LoadConfig(with(l0_only, {}, {"turn_periods", "turn_slow_explore_decisions"}),
+                          &c, &error));
+  for (const char* key : {"turn_l0_target_rungs", "turn_l0_switch_margin"}) {
+    auto hold = BaseConfig(dir_);
+    hold[key] = "1";
+    EXPECT_FALSE(LoadConfig(WriteConfig(dir_, hold), &c, &error)) << key;
+    EXPECT_NE(error.find("is for turn"), std::string::npos) << error;
+  }
+}
+
+// An RLTW0004 net (no nets) whose L0 biases favour `best` by `gain`, and, with
+// acting >= 2, deep models that hold.
+TurnNet L0RungsNet(int acting, int best, double gain) {
+  TurnNet net;
+  net.version = 1;
+  net.arch = 1;
+  net.acting = acting;
+  net.n_in = static_cast<uint32_t>(TurnFeatureNames(acting).size());
+  net.clip = 5.0;
+  net.spread = 1.0;
+  net.mean.assign(net.n_in, 0.0);
+  net.scale.assign(net.n_in, 1.0);
+  net.heads = 1;
+  net.l0_target_rungs = true;
+  net.n_k_rungs = 5;
+  net.l0_bias.assign(5, 0.0);
+  net.l0_bias[static_cast<size_t>(best)] = gain;
+  if (acting >= 2) {
+    net.target_rungs = true;
+    net.n_rungs = 5;
+    for (int lv = 1; lv < acting; ++lv) {
+      TurnNet::DeepRungModel dm;
+      dm.mean.assign(kNumSlowFeatures, 0.0);
+      dm.scale.assign(kNumSlowFeatures, 1.0);
+      dm.bias.assign(5, 0.0);
+      dm.w.assign(5 * kNumSlowFeatures, 0.0);
+      net.deep.push_back(dm);
+    }
+  }
+  return net;
+}
+
+// End to end: an RLTW0004 file moves L0 straight to its best rung when the
+// gain beats turn_l0_switch_margin, holds otherwise, and never takes a random
+// try or a one-turn override, with exploration at 0.9.
+TEST_F(TurnTest, L0TargetRungsJumpsL0DirectlyWithoutTriesOrOverrides) {
+  for (const int acting : {1, 4}) {
+    for (const double gain : {0.1, 1.0}) {
+      SCOPED_TRACE("acting " + std::to_string(acting) + " gain " + std::to_string(gain));
+      SetUp();
+      WriteNet(weights(), L0RungsNet(acting, /*best=*/0, gain));  // K 2; native K 4 is rung 2
+      FakeHost host;
+      Tree(&host);
+      std::map<std::string, std::string> cfg = {
+          {"turn_decay", "0"},
+          {"turn_arch", "\"vdn\""},
+          {"turn_acting", std::to_string(acting)},
+          {"turn_periods", acting == 1 ? "\"1\"" : "\"1:4:8:8\""},
+          {"turn_slow_explore_decisions", acting == 1 ? "1" : "4"},
+          {"turn_explore_start", "0.9"},
+          {"turn_explore_end", "0.9"},
+          {"turn_l0_target_rungs", "1"},
+          {"turn_l0_switch_margin", "0.25"}};
+      if (acting > 1) {
+        cfg["turn_target_rungs"] = "1";
+        cfg["turn_deep_switch_margin"] = "0.25";
+        cfg["turn_l0_explore_own"] = "1";
+      }
+      {
+        Controller controller(&host, Config(cfg), [this] { return clock_us_; });
+        Run(&controller, &host, 40, /*writes=*/true);
+        EXPECT_FALSE(controller.fallback());
+      }
+      const auto starts = Lines("turn_start");
+      ASSERT_EQ(starts.size(), 1u);
+      EXPECT_EQ(Number(starts[0], "l0_target_rungs"), 1);
+      EXPECT_DOUBLE_EQ(Number(starts[0], "l0_switch_margin"), 0.25);
+      const auto loaded = Lines("turn_weights");
+      ASSERT_FALSE(loaded.empty());
+      EXPECT_EQ(Number(loaded[0], "k_rungs"), 5);
+      EXPECT_EQ(Number(loaded[0], "nets"), 0);
+      EXPECT_EQ(Has(loaded[0], "rungs"), acting > 1);
+
+      bool saw_jump = false;
+      for (const std::string& line : Lines("turn")) {
+        EXPECT_TRUE(Has(line, "rung_masks")) << line;
+        EXPECT_EQ(Has(line, "slow_x"), acting > 1) << line;
+        if (Number(line, "final") == 1) continue;
+        EXPECT_LE(Number(line, "explored"), 0) << line;
+        EXPECT_FALSE(Has(line, "explored_l0") && Number(line, "explored_l0") == 1) << line;
+        EXPECT_EQ(Array(line, "overridden")[0], 0) << line;
+        const auto rmasks = Nested(line, "rung_masks");
+        const auto masks = Nested(line, "masks");
+        const auto rnow = Array(line, "rung_now");
+        const auto target = Array(line, "target_rung");
+        ASSERT_EQ(rmasks[0].size(), 5u);
+        // The logged L0 mask is rung_masks[0] projected onto the four actions.
+        const int rn = static_cast<int>(rnow[0]);
+        bool can_down = false, can_up = false;
+        for (size_t r = 0; r < 5; ++r) {
+          if (rmasks[0][r] == 0) continue;
+          if (static_cast<int>(r) < rn) can_down = true;
+          if (static_cast<int>(r) > rn) can_up = true;
+        }
+        EXPECT_EQ(masks[0], (std::vector<double>{1, can_down ? 1.0 : 0.0, 0, can_up ? 1.0 : 0.0}))
+            << line;
+        if (Number(line, "weights") < 1) {
+          EXPECT_EQ(target[0], rnow[0]) << line;  // no net: hold
+          continue;
+        }
+        if (gain < 0.25) {
+          EXPECT_EQ(target[0], rnow[0]) << line;  // below the margin: hold
+        } else if (rnow[0] != 0 && rmasks[0][0] == 1) {
+          EXPECT_EQ(target[0], 0) << line;        // above it: straight to K 2
+          EXPECT_EQ(Number(line, "sent_k"), 2) << line;
+          saw_jump = true;
+        }
+      }
+      EXPECT_EQ(saw_jump, gain > 0.25);
+    }
+  }
+}
+
+// Golden C++/Python parity for RLTW0004 (rl_agent/tests/test_turn_weights.py).
+TEST(TurnGolden, L0RungScoresMatchThePython) {
+  const std::string dir = RL_CONTROLLER_FIXTURES;
+  std::ifstream cases(dir + "/turn_golden_l0_rungs.txt");
+  ASSERT_TRUE(cases.good());
+  int checked = 0;
+  for (std::string line; std::getline(cases, line);) {
+    std::istringstream in(line);
+    std::string token, name;
+    int acting = 0, n_k = 0, n_m = 0;
+    in >> token >> name >> acting >> n_k >> n_m;
+    ASSERT_EQ(token, "l0rungs");
+    in >> token;
+    ASSERT_EQ(token, ";");
+    std::vector<std::array<double, kNumSlowFeatures>> slow_x(
+        static_cast<size_t>(acting), std::array<double, kNumSlowFeatures>{0, 0, 0, 0, 0});
+    for (int lv = 1; lv < acting; ++lv) {
+      for (int f = 0; f < kNumSlowFeatures; ++f) {
+        in >> token;
+        slow_x[static_cast<size_t>(lv)][f] = token == "nan" ? NAN : std::stod(token);
+      }
+    }
+    in >> token;
+    ASSERT_EQ(token, "|");
+    TurnNet net;
+    std::string error;
+    ASSERT_EQ(LoadTurnNet(dir + "/turn_golden_" + name + ".bin", 1, acting, &net, &error, 1,
+                          /*target_rungs=*/n_m > 0, n_m, /*l0_target_rungs=*/true, n_k),
+              TurnLoad::kOk)
+        << error;
+    EXPECT_TRUE(net.nets.empty());
+    const auto rs = TurnRungScores(&net, slow_x, acting, n_m, n_k);
+    for (int r = 0; r < n_k; ++r) {
+      double want = 0;
+      ASSERT_TRUE(static_cast<bool>(in >> want));
+      EXPECT_NEAR(rs[0][static_cast<size_t>(r)], want, 1e-12 * (1 + std::fabs(want)));
+    }
+    in >> token;
+    ASSERT_EQ(token, ";");
+    for (int lv = 1; lv < acting; ++lv) {
+      for (int r = 0; r < n_m; ++r) {
+        double want = 0;
+        ASSERT_TRUE(static_cast<bool>(in >> want));
+        EXPECT_NEAR(rs[static_cast<size_t>(lv)][static_cast<size_t>(r)], want,
+                    1e-9 * (1 + std::fabs(want)))
+            << name << " level " << lv << " rung " << r;
+      }
+    }
+    ++checked;
+  }
+  EXPECT_EQ(checked, 4);
+}
+
 }  // namespace
 }  // namespace rlc

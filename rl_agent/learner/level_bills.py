@@ -116,7 +116,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-import torch
 
 from learner import debt_bill as DB
 from learner import deep_prior as DP
@@ -126,12 +125,54 @@ from learner import read_model as RM
 from learner import level_bill2 as LB2
 from learner import level_bill3 as LB3
 from learner import turn_ledger as TL
-from learner import turn_model as TM
+from learner import l0_prior as L0P
 from learner import turn_weights as TW
 from learner.prices import l0_read_cost
-from learner.turn_trainer import Running, Transition, TurnTrainer, frozen_scaling, reward_scale
+from learner.turn_trainer import (Running, Transition, TurnTrainer, frozen_scaling, need_torch,
+                                  reward_scale)
 
 cm = L2.cm
+# Loaded by LevelBillsTrainer unless it has no network (turn_l0_target_rungs).
+torch = None
+TM = None
+# L0 on target rungs (turn_l0_target_rungs 1, l0_prior.py): the trainer's
+# keys, (default, kind, check, what the check says), each refused otherwise.
+L0_TS_KEYS = {
+    "l0_prior_half_life": (16.0, float, lambda v: v > 0, "> 0"),
+    "l0_prior_cap": (3.0, float, lambda v: v >= 0, ">= 0"),
+    "l0_hold_turns": (8, int, lambda v: v >= 1, ">= 1"),
+    "l0_refresh_turns": (16, int, lambda v: v >= 1, ">= 1"),
+    "l0_warmup_turns": (16, int, lambda v: v >= 0, ">= 0"),
+    "l0_ts_scale": (0.25, float, lambda v: v >= 0, ">= 0"),
+    "l0_ts_slope_prec": (1.0, float, lambda v: v > 0, "> 0"),
+    "l0_ts_obs_std": (1.0, float, lambda v: v > 0, "> 0"),
+    "l0_ts_eff_turns": (16.0, float, lambda v: v > 0, "> 0"),
+    "l0_ts_decay_turns": (48.0, float, lambda v: v > 0, "> 0"),
+    "l0_ts_require_signal": (1, int, lambda v: v in (0, 1), "0 or 1"),
+    "l0_res_stay_only": (1, int, lambda v: v in (0, 1), "0 or 1"),
+}
+
+
+def l0_ts_settings(settings: dict, on: bool) -> dict:
+    """The L0 learner's settings with their defaults, checked (ValueError);
+    any of them without turn_l0_target_rungs 1 is refused."""
+    if not on:
+        stray = sorted(k for k in L0_TS_KEYS if k in settings)
+        if stray:
+            raise ValueError(f"{stray} require turn_l0_target_rungs 1")
+        return {}
+    out = {}
+    for key, (default, kind, ok, what) in L0_TS_KEYS.items():
+        v = settings.get(key, default)
+        good = not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+        if good and kind is int:
+            good = float(v).is_integer()
+        if not good or not ok(kind(v)):
+            raise ValueError(f"{key} is a finite {'integer' if kind is int else 'number'} {what}, not {v!r}")
+        out[key] = kind(v)
+    return out
+
+
 PAY_FORMS = ("bill", "plain", "wide")      # level_bill3_pay: what a level's hold is paid
 SLOW_LOSSES = ("huber", "mse")             # slow_loss: deep-level TD loss (Stage 1)
 BOOT_P = 0.5                               # a head's chance to learn from a hold (turn_heads)
@@ -148,6 +189,22 @@ class Row:
     M: list         # merges from level k that finished, as paid (betas applied)
     R: list         # reads at level k
     H: list         # hidden scan steps at level k
+
+
+def l0_record(record: dict) -> tuple:
+    """(applied_k, rung_k, n0, applied_m) of a "turn" line for L0's learner:
+    the K sent at the line, its rung, L0's file count at the line, and the
+    multipliers sent (L1's sets the overlap an L0 merge rewrites)."""
+    def num(v):
+        ok = isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+        return float(v) if ok else None
+    x = record.get("x")
+    frac = num(x.get("l0_files_k")) if isinstance(x, dict) else None
+    base = num(record.get("base_k"))
+    m = record.get("applied_m")
+    return (num(record.get("applied_k")), num(record.get("rung_k")),
+            frac * base if frac is not None and base is not None else None,
+            [float(v) for v in m] if isinstance(m, list) else None)
 
 
 def window_row(pricer: "L2.HostLogPricer", lo: int, hi: int, block: dict) -> Row:
@@ -332,7 +389,12 @@ class LevelBillsTrainer(TurnTrainer):
             raise ValueError(f"slow_loss is one of {SLOW_LOSSES}, not {slow_loss!r}")
         self.slow_loss = slow_loss
         lr = float(settings["lr"])
-        self.opts = [torch.optim.Adam(net.parameters(), lr=lr) for net in self.model.nets]
+        if self.zero_mlp:
+            self.opts = []
+        else:
+            global torch, TM
+            torch, TM = need_torch()
+            self.opts = [torch.optim.Adam(net.parameters(), lr=lr) for net in self.model.nets]
         self.rows = {}                                     # turn -> Row
         self.extra = {}                                    # turn -> (level_reads, decided)
         self.open = [None] * self.acting                   # a slow level's open decision line
@@ -641,11 +703,53 @@ class LevelBillsTrainer(TurnTrainer):
             self.prior_delta_read = {j: [0.0] * len(m_rungs) for j in range(1, self.acting)}
             self.prior_money_pt = {j: [0.0] * len(m_rungs) for j in range(1, self.acting)}
             self.prior_score = {j: [0.0] * len(m_rungs) for j in range(1, self.acting)}
+        # L0 on target rungs (turn_l0_target_rungs 1): the cost curve, L0's
+        # own bill and the Bayesian correction (l0_prior.py), no network.
+        try:
+            self.l0s = l0_ts_settings(settings, self.l0_target_rungs)
+        except ValueError:
+            self.log.close()
+            raise
+        if self.l0_target_rungs:
+            if int(plugin_cfg.get("level_reads", 0)) != 1:
+                self.log.close()
+                raise ValueError("turn_l0_target_rungs 1 needs level_reads 1 (L0's read counts)")
+            try:
+                k_rungs = [float(v) for v in str(plugin_cfg.get("turn_k_rungs", "")).split(":")]
+            except ValueError:
+                k_rungs = []
+            if not k_rungs or any(not (k > 0) for k in k_rungs) or k_rungs != sorted(set(k_rungs)):
+                self.log.close()
+                raise ValueError(f"turn_l0_target_rungs 1 needs turn_k_rungs, ascending positive rungs, "
+                                 f"not {plugin_cfg.get('turn_k_rungs')!r}")
+            self.k_rungs = k_rungs
+            self.l0_prior = L0P.L0PriorV2(self.pricer.p, half_life=self.l0s["l0_prior_half_life"])
+            self.l0_learner = L0P.StructuredL0Bayes(
+                k_rungs, slope_prec=self.l0s["l0_ts_slope_prec"], obs_std=self.l0s["l0_ts_obs_std"],
+                ts_scale=self.l0s["l0_ts_scale"], eff_turns=self.l0s["l0_ts_eff_turns"],
+                decay_turns=self.l0s["l0_ts_decay_turns"], seed=int(settings["seed"]))
+            self.l0_spread = L0P.L0Spread(self.l0s["l0_hold_turns"])
+            self.l0_bill = None                  # L0P.L0OwedCleanBill, from the first priced turn
+            self.l0_upto = None                  # host-log record its sizes have taken up to
+            self.l0_rec = {}                     # turn -> (applied_k, rung_k, n0, applied_m)
+            self.l0_buf = []                     # the open hold: (k, bill, forecast) per turn
+            self.l0_holds = 0
+            self.l0_bias = [0.0] * len(k_rungs)
+            self.l0_prior_raw = [0.0] * len(k_rungs)
+            self.l0_prior_score = [0.0] * len(k_rungs)
+            self.l0_lspread = 1.0
 
     def learns(self, j: int) -> bool:
         """Level j learns from holds: a slow level, or (level_bill3 1) a level
         j >= 1 that decides every turn (one-turn holds)."""
         return self.periods[j] > 1 or (self.b3 is not None and self.periods[j] == 1)
+
+    def on_turn_start(self, record: dict) -> None:
+        if self.l0_target_rungs:
+            k = record.get("k_cfg")
+            if isinstance(k, bool) or not isinstance(k, (int, float)) or not k > 0:
+                raise SystemExit(f"turn_start lacks k_cfg (L0's native trigger): {k!r}")
+            self.l0_learner.set_k_nat(float(k))
 
     def on_turn_record(self, record: dict) -> None:
         reads, decided = record.get("level_reads"), record.get("decided")
@@ -666,6 +770,8 @@ class LevelBillsTrainer(TurnTrainer):
             sx = record.get("slow_x")
             self.slow_x[int(record["t"])] = ([[float(v) for v in row] for row in sx]
                                              if isinstance(sx, list) else None)
+        if self.l0_target_rungs:
+            self.l0_rec[int(record["t"])] = l0_record(record)
 
     # ------------------------------------------------------------- design 2
     def line_targets(self, line) -> list:
@@ -985,30 +1091,44 @@ class LevelBillsTrainer(TurnTrainer):
                 self.deep_prior_ready = True
 
     def push(self) -> None:
-        if not self.target_rungs:
+        if not self.target_rungs and not self.zero_mlp:
             super().push()
             return
         self.version += 1
-        deep_rungs = []
-        for j in range(1, self.acting):
-            bias, w = self.deep_learners[j].export_params(self.prior_score[j])
-            deep_rungs.append(TW.DeepRungModel(
-                mean=list(self.slow_mean[j]), scale=list(self.slow_scale[j]),
-                bias=bias, w=w,
-            ))
-        weights = TM.export(self.model, self.version, self.mean, self.scale,
-                            float(self.s["clip"]), spread=self.spread,
-                            deep_rungs=deep_rungs)
+        deep_rungs = None
+        if self.target_rungs:
+            deep_rungs = []
+            for j in range(1, self.acting):
+                bias, w = self.deep_learners[j].export_params(self.prior_score[j])
+                deep_rungs.append(TW.DeepRungModel(
+                    mean=list(self.slow_mean[j]), scale=list(self.slow_scale[j]),
+                    bias=bias, w=w,
+                ))
+        if self.zero_mlp:
+            # RLTW0004: no nets; L0's biases, then the deep models if any.
+            n_in = len(self.names)
+            weights = TW.TurnWeights(version=self.version, arch=1, acting=self.acting,
+                                     clip=float(self.s["clip"]), mean=[0.0] * n_in, scale=[1.0] * n_in,
+                                     nets=[], spread=self.spread, heads=1, deep_rungs=deep_rungs,
+                                     l0_bias=list(self.l0_bias))
+        else:
+            weights = TM.export(self.model, self.version, self.mean, self.scale,
+                                float(self.s["clip"]), spread=self.spread,
+                                deep_rungs=deep_rungs)
         TW.write_atomic(weights, self.args.weights)
         archive = getattr(self.args, "archive", None)
         if archive:
             Path(archive).mkdir(parents=True, exist_ok=True)
             TW.write_atomic(weights, str(Path(archive) / f"turn.v{self.version}.bin"))
         rec = {"type": "push", "version": self.version, "transitions": len(self.replay),
-               "jbar": self.jbar, "spread": self.spread, "p": self.p, "rltw": 3,
-               "lspread_turn": list(self.lspread[1:]),
-               "prior_score": {str(j): list(self.prior_score[j]) for j in self.b3_levels}}
-        if self.merge_tracker is not None and self.last_prior_ctx is not None:
+               "jbar": self.jbar, "spread": self.spread, "p": self.p, "rltw": 4 if self.zero_mlp else 3}
+        if self.target_rungs:
+            rec.update(lspread_turn=list(self.lspread[1:]),
+                       prior_score={str(j): list(self.prior_score[j]) for j in self.b3_levels})
+        if self.l0_target_rungs:
+            rec.update(l0_bias=list(self.l0_bias), l0_prior_score=list(self.l0_prior_score),
+                       l0_lspread_turn=self.l0_lspread)
+        if self.target_rungs and self.merge_tracker is not None and self.last_prior_ctx is not None:
             mt = self.merge_tracker
             if self.deep_prior_merge_mode == "v2":
                 Cn = self.last_prior_ctx["Cn"]
@@ -1137,6 +1257,85 @@ class LevelBillsTrainer(TurnTrainer):
         loss = (each * w).sum() / w.sum().clamp(min=1.0)
         return self.apply_step(j, loss, q, y)
 
+    # ------------------------------------------------------- L0 target rungs
+    def l0_turn(self, prev, line, price: dict, reads: dict) -> None:
+        """L0's curve and bill take the turn `line` closes; every
+        l0_hold_turns turns close a hold for the Bayesian correction."""
+        lo, hi = price["bounds"]
+        rp, rl = self.l0_rec.get(prev.t), self.l0_rec.get(line.t)
+        k_now = rp[0] if rp is not None and rp[0] else (rl[1] if rl is not None else None)
+        if not k_now or k_now <= 0:
+            raise SystemExit(f"turn {line.t} lacks applied_k and rung_k: L0's learner needs the K in force")
+        n0 = rl[2] if rl is not None and rl[2] is not None else 0.0
+        m_prev = rp[3] if rp is not None else None
+        m1 = m_prev[1] if m_prev is not None and len(m_prev) > 1 else 1.0
+        m1_c1 = float(line.C[1]) * m1 if line.C is not None and len(line.C) > 1 else 0.0
+        p = self.pricer.p
+        win = L0P.window_inputs(self.pricer, lo, hi)
+        r_lin, r_hst = L0P.l0_read_parts(p, reads)
+        self.l0_prior.update(k_now, n0, m1_c1, r_lin, r_hst, win["flush_bytes"], win["flush_files"],
+                             win["l0_jobs"], win["rho"])
+        if self.l0_bill is None:
+            if prev.B is None:
+                raise SystemExit(f"turn {prev.t} has no B: L0's bill starts from the tree")
+            self.l0_bill = L0P.L0OwedCleanBill(prev.B)
+            self.l0_upto = lo
+        flush, jobs = DB.finished(self.pricer.recs, self.pricer.job_idx, self.l0_upto, hi)
+        self.l0_upto = max(self.l0_upto, hi)
+        m0 = float(price.get("merges", {}).get(0, [0.0, 0.0])[0])
+        parts = self.l0_bill.turn(flush, jobs, r_lin, r_hst, m0, win["s0_done"], self.l0_prior, k_now)
+        pred = self.l0_prior.predict_turn_cost(k_now)[0]
+        self.l0_spread.add_turn(parts["bill"])
+        self.l0_buf.append((k_now, parts, pred))
+        self.l0_rec.pop(prev.t, None)
+        if len(self.l0_buf) < self.l0s["l0_hold_turns"]:
+            return
+        buf, self.l0_buf = self.l0_buf, []
+        n = len(buf)
+        ks = [k for k, _, _ in buf]
+        is_stay = len({int(round(k)) for k in ks}) == 1
+        k_held = ks[0] if is_stay else sum(ks) / n
+        b_bar = sum(q["bill"] for _, q, _ in buf) / n
+        pred_bar = sum(f for _, _, f in buf) / n
+        self.l0_spread.add_hold(b_bar, int(round(k_held)), is_stay)
+        used = (is_stay or not self.l0s["l0_res_stay_only"]) and math.isfinite(b_bar) and math.isfinite(pred_bar)
+        if used:
+            self.l0_learner.add_hold(k_held, b_bar, n, line.t, -pred_bar)
+        self.l0_holds += 1
+        self.emit({"type": "l0_hold", "t0": line.t - n + 1, "t1": line.t, "turns": n, "k_held": k_held,
+                   "is_stay": int(is_stay), "used": int(used), "bill_per_turn": b_bar,
+                   "pred_per_turn": pred_bar,
+                   **{key: sum(q[key] for _, q, _ in buf) / n
+                      for key in ("r0_lin", "r0_hst", "m0_total", "owed_delta")},
+                   "p_l0_per_s": self.l0_bill.p_l0_per_s, "n": len(self.l0_learner.holds)})
+
+    def update_l0(self, t: int) -> None:
+        """L0's refresh: the curve's score per K rung against K_nat, the
+        spread, then a fresh draw of the correction (or the zero-signal
+        guard's all-zero scores)."""
+        lr, pr = self.l0_learner, self.l0_prior
+        if lr.k_nat is None:
+            raise SystemExit("L0's learner has no k_nat: the turn_start line is missing")
+        c_nat = pr.predict_turn_cost(lr.k_nat)[0]
+        prior_pt = [-(pr.predict_turn_cost(k)[0] - c_nat) for k in self.k_rungs]
+        self.l0_lspread = self.l0_spread.turn_spread()
+        self.l0_prior_raw = [v / self.l0_lspread for v in prior_pt]
+        self.l0_prior_score = L0P.cap_scores(self.l0_prior_raw, self.l0s["l0_prior_cap"])
+        guarded = (self.l0s["l0_ts_require_signal"] == 1 and not pr.has_flush
+                   and pr.r0_lin + pr.r0_hst <= 1e-18)
+        if guarded:
+            lr.hold_native()
+        else:
+            lr.sync(self.l0_lspread, t, redraw=True)
+        self.l0_bias = lr.export_bias(self.l0_prior_score)
+        self.emit({"type": "l0_ts", "t": t, "drew": int(not guarded), "guarded": int(guarded),
+                   "holds": len(lr.holds), "lspread_turn": self.l0_lspread, "k_nat": lr.k_nat,
+                   "prior_raw": self.l0_prior_raw, "prior_score": self.l0_prior_score,
+                   "bias": self.l0_bias, "c_0": float(lr.mu[0]), "mu_w": [float(v) for v in lr.mu[1:]],
+                   "post_std_w": [math.sqrt(max(0.0, float(lr.cov[i, i]))) for i in (1, 2)],
+                   "w_draw": [float(v) for v in lr.w_draw], "o_ratio": pr.o_ratio, "sat0": pr.sat0,
+                   "rx": pr.rx, "nq": pr.nq, "f_bytes": pr.f_bytes})
+
     def close_holds(self, line, decided: list) -> None:
         """At a slow level's decision line: its open hold is priced and
         stored, and the line opens the next one."""
@@ -1239,6 +1438,8 @@ class LevelBillsTrainer(TurnTrainer):
                     if j < len(sx) and len(sx[j]) == TW.N_SLOW:
                         self.slow_stats[j].add(sx[j])
         self.close_holds(line, decided)
+        if self.l0_target_rungs:
+            self.l0_turn(prev, line, price, reads)
         if not self.target_rungs:
             for j in range(1, self.acting):
                 eligible = self.slow_eligible(j) if len(self.holds[j]) >= self.slow_min else []
@@ -1264,7 +1465,7 @@ class LevelBillsTrainer(TurnTrainer):
         tr = Transition(t=line.t, x0=prev.x, m0=prev.masks, a=prev.actions, x1=line.x,
                         m1=line.masks, d0=prev.owed, d1=line.owed, J=J,
                         changes=prev.set + line.mid_applies)
-        td = self.l0_td(tr)
+        td = 0.0 if self.zero_mlp else self.l0_td(tr)
         record = {"type": "turn", "t": line.t, "op0": line.op0, "op1": line.op1,
                   "ops": price["ops"], "secs": price["secs"], "J": price["J"],
                   "J_reward": tr.J, "C_W": price["C_W"], "C_R": price["C_R"],
@@ -1290,7 +1491,9 @@ class LevelBillsTrainer(TurnTrainer):
         deep_cadence = (self.target_rungs and self.deep_refresh_turns > 0
                         and line.t > 0 and (line.t % self.deep_refresh_turns == 0))
         push_due = len(self.replay) % int(self.s["push_every_turns"]) == 0
-        if push_due or ts_due or deep_cadence:
+        l0_due = (self.l0_target_rungs and line.t >= self.l0s["l0_warmup_turns"]
+                  and line.t % self.l0s["l0_refresh_turns"] == 0)
+        if push_due or ts_due or deep_cadence or l0_due:
             if self.target_rungs and self.deep_refresh_turns > 0:
                 deep_warmup = (not self.deep_prior_ready) and self.last_prior_ctx is not None
                 deep_due = ts_due or deep_cadence or deep_warmup
@@ -1301,8 +1504,10 @@ class LevelBillsTrainer(TurnTrainer):
             self.freeze(update_deep=deep_due)
             if deep_due:
                 self.update_deep_target_rungs(line.t, redraw=ts_due)
+            if l0_due:
+                self.update_l0(line.t)
             self.push()
-        if len(self.replay) >= int(self.s["min_replay"]):
+        if not self.zero_mlp and len(self.replay) >= int(self.s["min_replay"]):
             eligible = self.eligible(final=False)
             if eligible:
                 for _ in range(int(self.s["steps_per_turn"])):
@@ -1393,5 +1598,8 @@ class LevelBillsTrainer(TurnTrainer):
                 record["deep_ts_require_signal"] = 1
             if self.deep_ts_joint:
                 record["deep_ts_joint"] = 1
+        if self.l0_target_rungs:
+            record.update(l0_target_rungs=1, zero_mlp=int(self.zero_mlp), l0_draws=self.l0_learner.draws,
+                          l0_holds=self.l0_holds, l0_holds_used=len(self.l0_learner.holds), **self.l0s)
         self.emit(record)
         return super().finish(why)

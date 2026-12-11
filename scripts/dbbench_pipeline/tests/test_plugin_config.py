@@ -714,6 +714,49 @@ class ComposeTest(unittest.TestCase):
                     compose("turn_vdn", learner=learner,
                             **{**common, "decay": dec})
 
+    def test_the_l0_target_rung_keys(self):
+        """turn_l0_target_rungs and turn_l0_switch_margin: absent by default;
+        L0 alone (acting 1) or with the deep levels on target rungs; refused
+        with a deep net, heads, decay, the prior or L0's old bill."""
+        l0_only = dict(pc.learner_values(SHIPPED_TURN), turn_acting=1, turn_periods="1",
+                       turn_slow_explore_decisions=1)
+        unified = dict(pc.learner_values(SHIPPED_TURN), turn_acting=4, turn_periods="1:4:8:8",
+                       turn_slow_explore_decisions=4, turn_target_rungs=1, turn_deep_switch_margin=0.2)
+        common = dict(contract=with_qbar(61234.5), prices=PRICES6,
+                      diagnostic=True, weights_path="/w.bin", seed=1, decay=0)
+        plain, _ = compose("turn_vdn", learner=l0_only, **common)
+        for key in ("turn_l0_target_rungs", "turn_l0_switch_margin"):
+            self.assertNotIn(key, plain)
+        off, _ = compose("turn_vdn", learner={**l0_only, "turn_l0_target_rungs": 0}, **common)
+        self.assertEqual(off["turn_l0_target_rungs"], 0)
+        self.assertNotIn("turn_l0_switch_margin", off)
+        for learner in (l0_only, unified):
+            on, _ = compose("turn_vdn", learner={**learner, "turn_l0_target_rungs": 1,
+                                                 "turn_l0_switch_margin": 0.2}, **common)
+            self.assertEqual(on["turn_l0_target_rungs"], 1)
+            self.assertEqual(on["turn_l0_switch_margin"], 0.2)
+        bare, _ = compose("turn_vdn", learner={**l0_only, "turn_l0_target_rungs": 1}, **common)
+        self.assertNotIn("turn_l0_switch_margin", bare)
+        four = dict(pc.learner_values(SHIPPED_TURN), turn_acting=4, turn_periods="1:4:8:8",
+                    turn_slow_explore_decisions=4)
+        bad_cases = [
+            ({**l0_only, "turn_l0_target_rungs": 2}, {}, "0 or 1"),
+            ({**l0_only, "turn_l0_target_rungs": True}, {}, "0 or 1"),
+            ({**l0_only, "turn_l0_switch_margin": 0.2}, {}, "turn_l0_target_rungs 1"),
+            ({**l0_only, "turn_l0_target_rungs": 0, "turn_l0_switch_margin": 0.2}, {}, "turn_l0_target_rungs 1"),
+            ({**l0_only, "turn_l0_target_rungs": 1, "turn_l0_switch_margin": -0.1}, {}, ">= 0"),
+            ({**four, "turn_l0_target_rungs": 1}, {}, "its weights hold no network"),
+            ({**l0_only, "turn_l0_target_rungs": 1}, {"decay": 1}, "decay 0"),
+            ({**l0_only, "turn_l0_target_rungs": 1}, {"prior": 1}, "prior 0"),
+            ({**l0_only, "turn_l0_target_rungs": 1}, {"l0_bill": 1}, "l0_bill 0"),
+            ({k: v for k, v in l0_only.items() if k not in ("turn_periods", "turn_slow_explore_decisions")}
+             | {"turn_l0_target_rungs": 1}, {}, "turn_periods"),
+        ]
+        for learner, extra, msg in bad_cases:
+            with self.subTest(msg=msg):
+                with self.assertRaisesRegex(ValueError, msg):
+                    compose("turn_vdn", learner=learner, **{**common, **extra})
+
 
 if __name__ == "__main__":
     unittest.main()

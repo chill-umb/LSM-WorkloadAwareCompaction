@@ -744,6 +744,129 @@ class CheckTurnRunTest(unittest.TestCase):
             self.assertIn("mismatches turn_target_rungs",
                           " ".join(rep_fmt["checks"]["arch6"]["problems"]))
 
+    def test_l0_target_rungs_rltw0004_checks(self):
+        """turn_l0_target_rungs 1: RLTW0004 files (no nets) for L0 alone and
+        for L0 with the deep levels; L0's rung scores are the file's biases,
+        its pick and direction are recomputed, and a random L0 try, a
+        one-turn override or a masked pick fails."""
+        k_margin, d_margin, n_k = 0.2, 0.1, 5
+
+        def run_v4(acting, tamper=None, cfg_extra=None):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                n_in = len(TW.feature_names(acting))
+                (root / "weights").mkdir(parents=True)
+                deep = None
+                if acting > 1:
+                    deep = [TW.DeepRungModel([0.5] * 5, [1.0] * 5, [0.0, 0.1, 0.0, 0.05, 0.5],
+                                             [[0.1 * (r + f) for f in range(5)] for r in range(5)])
+                            for _ in range(acting - 1)]
+                biases = {1: [-1.0, -0.5, 0.3, 0.1, 0.0], 2: [0.9, -0.2, -0.3, 0.0, 0.0]}
+                ws = {v: TW.TurnWeights(v, 1, acting, 5.0, [0.0] * n_in, [1.0] * n_in, [], 1.5, 1,
+                                        deep, biases[v]) for v in (1, 2)}
+                for v, w in ws.items():
+                    (root / "weights" / f"turn.v{v}.bin").write_bytes(TW.encode(w))
+                cfg = {"mode": "turn", "turn_arch": "vdn", "turn_acting": acting,
+                       "turn_l0_target_rungs": 1, "turn_l0_switch_margin": k_margin,
+                       "turn_k_rungs": "2:3:4:6:8"}
+                if acting > 1:
+                    cfg.update(turn_target_rungs=1, turn_deep_switch_margin=d_margin,
+                               turn_m_rungs="0.5:0.71:1:1.41:2")
+                cfg.update(cfg_extra or {})
+                (root / "plugin_config.json").write_text(json.dumps(cfg))
+                names = TW.feature_names(acting)
+                lines = [{"type": "start", "mode": "turn"},
+                         {"type": "turn_weights", "version": 1, "arch": "vdn"},
+                         {"type": "turn_weights", "version": 2, "arch": "vdn"}]
+                for t in range(4):
+                    v = 1 if t < 2 else 2
+                    w = ws[v]
+                    sx = [[0.0] * 5] + [[0.4, 0.1, 0.9, 0.8, 0.7]] * (acting - 1)
+                    rs = TW.rung_forward(w, sx if acting > 1 else [])
+                    rm = [[1, 1, 1, 1, 1]] + [[1, 1, 1, 1, 1]] * (acting - 1)
+                    rn = [4] + [2] * (acting - 1)
+                    margins = [k_margin] + [d_margin] * (acting - 1)
+                    gr = [TW.pick_target_rung(rs[i], [bool(m) for m in rm[i]], rn[i], margins[i])
+                          for i in range(acting)]
+                    dirs = ["expand" if g > n else "compact" if g < n else "hold" for g, n in zip(gr, rn)]
+                    line = {"type": "turn", "t": t, "final": 0, "weights": v,
+                            "x": dict(zip(names, [0.1] * n_in)),
+                            "masks": [[1, 1, 0, 1]] * acting, "scores": [[0.0] * 4] * acting,
+                            "greedy": dirs, "rung_masks": rm, "rung_scores": rs, "rung_now": rn,
+                            "greedy_rung": gr, "target_rung": list(gr), "explored": -1,
+                            "explored_slow": [0] * acting, "overridden": [0] * acting}
+                    if acting > 1:
+                        line["slow_x"] = sx
+                    if tamper:
+                        tamper(line)
+                    lines.append(line)
+                (root / "decisions.jsonl").write_text("\n".join(json.dumps(r) for r in lines) + "\n")
+                (root / "turn_trainer.jsonl").write_text("")
+                (root / "turn_trainer_summary.json").write_text(json.dumps({"weights_version": 2,
+                                                                            "transitions": 4}))
+                return check37.check(root, {"price_per_core_second": 1e-6, "c_w": 1e-12}, None, 2)
+
+        for acting in (1, 3):
+            with self.subTest(acting=acting):
+                ok = run_v4(acting)
+                self.assertEqual(ok["verdict"], "passed", ok)
+                self.assertEqual(ok["checks"]["arch6"]["judged"], 4)
+                self.assertTrue(ok["checks"]["l0_target_rungs"]["passed"])
+
+                def bad_score(line):
+                    if line["t"] == 2:
+                        line["rung_scores"][0][1] += 0.5
+                self.assertIn("arch6", run_v4(acting, bad_score)["failed_checks"])
+
+                def bad_pick(line):
+                    if line["t"] == 0:
+                        line["greedy_rung"][0] = 0
+                        line["target_rung"][0] = 0
+                        line["greedy"][0] = "compact"
+                self.assertIn("arch6", run_v4(acting, bad_pick)["failed_checks"])
+
+                def bad_direction(line):
+                    if line["t"] == 1:
+                        line["greedy"][0] = "expand"
+                self.assertIn("arch6", run_v4(acting, bad_direction)["failed_checks"])
+
+                def l0_try(line):
+                    if line["t"] == 1:
+                        line["explored"] = 0
+                self.assertIn("l0_target_rungs", run_v4(acting, l0_try)["failed_checks"])
+
+                def l0_own_try(line):
+                    if line["t"] == 1:
+                        line["explored_l0"] = 1
+                self.assertIn("l0_target_rungs", run_v4(acting, l0_own_try)["failed_checks"])
+
+                def l0_override(line):
+                    if line["t"] == 3:
+                        line["overridden"][0] = 1
+                self.assertIn("l0_target_rungs", run_v4(acting, l0_override)["failed_checks"])
+
+                def masked_pick(line):
+                    if line["t"] == 2:
+                        line["rung_masks"][0][line["target_rung"][0]] = 0
+                self.assertIn("l0_target_rungs", run_v4(acting, masked_pick)["failed_checks"])
+
+                def short_mask(line):
+                    if line["t"] == 2:
+                        line["rung_masks"][0] = line["rung_masks"][0][:3]
+                self.assertIn("l0_target_rungs", run_v4(acting, short_mask)["failed_checks"])
+
+                def nan_score(line):
+                    if line["t"] == 1:
+                        line["rung_scores"][0][2] = float("nan")
+                failed = run_v4(acting, nan_score)["failed_checks"]
+                self.assertIn("arch1", failed)
+                self.assertIn("l0_target_rungs", failed)
+        # A format mismatch: RLTW0004 files under a config without the switch.
+        fmt = run_v4(1, cfg_extra={"turn_l0_target_rungs": 0})
+        self.assertIn("arch6", fmt["failed_checks"])
+        self.assertIn("turn_l0_target_rungs", " ".join(fmt["checks"]["arch6"]["problems"]))
+        self.assertNotIn("l0_target_rungs", fmt["checks"])
+
 
 if __name__ == "__main__":
     unittest.main()

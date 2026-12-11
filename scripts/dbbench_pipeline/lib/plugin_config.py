@@ -116,6 +116,12 @@ TURN_HEAD_KEYS = ("turn_heads", "turn_head_turns", "turn_head_agree")
 # settings' "plugin" part when present. Needs turn_vdn, turn_acting >= 2,
 # turn_periods, decay 0, turn_heads 1.
 TURN_TARGET_RUNG_KEYS = ("turn_target_rungs", "turn_deep_switch_margin")
+# Direct target-rung action space for L0 (controller/config.h
+# turn_l0_target_rungs, turn_l0_switch_margin): optional, copied from the turn
+# settings' "plugin" part when present. Needs turn_vdn, turn_periods, decay 0,
+# turn_heads 1, prior 0, l0_bill 0, and turn_acting 1 with turn_target_rungs 0
+# or turn_acting >= 2 with turn_target_rungs 1 (its weights hold no network).
+TURN_L0_TARGET_RUNG_KEYS = ("turn_l0_target_rungs", "turn_l0_switch_margin")
 
 
 def head_keys(learner: dict, config: dict, clock: list) -> None:
@@ -177,6 +183,47 @@ def target_rung_keys(learner: dict, config: dict, clock: list, decay: int | None
         if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(margin) or margin < 0:
             raise ValueError(f"turn_deep_switch_margin must be a finite number >= 0, got {margin!r}")
         config["turn_deep_switch_margin"] = float(margin)
+
+
+def l0_target_rung_keys(learner: dict, config: dict, clock: list, decay: int | None,
+                        prior: int | None, l0_bill: int | None) -> None:
+    """The L0 target-rung keys of the turn settings' "plugin" part into
+    `config`, checked (ValueError)."""
+    on, margin = (learner.get(k) for k in TURN_L0_TARGET_RUNG_KEYS)
+    if on is None:
+        if margin is not None:
+            raise ValueError("turn_l0_switch_margin needs turn_l0_target_rungs 1")
+        return
+    if isinstance(on, bool) or on not in (0, 1):
+        raise ValueError(f"the turn settings' turn_l0_target_rungs must be 0 or 1, got {on!r}")
+    config["turn_l0_target_rungs"] = int(on)
+    if on == 0:
+        if margin is not None:
+            raise ValueError("turn_l0_switch_margin needs turn_l0_target_rungs 1")
+        return
+    if config["turn_arch"] != "vdn":
+        raise ValueError("turn_l0_target_rungs 1 needs the turn_vdn arm")
+    if not clock:
+        raise ValueError("turn_l0_target_rungs 1 needs the level clock (turn_periods)")
+    if decay != 0:
+        raise ValueError("turn_l0_target_rungs 1 needs decay 0")
+    if config.get("turn_heads", 1) != 1:
+        raise ValueError("turn_l0_target_rungs 1 needs turn_heads 1")
+    if prior not in (None, 0):
+        raise ValueError("turn_l0_target_rungs 1 needs prior 0")
+    if l0_bill not in (None, 0):
+        raise ValueError("turn_l0_target_rungs 1 needs l0_bill 0")
+    acting = config.get("turn_acting")
+    deep = config.get("turn_target_rungs", 0) == 1
+    if acting is not None and not ((int(acting) == 1 and not deep) or (int(acting) >= 2 and deep)):
+        raise ValueError("turn_l0_target_rungs 1 needs turn_acting 1 with turn_target_rungs 0, "
+                         "or turn_acting >= 2 with turn_target_rungs 1: its weights hold no network")
+    if margin is not None:
+        if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(margin) or margin < 0:
+            raise ValueError(f"turn_l0_switch_margin must be a finite number >= 0, got {margin!r}")
+        config["turn_l0_switch_margin"] = float(margin)
+
+
 # The device prices controller/config.cc reads, c_open among them since
 # PREREGISTRATION D-21 (resolving D-20 §2g): measured by stage 18, never a
 # default; only the preflight's smoke runs fill a missing one.
@@ -424,6 +471,7 @@ def compose(arm: str, objective_mode: str, family: str, *, bounds: dict,
         config["turn_decay"] = decay
         config["turn_prior"] = prior
         config["turn_l0_bill"] = l0_bill
+        l0_target_rung_keys(learner or {}, config, clock, decay, prior, l0_bill)
         config["turn_compact_floor"] = compact_floor
         # The L0 bill is L0's alone: deeper levels' bills are not built.
         if l0_bill == 1 and config.get("turn_acting") is not None \

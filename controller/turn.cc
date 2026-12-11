@@ -19,6 +19,12 @@ constexpr double kForkMin = 0.5;
 constexpr double kForkMax = 2.0;
 constexpr char kTurnMagic[9] = "RLTW0002";
 constexpr char kTurnMagicV3[9] = "RLTW0003";
+constexpr char kTurnMagicV4[9] = "RLTW0004";
+
+// The file's magic for the config's modes.
+const char* TurnMagic(bool target_rungs, bool l0_target_rungs) {
+  return l0_target_rungs ? kTurnMagicV4 : target_rungs ? kTurnMagicV3 : kTurnMagic;
+}
 
 double Get(const std::vector<double>& v, int i) {
   return i >= 0 && i < static_cast<int>(v.size()) ? v[i] : 0.0;
@@ -680,8 +686,14 @@ std::string SerializeTurnNet(const TurnNet& net) {
       for (double b : l.b) Put<double>(&payload, b);
     }
   }
-  if (net.target_rungs) {
+  if (net.l0_target_rungs) {
+    Put<uint32_t>(&payload, net.n_k_rungs);
+    for (double v : net.l0_bias) Put<double>(&payload, v);
+    Put<uint32_t>(&payload, net.target_rungs ? net.n_rungs : 0u);
+  } else if (net.target_rungs) {
     Put<uint32_t>(&payload, net.n_rungs);
+  }
+  if (net.target_rungs) {
     Put<uint32_t>(&payload, static_cast<uint32_t>(kNumSlowFeatures));
     Put<uint64_t>(&payload, SlowFeaturesHash());
     for (const TurnNet::DeepRungModel& dm : net.deep) {
@@ -691,7 +703,7 @@ std::string SerializeTurnNet(const TurnNet& net) {
       for (double v : dm.w) Put<double>(&payload, v);
     }
   }
-  const char* magic = net.target_rungs ? kTurnMagicV3 : kTurnMagic;
+  const char* magic = TurnMagic(net.target_rungs, net.l0_target_rungs);
   std::string file(magic, 8);
   Put<uint64_t>(&file, net.version);
   Put<uint64_t>(&file, payload.size());
@@ -701,14 +713,15 @@ std::string SerializeTurnNet(const TurnNet& net) {
 }
 
 TurnLoad PeekTurnVersion(const std::string& path, uint64_t* version,
-                         std::string* error, bool target_rungs) {
+                         std::string* error, bool target_rungs,
+                         bool l0_target_rungs) {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     *error = "cannot open " + path;
     return TurnLoad::kMissing;
   }
   char head[16];
-  const char* magic = target_rungs ? kTurnMagicV3 : kTurnMagic;
+  const char* magic = TurnMagic(target_rungs, l0_target_rungs);
   if (!in.read(head, sizeof(head)) || std::memcmp(head, magic, 8) != 0) {
     *error = "turn weights: bad header in " + path;
     return TurnLoad::kInvalid;
@@ -723,7 +736,8 @@ TurnLoad PeekTurnVersion(const std::string& path, uint64_t* version,
 
 TurnLoad LoadTurnNet(const std::string& path, int arch, int acting,
                      TurnNet* out, std::string* error, int heads,
-                     bool target_rungs, int n_rungs) {
+                     bool target_rungs, int n_rungs, bool l0_target_rungs,
+                     int n_k_rungs) {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
     *error = "cannot open " + path;
@@ -735,7 +749,7 @@ TurnLoad LoadTurnNet(const std::string& path, int arch, int acting,
     *error = "turn weights " + path + ": " + why;
     return TurnLoad::kInvalid;
   };
-  const char* magic = target_rungs ? kTurnMagicV3 : kTurnMagic;
+  const char* magic = TurnMagic(target_rungs, l0_target_rungs);
   if (file.size() < 32 || std::memcmp(file.data(), magic, 8) != 0) {
     return bad("bad header");
   }
@@ -770,7 +784,17 @@ TurnLoad LoadTurnNet(const std::string& path, int arch, int acting,
     if (!(s > 0)) return bad("scale must be > 0");
   }
   if (!r.Read(&n_nets)) return bad("truncated");
-  if (target_rungs) {
+  if (l0_target_rungs) {
+    if (arch != 1 || heads != 1 || n_k_rungs < 1 ||
+        (target_rungs ? acting < 2 || n_rungs < 1 : acting != 1)) {
+      return bad("l0_target_rungs needs vdn, heads 1, k rungs >= 1, and "
+                 "acting 1 alone or acting >= 2 with target_rungs");
+    }
+    net.heads = 1;
+    net.l0_target_rungs = true;
+    net.target_rungs = target_rungs;
+    if (n_nets != 0u) return bad("l0_target_rungs expects no nets");
+  } else if (target_rungs) {
     if (arch != 1 || acting < 2 || heads != 1 || n_rungs < 1) {
       return bad("target_rungs needs vdn, acting >= 2, heads 1, and rungs >= 1");
     }
@@ -816,10 +840,29 @@ TurnLoad LoadTurnNet(const std::string& path, int arch, int acting,
     if (prev != want_out) return bad("output count");
     net.nets.push_back(std::move(n));
   }
+  uint32_t file_rungs = 0;
+  if (l0_target_rungs) {
+    uint32_t file_k = 0;
+    if (!r.Read(&file_k)) return bad("truncated L0 rung header");
+    if (file_k != static_cast<uint32_t>(n_k_rungs)) {
+      return bad("k rung count differs from the config's");
+    }
+    if (!r.Doubles(file_k, &net.l0_bias)) return bad("L0 rung values");
+    for (double v : net.l0_bias) {
+      if (!std::isfinite(v)) return bad("L0 rung values must be finite");
+    }
+    net.n_k_rungs = file_k;
+    if (!r.Read(&file_rungs)) return bad("truncated deep rung header");
+    if (!target_rungs && file_rungs != 0u) {
+      return bad("L0-only file has deep rungs");
+    }
+  } else if (target_rungs && !r.Read(&file_rungs)) {
+    return bad("truncated deep rung header");
+  }
   if (target_rungs) {
-    uint32_t file_rungs = 0, file_slow = 0;
+    uint32_t file_slow = 0;
     uint64_t slow_hash = 0;
-    if (!r.Read(&file_rungs) || !r.Read(&file_slow) || !r.Read(&slow_hash)) {
+    if (!r.Read(&file_slow) || !r.Read(&slow_hash)) {
       return bad("truncated deep rung header");
     }
     if (file_rungs != static_cast<uint32_t>(n_rungs)) {
@@ -968,10 +1011,15 @@ bool RedrawHead(const TurnConfig& cfg, uint64_t turn, int current) {
 
 std::vector<TurnMask> HeadedMasks(const TurnConfig& cfg,
                                   std::vector<TurnMask> masks) {
-  if (cfg.heads <= 1 && !cfg.target_rungs) return masks;
-  for (size_t i = 1; i < masks.size(); ++i) {
+  if (cfg.heads <= 1 && !cfg.target_rungs && !cfg.l0_target_rungs) return masks;
+  const size_t from = cfg.heads > 1 || cfg.target_rungs ? 1 : masks.size();
+  for (size_t i = from; i < masks.size(); ++i) {
     masks[i] = TurnMask{};
     masks[i][static_cast<int>(Action::kHold)] = true;
+  }
+  if (cfg.l0_target_rungs && !masks.empty()) {
+    masks[0] = TurnMask{};
+    masks[0][static_cast<int>(Action::kHold)] = true;
   }
   return masks;
 }
@@ -1226,6 +1274,36 @@ std::vector<std::vector<bool>> RungMasks(
     const TurnSettings& base, const std::vector<bool>& decided) {
   const int nr = static_cast<int>(m_ladder.rungs.size());
   std::vector<std::vector<bool>> out(static_cast<size_t>(std::max(0, cfg.acting)));
+  if (cfg.l0_target_rungs && cfg.acting >= 1) {
+    // L0 (turn_l0_target_rungs): its current rung always; a jump up unless it
+    // goes above native near slowdown, a drop unless DropBlocked; neither
+    // above the live cap, where two rungs would send the same K.
+    const int nr0 = static_cast<int>(k_ladder.rungs.size());
+    std::vector<bool> mask(static_cast<size_t>(nr0), false);
+    if (t.num_levels > 0 && !anchors.empty()) {
+      const int r_now = RungIndex(k_ladder, anchors[0].a);
+      if (r_now >= 0 && r_now < nr0) mask[static_cast<size_t>(r_now)] = true;
+      const bool is_deciding = !decided.empty() ? decided[0] : true;
+      if (Acting(t, cfg.acting, 0) && is_deciding) {
+        const bool near_slow = t.n0_all >= t.K_slow - cfg.safety_l0_flushes;
+        const int live_cap = LiveCap(t);
+        for (int r = 0; r < nr0; ++r) {
+          if (r == r_now) continue;
+          const double k_r = k_ladder.rungs[static_cast<size_t>(r)];
+          if (r > r_now) {
+            const bool above_native = k_r > k_ladder.native_value;
+            mask[static_cast<size_t>(r)] = !(near_slow && above_native) && k_r <= live_cap;
+          } else {
+            const bool blocked =
+                DropBlocked(t, cfg, k_ladder, m_ladder, anchors, 0,
+                            k_ladder.logs[static_cast<size_t>(r)], /*decay=*/false);
+            mask[static_cast<size_t>(r)] = !blocked && k_r <= live_cap;
+          }
+        }
+      }
+    }
+    out[0] = std::move(mask);
+  }
   const bool deep_safety = t.pending > cfg.safety_pending_bytes;
   for (int i = 1; i < cfg.acting; ++i) {
     std::vector<bool> mask(static_cast<size_t>(nr), false);
@@ -1266,8 +1344,15 @@ std::vector<std::vector<bool>> RungMasks(
 std::vector<std::vector<double>> TurnRungScores(
     const TurnNet* net,
     const std::vector<std::array<double, kNumSlowFeatures>>& slow_x,
-    int acting, int n_rungs) {
+    int acting, int n_rungs, int n_k_rungs) {
   std::vector<std::vector<double>> out(static_cast<size_t>(std::max(0, acting)));
+  if (n_k_rungs > 0 && acting >= 1) {
+    out[0].assign(static_cast<size_t>(n_k_rungs), 0.0);
+    if (net != nullptr && net->l0_target_rungs &&
+        net->l0_bias.size() == static_cast<size_t>(n_k_rungs)) {
+      out[0] = net->l0_bias;
+    }
+  }
   for (int i = 1; i < acting; ++i) {
     out[static_cast<size_t>(i)].assign(static_cast<size_t>(std::max(0, n_rungs)), 0.0);
   }
@@ -1330,9 +1415,31 @@ TurnSettings EncodeTargetRungs(const TurnTree& t, const TurnConfig& cfg,
   std::vector<AnchorState>& an = *anchors;
   const int nr = static_cast<int>(m_ladder.rungs.size());
 
-  // 1. Anchor moves: L0 matches Encode exactly; deep levels target rungs directly.
+  // 1. Anchor moves: L0 matches Encode exactly (or, with turn_l0_target_rungs,
+  // targets its rung directly); deep levels target rungs directly.
   for (int i = 0; i < n; ++i) {
     if (!Acting(t, cfg.acting, i)) continue;
+    if (i == 0 && cfg.l0_target_rungs) {
+      const int nk = static_cast<int>(k_ladder.rungs.size());
+      const int idx0 = RungIndex(k_ladder, an[0].a);
+      const int want = !target_rungs.empty() && target_rungs[0] >= 0 &&
+                               target_rungs[0] < nk
+                           ? target_rungs[0]
+                           : idx0;
+      if (want > idx0) {
+        an[0].a = k_ladder.logs[static_cast<size_t>(want)];
+      } else if (want < idx0) {
+        const double down = k_ladder.logs[static_cast<size_t>(want)];
+        if (DropBlocked(t, cfg, k_ladder, m_ladder, an, 0, down, /*decay=*/false)) {
+          (*notes)[0].guard_blocked = true;
+        } else {
+          an[0].a = down;
+        }
+      }
+      (*notes)[0].renewed = false;
+      (*notes)[0].moved = RungIndex(k_ladder, an[0].a) != idx0;
+      continue;
+    }
     if (i == 0) {
       const int idx0 = RungIndex(k_ladder, an[0].a);
       bool renew = false;
@@ -1383,8 +1490,9 @@ TurnSettings EncodeTargetRungs(const TurnTree& t, const TurnConfig& cfg,
   }
   RepairOrder(t, &s.m);
 
-  // 3. One-turn overrides: L0 only (identical to Encode). Deep levels never override.
-  if (n > 0 && Acting(t, cfg.acting, 0)) {
+  // 3. One-turn overrides: L0 only (identical to Encode), and none with
+  // turn_l0_target_rungs. Deep levels never override.
+  if (n > 0 && Acting(t, cfg.acting, 0) && !cfg.l0_target_rungs) {
     if (l0_action == Action::kCompact) {
       if (!cfg.compact_step) {
         s.K = std::max(1, t.n0);

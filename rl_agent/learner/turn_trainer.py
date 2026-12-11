@@ -85,6 +85,7 @@ import bisect
 import copy
 import json
 import math
+import os
 import random
 import signal
 import sys
@@ -96,17 +97,29 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "learner"
 
-import torch  # noqa: E402
-
 from learner import debt_bill as DB  # noqa: E402
 from learner import learned2 as L2  # noqa: E402
-from learner import turn_model as TM  # noqa: E402
 from learner import turn_weights as TW  # noqa: E402
 from learner import written_bill as WB  # noqa: E402
 from learner.logs import LogTail  # noqa: E402
 from learner.prices import from_plugin_config, l0_read_cost  # noqa: E402
 
 cm = L2.cm
+
+# PyTorch and the nets (turn_model) load only for a trainer with a network:
+# turn_l0_target_rungs 1 has none (l0_prior.py) and never imports them.
+torch = None
+TM = None
+
+
+def need_torch() -> tuple:
+    """(torch, turn_model), imported on first use."""
+    global torch, TM
+    if torch is None:
+        import torch as _torch
+        from learner import turn_model as _tm
+        torch, TM = _torch, _tm
+    return torch, TM
 
 SETTINGS_KEYS = ("gamma", "n_step", "batch", "steps_per_turn", "min_replay",
                  "lr", "grad_clip", "huber", "tau", "push_every_turns", "clip",
@@ -285,23 +298,37 @@ class TurnTrainer:
         self.target_rungs = int(plugin_cfg.get("turn_target_rungs", 0)) == 1
         if self.target_rungs and plugin_cfg.get("turn_periods") is None:
             raise ValueError("turn_target_rungs 1 needs turn_periods (the level clock)")
+        # L0 on target rungs (turn_l0_target_rungs): its weights hold no net,
+        # and the deep levels are either absent or on target rungs too, so
+        # the trainer has no network at all (zero_mlp) and loads no PyTorch.
+        self.l0_target_rungs = int(plugin_cfg.get("turn_l0_target_rungs", 0)) == 1
+        if self.l0_target_rungs and plugin_cfg.get("turn_periods") is None:
+            raise ValueError("turn_l0_target_rungs 1 needs turn_periods (the level clock)")
+        self.zero_mlp = self.l0_target_rungs and (self.acting == 1 or self.target_rungs)
+        if self.l0_target_rungs and not self.zero_mlp:
+            raise ValueError("turn_l0_target_rungs 1 needs turn_acting 1, or turn_target_rungs 1")
         self.pricer = L2.HostLogPricer(from_plugin_config(plugin_cfg))
         self.decisions = LogTail(args.decisions)
         self.host = LogTail(args.host_log)
         self.log = open(args.log, "a", encoding="ascii")
-        torch.manual_seed(int(settings["seed"]))
+        if not self.zero_mlp:
+            need_torch()
+            torch.manual_seed(int(settings["seed"]))
         self.rng = random.Random(int(settings["seed"]))
         # Moves scored against hold (turn_hold_ref): the plugin reads the
         # exported outputs the same way (controller/turn.h TurnScores).
         self.hold_ref = int(plugin_cfg.get("turn_hold_ref", 0)) == 1
-        self.model = TM.make(self.arch, self.acting, int(settings["hidden_factored"]),
-                             int(settings["hidden_vdn"]), int(settings["layers"]),
-                             hold_ref=self.hold_ref, heads=self.heads,
-                             prior_scale=self.prior_scale)
-        self.target = copy.deepcopy(self.model)
-        for param in self.target.parameters():
-            param.requires_grad_(False)
-        self.opt = torch.optim.Adam(self.model.parameters(), lr=float(settings["lr"]))
+        if self.zero_mlp:
+            self.model = self.target = self.opt = None
+        else:
+            self.model = TM.make(self.arch, self.acting, int(settings["hidden_factored"]),
+                                 int(settings["hidden_vdn"]), int(settings["layers"]),
+                                 hold_ref=self.hold_ref, heads=self.heads,
+                                 prior_scale=self.prior_scale)
+            self.target = copy.deepcopy(self.model)
+            for param in self.target.parameters():
+                param.requires_grad_(False)
+            self.opt = torch.optim.Adam(self.model.parameters(), lr=float(settings["lr"]))
         self.gamma = float(settings["gamma"])
         self.c_set = float(settings["c_set"])
         # Reward options (optional keys; defaults = the reward as before).
@@ -421,6 +448,9 @@ class TurnTrainer:
                     raise SystemExit("the plugin's turn_heads differs from the trainer's")
                 if (int(r.get("target_rungs", 0)) == 1) != self.target_rungs:
                     raise SystemExit("the plugin's turn_target_rungs differs from the trainer's")
+                if (int(r.get("l0_target_rungs", 0)) == 1) != self.l0_target_rungs:
+                    raise SystemExit("the plugin's turn_l0_target_rungs differs from the trainer's")
+                self.on_turn_start(r)
                 self.started = True
             elif t == "turn":
                 self.pending.append(parse_turn(r, self.names, self.acting))
@@ -428,6 +458,10 @@ class TurnTrainer:
                 self.lines += 1
             elif t == "stop":
                 self.stop_seen = True
+
+    def on_turn_start(self, record: dict) -> None:
+        """The "turn_start" line's raw record, for a subclass that needs it
+        (level_bills.py: L0's native trigger k_cfg). Nothing here."""
 
     def on_turn_record(self, record: dict) -> None:
         """A "turn" line's raw record as it is read, for a subclass that
@@ -801,8 +835,16 @@ def main(argv=None) -> int:
                     help="give up after this long with no new line and no stop")
     args = ap.parse_args(argv)
     settings = load_settings(args.settings)
-    torch.set_num_threads(int(settings["torch_threads"]))
     plugin_cfg = json.loads(Path(args.plugin_config).read_text())
+    if int(plugin_cfg.get("turn_l0_target_rungs", 0)) == 1:
+        # No network: BLAS gets the controller's thread budget before NumPy
+        # loads (level_bills imports it), and PyTorch never loads.
+        for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS",
+                    "NUMEXPR_NUM_THREADS"):
+            os.environ.setdefault(var, str(int(settings["torch_threads"])))
+    else:
+        need_torch()
+        torch.set_num_threads(int(settings["torch_threads"]))
     if plugin_cfg.get("mode") != "turn":
         raise SystemExit("turn_trainer needs a turn plugin config")
     if plugin_cfg.get("turn_periods") is not None:

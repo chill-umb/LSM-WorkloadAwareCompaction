@@ -98,8 +98,49 @@ def greedy(scores: list, masks: list) -> list:
     return out
 
 
+def _close_list(ours: list, theirs) -> bool:
+    """Python's scores against the plugin's logged ones, within TOLERANCE."""
+    return (isinstance(theirs, list) and len(theirs) == len(ours) and
+            all(isinstance(b, (int, float)) and not isinstance(b, bool) and
+                math.isclose(a, b, rel_tol=TOLERANCE, abs_tol=TOLERANCE)
+                for a, b in zip(ours, theirs)))
+
+
+def _direction(pick, now) -> str:
+    return "expand" if pick > now else "compact" if pick < now else "hold"
+
+
+def rltw4_turn(r: dict, w, acting: int, switch_margin: float, l0_switch_margin: float) -> tuple:
+    """(scores right, choices right) of one turn under an RLTW0004 file: no
+    nets; L0's rung scores are the file's biases, the pick is
+    pick_target_rung's with turn_l0_switch_margin and the logged greedy[0]
+    is its direction; deep levels as RLTW0003's."""
+    deep = w.deep_rungs is not None
+    slow_x = r.get("slow_x") if deep else []
+    r_logged, r_masks = r.get("rung_scores"), r.get("rung_masks")
+    r_now, r_greedy, greedy0 = r.get("rung_now"), r.get("greedy_rung"), r.get("greedy")
+    if w.nets or not (isinstance(r_logged, list) and len(r_logged) >= acting and
+                      isinstance(r_masks, list) and len(r_masks) >= acting and
+                      isinstance(r_now, list) and len(r_now) >= acting and
+                      isinstance(r_greedy, list) and len(r_greedy) >= acting and
+                      isinstance(greedy0, list) and len(greedy0) >= 1 and
+                      (not deep or (isinstance(slow_x, list) and len(slow_x) >= acting))):
+        return False, False
+    ours = TW.rung_forward(w, slow_x)
+    scores_ok = all(_close_list(ours[i], r_logged[i]) for i in range(len(ours)))
+    margins = [l0_switch_margin] + [switch_margin] * (acting - 1)
+    picks_ok = all(type(r_now[i]) is int and type(r_greedy[i]) is int and
+                   isinstance(r_masks[i], list) and
+                   TW.pick_target_rung(ours[i], [bool(m) for m in r_masks[i]],
+                                       r_now[i], margins[i]) == r_greedy[i]
+                   for i in range(len(ours)))
+    picks_ok = picks_ok and greedy0[0] == _direction(r_greedy[0], r_now[0])
+    return scores_ok, picks_ok
+
+
 def arch6(decisions: list, archive: Path, acting: int, hold_ref: bool = False,
-          switch_margin: float = 0.0, target_rungs: bool | None = None) -> dict:
+          switch_margin: float = 0.0, target_rungs: bool | None = None,
+          l0_target_rungs: bool | None = None, l0_switch_margin: float = 0.0) -> dict:
     turns = [r for r in decisions if r["type"] == "turn" and r.get("final") != 1
              and int(r.get("weights", 0)) > 0]
     cache, missing, score_bad, greedy_bad, judged = {}, set(), [], [], 0
@@ -115,8 +156,16 @@ def arch6(decisions: list, archive: Path, acting: int, hold_ref: bool = False,
             missing.add(v)
             continue
         judged += 1
-        if target_rungs is not None and (w.deep_rungs is not None) != target_rungs:
+        if ((target_rungs is not None and (w.deep_rungs is not None) != target_rungs) or
+                (l0_target_rungs is not None and (w.l0_bias is not None) != l0_target_rungs)):
             format_bad.append(r["t"])
+            continue
+        if w.l0_bias is not None:
+            scores_ok, picks_ok = rltw4_turn(r, w, acting, switch_margin, l0_switch_margin)
+            if not scores_ok:
+                score_bad.append(r["t"])
+            if not picks_ok:
+                greedy_bad.append(r["t"])
             continue
         x = [float(r["x"][n]) for n in names]
         if w.deep_rungs is not None:
@@ -207,7 +256,8 @@ def arch6(decisions: list, archive: Path, acting: int, hold_ref: bool = False,
     if spread_bad:
         problems.append(f"turns whose prior_spread is not the weights': {spread_bad[:10]}")
     if format_bad:
-        problems.append(f"turns whose weights format mismatches turn_target_rungs: {format_bad[:10]}")
+        problems.append(f"turns whose weights format mismatches turn_target_rungs or "
+                        f"turn_l0_target_rungs: {format_bad[:10]}")
     return {"passed": not problems, "problems": problems, "judged": judged,
             "turns_with_weights": len(turns)}
 
@@ -352,6 +402,47 @@ def target_rungs(decisions: list, config: dict) -> dict | None:
         problems.append(f"turns with a deep 1-turn override: {bad_ovr[:10]}")
     if bad_pick:
         problems.append(f"turns with an invalid/masked target rung: {bad_pick[:10]}")
+    return {"passed": not problems, "problems": problems, "lines": len(turns)}
+
+
+def l0_target_rungs(decisions: list, config: dict) -> dict | None:
+    """turn_l0_target_rungs 1 (None when off): every non-final turn logs L0's
+    rung_masks, rung_scores (finite), rung_now, greedy_rung and target_rung,
+    picks a rung its mask allows, and L0 takes no random try (explored never
+    0, explored_l0 never 1) and no one-turn override."""
+    if int(config.get("turn_l0_target_rungs", 0)) != 1:
+        return None
+    n_k = len(str(config.get("turn_k_rungs", "")).split(":"))
+    turns = [r for r in decisions if r["type"] == "turn" and r.get("final") != 1]
+    bad_fields, bad_try, bad_ovr, bad_pick = [], [], [], []
+    for r in turns:
+        rm, rs = r.get("rung_masks"), r.get("rung_scores")
+        rn, gr, tr = r.get("rung_now"), r.get("greedy_rung"), r.get("target_rung")
+        if not (all(isinstance(v, list) and len(v) >= 1 for v in (rm, rs, rn, gr, tr)) and
+                isinstance(rm[0], list) and len(rm[0]) == n_k and
+                isinstance(rs[0], list) and len(rs[0]) == n_k and
+                all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                    for v in rs[0])):
+            bad_fields.append(r["t"])
+            continue
+        if int(r.get("explored", -1)) == 0 or int(r.get("explored_l0", 0)) == 1:
+            bad_try.append(r["t"])
+        ovr = r.get("overridden", [])
+        if isinstance(ovr, list) and ovr and ovr[0]:
+            bad_ovr.append(r["t"])
+        pick, cur, g_pick = tr[0], rn[0], gr[0]
+        if not (type(pick) is int and type(cur) is int and type(g_pick) is int and
+                0 <= cur < n_k and 0 <= pick < n_k and rm[0][pick] and pick == g_pick):
+            bad_pick.append(r["t"])
+    problems = []
+    if bad_fields:
+        problems.append(f"turns with missing/invalid L0 target-rung fields: {bad_fields[:10]}")
+    if bad_try:
+        problems.append(f"turns with a random L0 try: {bad_try[:10]}")
+    if bad_ovr:
+        problems.append(f"turns with an L0 one-turn override: {bad_ovr[:10]}")
+    if bad_pick:
+        problems.append(f"turns with an invalid/masked L0 target rung: {bad_pick[:10]}")
     return {"passed": not problems, "problems": problems, "lines": len(turns)}
 
 
@@ -530,7 +621,8 @@ def check(result: Path, prices: dict, options_bytes: float | None,
     bad_scores = [r["t"] for r in decisions if r["type"] == "turn" and r.get("final") != 1
                   and not all(isinstance(v, (int, float)) and math.isfinite(v)
                               for level in r.get("scores", []) for v in level)]
-    if int(config.get("turn_target_rungs", 0)) == 1:
+    if (int(config.get("turn_target_rungs", 0)) == 1 or
+            int(config.get("turn_l0_target_rungs", 0)) == 1):
         bad_rungs = [r["t"] for r in decisions if r["type"] == "turn" and r.get("final") != 1
                      and not all(isinstance(v, (int, float)) and math.isfinite(v)
                                  for level in r.get("rung_scores", []) for v in level)]
@@ -544,7 +636,9 @@ def check(result: Path, prices: dict, options_bytes: float | None,
     checks["arch6"] = arch6(decisions, result / "weights", acting,
                             int(config.get("turn_hold_ref", 0)) == 1,
                             float(config.get("turn_deep_switch_margin", 0.0)),
-                            target_rungs=int(config.get("turn_target_rungs", 0)) == 1)
+                            target_rungs=int(config.get("turn_target_rungs", 0)) == 1,
+                            l0_target_rungs=int(config.get("turn_l0_target_rungs", 0)) == 1,
+                            l0_switch_margin=float(config.get("turn_l0_switch_margin", 0.0)))
     checks["l0_bill"] = l0_bill(decisions, trainer, config)
     host = result / host_log.FILE_NAME
     reads = level_reads.check_turn(
@@ -561,9 +655,12 @@ def check(result: Path, prices: dict, options_bytes: float | None,
     rung_check = target_rungs(decisions, config)
     if rung_check is not None:
         checks["target_rungs"] = rung_check
+    l0_rung_check = l0_target_rungs(decisions, config)
+    if l0_rung_check is not None:
+        checks["l0_target_rungs"] = l0_rung_check
     checks["c_set"] = c_set(decisions, prices, options_bytes)
     failed = sorted(k for k in ("pushes", "arch1", "arch6", "l0_bill", "level_reads",
-                                "heads", "deep_clean_masks", "target_rungs")
+                                "heads", "deep_clean_masks", "target_rungs", "l0_target_rungs")
                     if k in checks and not checks[k]["passed"])
     return {"arch": config["turn_arch"], "verdict": "failed" if failed else "passed",
             "failed_checks": failed, "checks": checks}
