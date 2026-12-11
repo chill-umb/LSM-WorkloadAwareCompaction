@@ -455,5 +455,72 @@ class SettingsTest(unittest.TestCase):
                 LB.l0_ts_settings({key: bad}, True)
 
 
+class CapAnchorTest(unittest.TestCase):
+    RAW = [-37.5, -12.5, 0.0, 12.5, 18.75]
+
+    def test_cap_scores_best_anchor_preserves_top_gap(self):
+        z = L0P.cap_scores(self.RAW, 3.0)
+        self.assertLess(z[4] - z[3], 0.01)
+        b = L0P.cap_scores(self.RAW, 3.0, anchor="best")
+        self.assertEqual(b[4], 0.0)
+        self.assertGreater(b[4] - b[3], 2.8)
+        self.assertTrue(all(abs(v) <= 3.0 for v in b))
+
+    def test_cap_scores_best_anchor_respects_legal_mask(self):
+        out = L0P.cap_scores([-10.0, -4.0, 0.0, 6.0, 10.0], 3.0, anchor="best",
+                             legal=[True, True, True, False, False])
+        self.assertEqual(out[2], 0.0)
+        self.assertGreater(out[2] - out[1], 2.5)
+        self.assertTrue(all(abs(v) <= 3.0 for v in out))
+
+    def test_cap_scores_best_anchor_all_zero_is_all_zero(self):
+        self.assertEqual(L0P.cap_scores([0.0] * 5, 3.0, anchor="best"), [0.0] * 5)
+        self.assertEqual(L0P.cap_scores([0.0] * 5, 3.0, anchor="best", legal=[False] * 5), [0.0] * 5)
+
+    def test_cap_scores_anchor_is_checked_and_zero_is_legacy(self):
+        with self.assertRaises(ValueError):
+            L0P.cap_scores([1.0], 3.0, anchor="top")
+        self.assertEqual(L0P.cap_scores(self.RAW, 3.0, anchor="zero", legal=[True] * 5),
+                         [3.0 * math.tanh(v / 3.0) for v in self.RAW])
+
+
+class HuberTest(unittest.TestCase):
+    def learner(self, **kw):
+        lr = L0P.StructuredL0Bayes(K_RUNGS, **kw)
+        lr.set_k_nat(8.0)
+        return lr
+
+    def test_huber_irls_matches_ols_without_outliers(self):
+        a, b = self.learner(huber_delta=0.0), self.learner(huber_delta=3.0)
+        t = 0
+        for k, bill in ((8.0, 0.2), (6.0, -0.4), (4.0, 0.7), (8.0, -0.3), (6.0, 0.5), (4.0, -0.6)):
+            t += 8
+            for lr in (a, b):
+                lr.add_hold(k, bill, 8, t, 0.0)
+        mu_a, cov_a = a.fit(1.0, t)
+        mu_b, cov_b = b.fit(1.0, t)
+        np.testing.assert_allclose(mu_a, mu_b, atol=1e-9)
+        np.testing.assert_allclose(cov_a, cov_b, atol=1e-9)
+
+    def test_huber_irls_limits_warmup_outlier_slope(self):
+        def build(delta):
+            lr = self.learner(huber_delta=delta)
+            t = 0
+            for k, bill in ((4.0, -20.0), (4.0, -20.0), (8.0, 0.0), (8.0, 0.0), (8.0, 0.0),
+                            (6.0, 0.0), (6.0, 0.0), (8.0, 0.0)):
+                t += 8
+                lr.add_hold(k, bill, 8, t, 0.0)
+            return lr.fit(1.0, t)[0]
+        ols, hub = build(0.0), build(3.0)
+        self.assertGreater(float(np.abs(ols[1:]).max()), 3.0)
+        self.assertLess(float(np.abs(hub[1:]).max()), 1.5)
+        self.assertLess(abs(hub[0]), 1.0)
+
+    def test_huber_delta_is_checked(self):
+        for bad in (-1.0, math.nan, math.inf, True):
+            with self.assertRaises(ValueError, msg=bad):
+                L0P.StructuredL0Bayes(K_RUNGS, huber_delta=bad)
+
+
 if __name__ == "__main__":
     unittest.main()

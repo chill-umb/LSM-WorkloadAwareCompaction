@@ -190,11 +190,40 @@ class L0OwedCleanBill:
                 "m0_total": m0_total, "owed_delta": owed, "p_use": p_use, "b0": b0}
 
 
-def cap_scores(scores: list, cap: float) -> list:
-    """cap * tanh(s / cap) of standardised scores; cap <= 0 leaves them."""
+def cap_scores(scores: list, cap: float, *, anchor: str = "zero",
+               legal: "list[bool] | None" = None) -> list:
+    """Smooth saturation of standardised prior scores.
+    - cap <= 0: finite floats (0.0 for non-finite), no saturation.
+    - anchor "zero" (legacy): cap * tanh(s / cap).
+    - anchor "best": shift by m = max over the legal finite scores (all
+      finite scores when no legal rung is finite) before cap * tanh((s - m) / cap),
+      so the best legal rung sits at 0.0 and worse rungs in [-cap, 0.0]."""
+    if anchor not in ("zero", "best"):
+        raise ValueError(f"anchor must be 'zero' or 'best', not {anchor!r}")
     if not cap > 0.0:
         return [float(s) if math.isfinite(s) else 0.0 for s in scores]
-    return [cap * math.tanh(float(s) / cap) if math.isfinite(s) else 0.0 for s in scores]
+    if anchor == "zero":
+        return [cap * math.tanh(float(s) / cap) if math.isfinite(s) else 0.0 for s in scores]
+    if legal is not None and len(legal) == len(scores):
+        idxs = [i for i, (s, ok) in enumerate(zip(scores, legal)) if ok and math.isfinite(s)]
+    else:
+        idxs = []
+    if not idxs:
+        idxs = [i for i, s in enumerate(scores) if math.isfinite(s)]
+    m = max((float(scores[i]) for i in idxs), default=0.0)
+    return [cap * math.tanh((float(s) - m) / cap) if math.isfinite(s) else 0.0 for s in scores]
+
+
+def _weighted_median(ys: list, ws: list) -> float:
+    """First y (ascending) whose cumulative weight reaches half the total."""
+    order = sorted(zip(ys, ws), key=lambda t: t[0])
+    half = 0.5 * sum(ws)
+    acc = 0.0
+    for y, w in order:
+        acc += w
+        if acc >= half:
+            return float(y)
+    return float(order[-1][0])
 
 
 class StructuredL0Bayes:
@@ -204,10 +233,14 @@ class StructuredL0Bayes:
 
     def __init__(self, k_rungs: list, slope_prec: float = 1.0, obs_std: float = 1.0,
                  ts_scale: float = 0.25, eff_turns: float = 16.0, decay_turns: float = 48.0,
-                 seed: int = 0):
+                 seed: int = 0, huber_delta: float = 0.0):
         ks = [float(k) for k in k_rungs]
         if not ks or any(not (k > 0 and math.isfinite(k)) for k in ks) or ks != sorted(set(ks)):
             raise ValueError(f"k_rungs must be ascending positive numbers, not {k_rungs!r}")
+        if (isinstance(huber_delta, bool) or not math.isfinite(huber_delta)
+                or huber_delta < 0.0):
+            raise ValueError(f"huber_delta must be a finite number >= 0, not {huber_delta!r}")
+        self.huber_delta = float(huber_delta)
         self.k_rungs = ks
         self.inv_span = max(1e-9, 1.0 / ks[0] - 1.0 / ks[-1])
         self.lin_span = max(1e-9, ks[-1] - ks[0])
@@ -249,14 +282,34 @@ class StructuredL0Bayes:
         lam = np.diag([1e-3, self.slope_prec, self.slope_prec])
         rhs = np.zeros(3)
         inv_var = 1.0 / (self.obs_std * self.obs_std)
+        rows = []
         for k_held, b_bar, turns, t_end, prior_pt in self.holds:
             w = min(1.0, turns / self.eff_turns) * 0.5 ** (max(0, t_now - t_end) / self.decay_turns)
             if w <= 1e-6:
                 continue
             x = self.phi(k_held)
             y = (-b_bar - prior_pt) / lspread
+            if self.huber_delta > 0.0:
+                rows.append((x, y, w))
+                continue
             lam += inv_var * w * np.outer(x, x)
             rhs += inv_var * w * y * x
+        if self.huber_delta > 0.0 and rows:
+            mu = np.array([_weighted_median([r[1] for r in rows], [r[2] for r in rows]), 0.0, 0.0])
+            for _ in range(4):
+                lam = np.diag([1e-3, self.slope_prec, self.slope_prec])
+                rhs = np.zeros(3)
+                for x, y, w in rows:
+                    res = y - float(x @ mu)
+                    hw = 1.0 if abs(res) <= self.huber_delta else self.huber_delta / abs(res)
+                    wt = inv_var * w * hw
+                    lam += wt * np.outer(x, x)
+                    rhs += wt * y * x
+                inv = np.linalg.inv(lam)
+                mu = inv @ rhs
+            self.mu = mu
+            self.cov = 0.5 * (inv + inv.T)
+            return self.mu, self.cov
         inv = np.linalg.inv(lam)
         self.mu = inv @ rhs
         self.cov = 0.5 * (inv + inv.T)

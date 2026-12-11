@@ -153,11 +153,16 @@ L0_TS_KEYS = {
 }
 
 
+# Added after 93b876d: reach the returned dict (and the `levels` record) only
+# when not at their default, so a legacy kit's log is unchanged.
+L0_NEW_DEFAULTS = {"l0_prior_cap_anchor": "zero", "l0_ts_huber_delta": 0.0}
+
+
 def l0_ts_settings(settings: dict, on: bool) -> dict:
     """The L0 learner's settings with their defaults, checked (ValueError);
     any of them without turn_l0_target_rungs 1 is refused."""
     if not on:
-        stray = sorted(k for k in L0_TS_KEYS if k in settings)
+        stray = sorted(k for k in (*L0_TS_KEYS, *L0_NEW_DEFAULTS) if k in settings)
         if stray:
             raise ValueError(f"{stray} require turn_l0_target_rungs 1")
         return {}
@@ -170,6 +175,16 @@ def l0_ts_settings(settings: dict, on: bool) -> dict:
         if not good or not ok(kind(v)):
             raise ValueError(f"{key} is a finite {'integer' if kind is int else 'number'} {what}, not {v!r}")
         out[key] = kind(v)
+    anchor = settings.get("l0_prior_cap_anchor", "zero")
+    if anchor not in ("zero", "best"):
+        raise ValueError(f"l0_prior_cap_anchor is 'zero' or 'best', not {anchor!r}")
+    hd = settings.get("l0_ts_huber_delta", 0.0)
+    if isinstance(hd, bool) or not isinstance(hd, (int, float)) or not math.isfinite(hd) or hd < 0:
+        raise ValueError(f"l0_ts_huber_delta is a finite number >= 0, not {hd!r}")
+    if anchor != "zero":
+        out["l0_prior_cap_anchor"] = anchor
+    if float(hd) != 0.0:
+        out["l0_ts_huber_delta"] = float(hd)
     return out
 
 
@@ -562,7 +577,8 @@ class LevelBillsTrainer(TurnTrainer):
                        "deep_ts_use_slow_features", "deep_slow_min_scale",
                        "deep_ts_eff_turns", "deep_ts_decay_turns",
                        "deep_refresh_turns", "deep_prior_merge_mode", "deep_prior_cap",
-                       "deep_warmup_turns", "deep_ts_require_signal", "deep_ts_joint")
+                       "deep_warmup_turns", "deep_ts_require_signal", "deep_ts_joint",
+                       "deep_prior_cap_anchor", "deep_prior_read_closed")
         if not self.target_rungs:
             stray = [k for k in stage2_keys if k in settings]
             if stray:
@@ -594,6 +610,8 @@ class LevelBillsTrainer(TurnTrainer):
             warm_turns = settings.get("deep_warmup_turns", 0)
             ts_signal = settings.get("deep_ts_require_signal", 0)
             ts_joint = settings.get("deep_ts_joint", 0)
+            dp_anchor = settings.get("deep_prior_cap_anchor", "zero")
+            dp_rm_closed = settings.get("deep_prior_read_closed", "fixed")
             if self.acting < 2 or self.heads != 1 or int(plugin_cfg.get("turn_decay", 1)) != 0:
                 problem = "turn_target_rungs 1 needs turn_acting >= 2, turn_heads 1 and turn_decay 0"
             elif self.b3 is None:
@@ -604,6 +622,13 @@ class LevelBillsTrainer(TurnTrainer):
                 problem = f"deep_prior_merge is 0 or 1, not {dp_merge!r}"
             elif type(dp_rm) is not int or dp_rm not in (0, 1):
                 problem = f"deep_prior_read_model is 0 or 1, not {dp_rm!r}"
+            elif "deep_prior_read_closed" in settings and dp_rm != 1:
+                problem = "deep_prior_read_closed requires deep_prior_read_model 1"
+            elif not isinstance(dp_rm_closed, str) or dp_rm_closed not in LRM.CF3_VARIANTS:
+                problem = (f"deep_prior_read_closed is one of {sorted(LRM.CF3_VARIANTS)}, "
+                           f"not {dp_rm_closed!r}")
+            elif not isinstance(dp_anchor, str) or dp_anchor not in ("zero", "best"):
+                problem = f"deep_prior_cap_anchor is 'zero' or 'best', not {dp_anchor!r}"
             elif dp_rm == 1 and self.rm is not None:
                 problem = "deep_prior_read_model 1 cannot be combined with level_bill3_a4 'model'"
             elif type(ts_turns) is not int or ts_turns < 1:
@@ -669,13 +694,15 @@ class LevelBillsTrainer(TurnTrainer):
             self.deep_refresh_turns = ref_turns
             self.deep_prior_merge_mode = merge_mode
             self.deep_prior_cap = float(p_cap)
+            self.deep_prior_cap_anchor = dp_anchor
+            self.deep_prior_read_closed = dp_rm_closed
             self.deep_warmup_turns = warm_turns
             self.deep_ts_require_signal = ts_signal == 1
             self.deep_ts_joint = ts_joint == 1
             self.native_rung = DP.rung_index(m_rungs, 1.0)
             self.prior_raw = {j: [0.0] * len(m_rungs) for j in range(1, self.acting)}
             self.deep_prior_ready = False
-            self.prior_rm = LRM.LiveReadModel(10 ** 9, closed="fixed") if self.deep_prior_read_model else None
+            self.prior_rm = LRM.LiveReadModel(10 ** 9, closed=self.deep_prior_read_closed) if self.deep_prior_read_model else None
             self.prior_rm_cursor = 0
             self.merge_tracker = None
             self.last_prior_ctx = None
@@ -727,7 +754,9 @@ class LevelBillsTrainer(TurnTrainer):
             self.l0_learner = L0P.StructuredL0Bayes(
                 k_rungs, slope_prec=self.l0s["l0_ts_slope_prec"], obs_std=self.l0s["l0_ts_obs_std"],
                 ts_scale=self.l0s["l0_ts_scale"], eff_turns=self.l0s["l0_ts_eff_turns"],
-                decay_turns=self.l0s["l0_ts_decay_turns"], seed=int(settings["seed"]))
+                decay_turns=self.l0s["l0_ts_decay_turns"], seed=int(settings["seed"]),
+                huber_delta=self.l0s.get("l0_ts_huber_delta", 0.0))
+            self.l0_c1_base = 0.0                # nominal C[1], bytes: the live K cap's numerator
             self.l0_spread = L0P.L0Spread(self.l0s["l0_hold_turns"])
             self.l0_bill = None                  # L0P.L0OwedCleanBill, from the first priced turn
             self.l0_upto = None                  # host-log record its sizes have taken up to
@@ -1044,8 +1073,22 @@ class LevelBillsTrainer(TurnTrainer):
             self.prior_raw[j] = raw
             if self.deep_prior_cap > 0.0:
                 # the capped score and its money/turn twin stay on one scale
-                self.prior_score[j] = DP.cap_scores(raw, self.deep_prior_cap)
-                self.prior_money_pt[j] = [s * self.lspread[j] for s in self.prior_score[j]]
+                if self.deep_prior_cap_anchor == "zero":
+                    self.prior_score[j] = DP.cap_scores(raw, self.deep_prior_cap)
+                    self.prior_money_pt[j] = [s * self.lspread[j] for s in self.prior_score[j]]
+                else:
+                    legal = None
+                    if (ctx is not None and j + 1 < len(ctx["C"]) and j + 1 < len(ctx["Cn"])
+                            and ctx["Cn"][j + 1] > 0.0 and self.merge_tracker is not None):
+                        below_T = ctx["C"][j + 1] / ctx["Cn"][j + 1] * self.merge_tracker.T
+                        legal = [m <= below_T + 1e-9 for m in self.m_rungs]
+                    self.prior_score[j] = DP.cap_scores(
+                        raw, self.deep_prior_cap, anchor="best", legal=legal)
+                    # prior_money_pt stays anchored at the native rung, so the
+                    # best-rung shift never leaks into the stored hold priors
+                    s_nat = self.prior_score[j][self.native_rung]
+                    self.prior_money_pt[j] = [(s - s_nat) * self.lspread[j]
+                                              for s in self.prior_score[j]]
             else:
                 self.prior_money_pt[j] = DP.prior_money_per_turn(delta, float(H))
                 self.prior_score[j] = raw
@@ -1269,6 +1312,8 @@ class LevelBillsTrainer(TurnTrainer):
         n0 = rl[2] if rl is not None and rl[2] is not None else 0.0
         m_prev = rp[3] if rp is not None else None
         m1 = m_prev[1] if m_prev is not None and len(m_prev) > 1 else 1.0
+        if line.C is not None and len(line.C) > 1 and line.C[1] > 0:
+            self.l0_c1_base = float(line.C[1])
         m1_c1 = float(line.C[1]) * m1 if line.C is not None and len(line.C) > 1 else 0.0
         p = self.pricer.p
         win = L0P.window_inputs(self.pricer, lo, hi)
@@ -1309,6 +1354,15 @@ class LevelBillsTrainer(TurnTrainer):
                       for key in ("r0_lin", "r0_hst", "m0_total", "owed_delta")},
                    "p_l0_per_s": self.l0_bill.p_l0_per_s, "n": len(self.l0_learner.holds)})
 
+    def l0_legal_rungs(self):
+        """K rungs the plugin can apply: K <= ceil(nominal C[1] / f_bytes), as
+        controller/actions.cc LiveK0Cap; None until a flush size is known."""
+        pr = self.l0_prior
+        if self.l0_c1_base > 0.0 and pr.has_flush and pr.f_bytes > 0.0:
+            live_cap = min(1_000_000_000, math.ceil(self.l0_c1_base / pr.f_bytes))
+            return [k <= live_cap for k in self.k_rungs]
+        return None
+
     def update_l0(self, t: int) -> None:
         """L0's refresh: the curve's score per K rung against K_nat, the
         spread, then a fresh draw of the correction (or the zero-signal
@@ -1320,7 +1374,10 @@ class LevelBillsTrainer(TurnTrainer):
         prior_pt = [-(pr.predict_turn_cost(k)[0] - c_nat) for k in self.k_rungs]
         self.l0_lspread = self.l0_spread.turn_spread()
         self.l0_prior_raw = [v / self.l0_lspread for v in prior_pt]
-        self.l0_prior_score = L0P.cap_scores(self.l0_prior_raw, self.l0s["l0_prior_cap"])
+        legal = self.l0_legal_rungs()
+        self.l0_prior_score = L0P.cap_scores(
+            self.l0_prior_raw, self.l0s["l0_prior_cap"],
+            anchor=self.l0s.get("l0_prior_cap_anchor", "zero"), legal=legal)
         guarded = (self.l0s["l0_ts_require_signal"] == 1 and not pr.has_flush
                    and pr.r0_lin + pr.r0_hst <= 1e-18)
         if guarded:
@@ -1592,6 +1649,10 @@ class LevelBillsTrainer(TurnTrainer):
                 record["deep_prior_merge_mode"] = self.deep_prior_merge_mode
             if self.deep_prior_cap > 0.0:
                 record["deep_prior_cap"] = self.deep_prior_cap
+            if self.deep_prior_cap_anchor != "zero":
+                record["deep_prior_cap_anchor"] = self.deep_prior_cap_anchor
+            if self.deep_prior_read_closed != "fixed":
+                record["deep_prior_read_closed"] = self.deep_prior_read_closed
             if self.deep_warmup_turns > 0:
                 record["deep_warmup_turns"] = self.deep_warmup_turns
             if self.deep_ts_require_signal:

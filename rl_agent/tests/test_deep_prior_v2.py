@@ -182,6 +182,20 @@ class CapTest(unittest.TestCase):
         self.assertEqual(DP.cap_scores([1.0, -2.0], 0.0), [1.0, -2.0])
 
 
+class CapAnchorTest(unittest.TestCase):
+    def test_deep_cap_scores_best_anchor(self):
+        raw = [-30.0, -10.0, 0.0, 5.0, 12.0]
+        out = DP.cap_scores(raw, 3.0, anchor="best")
+        self.assertEqual(out[4], 0.0)
+        self.assertTrue(all(-3.0 <= v <= 0.0 for v in out))
+        legal = DP.cap_scores(raw, 3.0, anchor="best", legal=[True, True, True, True, False])
+        self.assertEqual(legal[3], 0.0)
+        self.assertEqual(DP.cap_scores([0.0] * 5, 3.0, anchor="best"), [0.0] * 5)
+        self.assertEqual(DP.cap_scores(raw, 3.0), [3.0 * math.tanh(v / 3.0) for v in raw])
+        with self.assertRaises(ValueError):
+            DP.cap_scores(raw, 3.0, anchor="x")
+
+
 class JointLearnerTest(unittest.TestCase):
     def _lr(self, **kw):
         return DP.RungThompsonLearner(5, 5, obs_std=1.0, prior_prec=2.0, ts_scale=0.25,

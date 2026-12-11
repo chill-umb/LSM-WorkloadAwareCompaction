@@ -811,7 +811,10 @@ CF3_FMAX = 0.999
 CF3_NW = 600
 CF3_BIS = 24
 CF3_VARIANTS = {"fixed": dict(cutoff="fixed", k=0.37, sweeps=4, damp=0.0),
-                "median": dict(cutoff="median", k=0.45, sweeps=16, damp=0.7)}
+                "median": dict(cutoff="median", k=0.45, sweeps=16, damp=0.7),
+                # cut-off from the contents the solve itself holds (kappa x below / own), the drain
+                # includes cycling stretches, and a level never over target never starts its clock
+                "actual": dict(cutoff="actual", k=0.37, sweeps=6, damp=0.5, drain_all=True, reset_start=True)}
 
 
 def _cf3_U(lo: np.ndarray, hi: np.ndarray, n: np.ndarray) -> np.ndarray:
@@ -913,10 +916,11 @@ def _cf3_scale(fn, c: np.ndarray) -> np.ndarray:
     return hi[:, None]
 
 
-def cf3_level(A, below, c, tb, key, tq, rho, h, nC, cap):
+def cf3_level(A, below, c, tb, key, tq, rho, h, nC, cap, *, drain_all: bool = False):
     """One level at each turn ahead (rows): content x, push rate nu (per put), pushed share q, period W.
     A: keys per stretch if never pushed since the level started pushing; below: the level below's content;
-    c: target in keys; rho: cut-off (scalar or [R, 1]); h: the level below's push rate; cap: most pushes per put."""
+    c: target in keys; rho: cut-off (scalar or [R, 1]); h: the level below's push rate; cap: most pushes per put.
+    drain_all: step 4 also drains the cycling stretches, so crossing the cut-off never raises a stretch's content."""
     x = A.copy(); nu = np.zeros_like(A); q = np.zeros_like(A); W = np.full(A.shape, np.inf)
     over = A.sum(axis=1) > c
     if not over.any():
@@ -978,7 +982,7 @@ def cf3_level(A, below, c, tb, key, tq, rho, h, nC, cap):
     nu3 = np.where(done2[:, None], nu_r, nu3)
     # 4. the rest drains evenly from stretches not cycling at the cut-off
     ex = np.maximum(x3.sum(axis=1) - cc, 0.0)[:, None]
-    oth = has & ~cyc & (share < 1.0)
+    oth = (has & (share < 1.0)) if drain_all else (has & ~cyc & (share < 1.0))
     pool = np.where(oth, x3, 0.0).sum(axis=1)[:, None]
     fr = np.where(pool > 0, np.minimum(ex / np.maximum(pool, 1e-12), 1.0), 0.0)
     x4 = np.where(oth, x3 * (1.0 - fr), x3)
@@ -1010,8 +1014,11 @@ def cf3_state(tr: LiveTree, n_coarse: int = N_COARSE) -> dict:
 def cf3_forecast(st: dict, rec: float, targets, K: int, turns: int, puts: float, flush_puts: float, scans: float,
                  variant: str = "fixed", ntau: int = 48, at_taus=None, detail: bool = False):
     """Hidden scan steps per turn ahead (turns 1 .. `turns`) under `targets` (bytes per level) held, from cf3_state.
-    variant: "fixed" (cut-off 0.37 x size ratio, 4 sweeps) or "median" (0.45 x median ratio, 16 sweeps damped)."""
+    variant: "fixed" (cut-off 0.37 x size ratio, 4 sweeps), "median" (0.45 x median ratio, 16 sweeps damped)
+    or "actual" (0.37 x the solve's own content ratio, 6 damped sweeps, full drain, clock reset)."""
     v = CF3_VARIANTS[variant]
+    drain_all = bool(v.get("drain_all", False))
+    reset_start = bool(v.get("reset_start", False))
     T = int(turns)
     if T <= 0:
         return np.zeros(0)
@@ -1056,15 +1063,22 @@ def cf3_forecast(st: dict, rec: float, targets, K: int, turns: int, puts: float,
                 k = np.argmax(cw >= 0.5, axis=1)
                 med = np.take_along_axis(np.take_along_axis(r, o, axis=1), k[:, None], axis=1)
                 rho = np.maximum(v["k"] * med, 1e-3)
+            elif v["cutoff"] == "actual":
+                own_s = x[j].sum(axis=1, keepdims=True) if sw > 0 else np.minimum(A.sum(axis=1, keepdims=True), c)
+                bel_s = x[j + 1].sum(axis=1, keepdims=True)
+                rho = np.maximum(v["k"] * bel_s / np.maximum(own_s, 1e-9), 1e-3)
             else:
                 rho = v["k"] * tgt(j + 1) / tgt(j) if np.isfinite(tgt(j + 1)) else v["k"] * 10.0
             over = A.sum(axis=1) > c
             if over.any():
                 k0 = int(np.argmax(over))
                 start[j] = 0.0 if k0 == 0 else tput[k0 - 1] + (tput[k0] - tput[k0 - 1]) * 0.5
+            elif reset_start:
+                start[j] = tput[-1] + 1.0
             tq = np.maximum(tput - start[j], 0.0)
             cap = np.full(A.shape, 1.0 / Wc) if j == 1 else nus[j - 1]
-            xj, nuj, q[j], W = cf3_level(A, x[j + 1], c, tb, "s" if j == 1 else "b", tq, rho, nus[j + 1], nC, cap)
+            xj, nuj, q[j], W = cf3_level(A, x[j + 1], c, tb, "s" if j == 1 else "b", tq, rho, nus[j + 1], nC, cap,
+                                         drain_all=drain_all)
             if sw == 0 or v["damp"] <= 0:
                 x[j], nus[j] = xj, nuj
             else:

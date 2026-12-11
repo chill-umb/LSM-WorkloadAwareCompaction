@@ -401,6 +401,45 @@ class ClosedFormV3Test(unittest.TestCase):
         with self.assertRaises(KeyError):
             lrm.cf3_forecast(st, tr.rec, [0.0, 1e6], 4, 6, 300.0, 100.0, 10.0, variant="v3")
 
+    def test_cf3_level_drain_all_monotone_across_cutoff(self):
+        A, below = np.array([[90.0, 90.0, 10.0, 10.0]]), np.array([[100.0, 50.0, 60.0, 60.0]])
+        h, cap, tq = np.zeros_like(A), np.full(A.shape, 1e9), np.array([1.0])
+        old = lrm.cf3_level(A, below, 150.0, self.tb, "b", tq, 1.0, h, self.nC, cap)[0][0]
+        new = lrm.cf3_level(A, below, 150.0, self.tb, "b", tq, 1.0, h, self.nC, cap, drain_all=True)[0][0]
+        self.assertGreater(old[1], old[0])                       # crossing the cut-off raised stretch 1
+        self.assertLessEqual(new[1], new[0] + 1e-9)
+        self.assertAlmostEqual(new.sum(), 150.0, delta=1e-6)
+        # off by default: positional call equals drain_all=False
+        np.testing.assert_array_equal(
+            old, lrm.cf3_level(A, below, 150.0, self.tb, "b", tq, 1.0, h, self.nC, cap, drain_all=False)[0][0])
+
+    def test_cf3_actual_no_phantom_gain_on_unfilled_or_bottom_level(self):
+        tr = small_tree()
+        st = lrm.cf3_state(tr, 2)
+
+        def moved(level, variant):
+            out = []
+            for scale in (1.0, 2.0):
+                t = [0.0, 1e6, 3e6, 9e6, 0.0]
+                t[level] *= scale
+                out.append(lrm.cf3_forecast(st, tr.rec, t, 4, 6, 300.0, 100.0, 10.0, variant=variant))
+            return float(np.abs(out[0] - out[1]).max())
+        self.assertEqual(moved(2, "actual"), 0.0)                # L2 below its target the whole horizon
+        self.assertEqual(moved(3, "actual"), 0.0)                # bottom level
+        self.assertGreater(moved(2, "fixed"), 0.0)               # the phantom the old variant makes
+
+    def test_cf3_actual_variant_in_live_read_model(self):
+        self.assertIn("actual", lrm.CF3_VARIANTS)
+        self.assertEqual(lrm.CF3_VARIANTS["fixed"], dict(cutoff="fixed", k=0.37, sweeps=4, damp=0.0))
+        self.assertEqual(lrm.CF3_VARIANTS["median"], dict(cutoff="median", k=0.45, sweeps=16, damp=0.7))
+        m = lrm.LiveReadModel(10, n_fine=8, n_coarse=4, iters=400, warm_iters=50, closed="actual")
+        recs = log()
+        m.turn(0, recs[:3], 0, 50, 5.0)
+        m.turn(1, recs[3:], 50, 250, 6.0)
+        h = m.curve([0.0, 5000.0, 20000.0, 80000.0] + [0.0] * 3, 4)
+        self.assertEqual(h.shape, (m.horizon(),))
+        self.assertTrue(np.all(np.isfinite(h)) and np.all(h >= 0))
+
     def test_the_model_forecasts_with_the_closed_form_when_asked(self):
         with self.assertRaises(ValueError):
             lrm.LiveReadModel(10, closed="v3")

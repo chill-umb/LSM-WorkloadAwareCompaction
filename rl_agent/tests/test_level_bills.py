@@ -910,6 +910,60 @@ class TargetRungsTrainerTest(unittest.TestCase):
                 self.assertEqual(lev[k], v)
             self.assertTrue(Path(tr.args.weights).exists())
 
+    def test_settings_validation_v2(self):
+        from learner import level_bills as LB_
+        # L0 keys: stray without turn_l0_target_rungs 1, then value checks
+        for stray in (dict(l0_prior_cap_anchor="best"), dict(l0_ts_huber_delta=3.0)):
+            with self.assertRaisesRegex(ValueError, "turn_l0_target_rungs 1"):
+                LB_.l0_ts_settings(stray, False)
+        for bad in (dict(l0_prior_cap_anchor="top"), dict(l0_prior_cap_anchor=1),
+                    dict(l0_ts_huber_delta=-1.0), dict(l0_ts_huber_delta=float("nan")),
+                    dict(l0_ts_huber_delta=True)):
+            with self.assertRaises(ValueError, msg=bad):
+                LB_.l0_ts_settings(bad, True)
+        # defaults stay out of the dict (and so out of the levels record)
+        self.assertNotIn("l0_prior_cap_anchor", LB_.l0_ts_settings({}, True))
+        self.assertNotIn("l0_ts_huber_delta", LB_.l0_ts_settings(
+            {"l0_prior_cap_anchor": "zero", "l0_ts_huber_delta": 0.0}, True))
+        got = LB_.l0_ts_settings({"l0_prior_cap_anchor": "best", "l0_ts_huber_delta": 3}, True)
+        self.assertEqual((got["l0_prior_cap_anchor"], got["l0_ts_huber_delta"]), ("best", 3.0))
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = plugin_config(turn_acting=4, turn_periods="1:2:4:4",
+                                turn_m_rungs="0.5:0.7071067811865476:1:1.4142135623730951:2",
+                                turn_target_rungs=1)
+            for stray in (dict(deep_prior_cap_anchor="best"), dict(deep_prior_read_closed="actual")):
+                with self.assertRaisesRegex(ValueError, "turn_target_rungs 1", msg=stray):
+                    make(tmp, **stray)
+            ok = dict(level_bill3=1, level_bill3_owed="capped", deep_ts_use_slow_features=0)
+            for bad in (dict(deep_prior_cap_anchor="top"), dict(deep_prior_cap_anchor=1),
+                        dict(deep_prior_read_closed="v3"),
+                        dict(deep_prior_read_closed="actual", deep_prior_read_model=0),
+                        dict(deep_prior_read_closed="actual")):          # read model off by default
+                with self.assertRaises(ValueError, msg=bad):
+                    make(tmp, cfg=cfg, **{**ok, **bad})
+
+    def test_deep_best_anchor_and_actual_closed_form_end_to_end(self):
+        """Legacy kit: no new keys in the levels record. New keys: recorded, scores
+        in [-cap, 0] on legal rungs, prior_money_pt zero at the native rung."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tr0, log0 = self._run_tr(tmp, deep_refresh_turns=4, **self.S2V2)
+        lev0 = [r for r in log0 if r.get("type") == "levels"][-1]
+        for k in ("deep_prior_cap_anchor", "deep_prior_read_closed"):
+            self.assertNotIn(k, lev0)
+        self.assertEqual((tr0.deep_prior_cap_anchor, tr0.deep_prior_read_closed), ("zero", "fixed"))
+        with tempfile.TemporaryDirectory() as tmp:
+            tr, log = self._run_tr(tmp, deep_refresh_turns=4, deep_prior_cap_anchor="best",
+                                   deep_prior_read_model=1, deep_prior_read_closed="actual", **self.S2V2)
+        lev = [r for r in log if r.get("type") == "levels"][-1]
+        self.assertEqual((lev["deep_prior_cap_anchor"], lev["deep_prior_read_closed"]), ("best", "actual"))
+        self.assertEqual(tr.prior_rm.closed, "actual")
+        ts = [r for r in log if r.get("type") == "deep_ts"]
+        self.assertTrue(ts)
+        for r in ts:
+            self.assertTrue(all(-3.0 <= v <= 0.0 for v in r["prior_score"]))
+        for j in tr.b3_levels:
+            self.assertEqual(tr.prior_money_pt[j][tr.native_rung], 0.0)
+
     def test_zero_signal_guard_holds_native(self):
         """With no prior signal, nothing merged out and no scans, a redraw
         exports native (delta 0) instead of a Thompson draw."""

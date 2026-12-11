@@ -425,12 +425,26 @@ def prior_to_per_turn_reward(delta_cost_H: list[float], H: float,
     return out
 
 
-def cap_scores(scores: list[float], cap: float) -> list[float]:
-    """Smooth saturation cap * tanh(p / cap) of standardized prior scores;
-    cap <= 0 leaves them as they are."""
+def cap_scores(scores: list[float], cap: float, *, anchor: str = "zero",
+               legal: "list[bool] | None" = None) -> list[float]:
+    """Smooth saturation of standardized prior scores; cap <= 0 leaves them
+    as they are. anchor "zero": cap * tanh(p / cap). anchor "best": shift by
+    the best legal finite score (all finite when none legal) first, so the
+    best legal rung sits at 0.0 and the rest in [-cap, 0.0]."""
+    if anchor not in ("zero", "best"):
+        raise ValueError(f"anchor must be 'zero' or 'best', not {anchor!r}")
     if not cap > 0.0:
         return list(scores)
-    return [cap * math.tanh(float(p) / cap) if math.isfinite(p) else 0.0 for p in scores]
+    if anchor == "zero":
+        return [cap * math.tanh(float(p) / cap) if math.isfinite(p) else 0.0 for p in scores]
+    if legal is not None and len(legal) == len(scores):
+        idxs = [i for i, (s, ok) in enumerate(zip(scores, legal)) if ok and math.isfinite(s)]
+    else:
+        idxs = []
+    if not idxs:
+        idxs = [i for i, s in enumerate(scores) if math.isfinite(s)]
+    m = max((float(scores[i]) for i in idxs), default=0.0)
+    return [cap * math.tanh((float(p) - m) / cap) if math.isfinite(p) else 0.0 for p in scores]
 
 
 @dataclass
