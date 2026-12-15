@@ -10,7 +10,8 @@
 #   1 rebuild the Release db_bench (and the plugin)   4 the evaluator smoke (no
 #   2 tier 1 and tier 2 suites                          parity runs since 2026-12-05)
 #   3 ACT-1 on the real binary                        5 controller smoke (turn_vdn)
-#                                                       and the plugin's fallbacks
+#                                                       and the plugin's fallbacks,
+#                                                       then the online-prices smoke
 #                                                     6 the workload suite (D-29)
 #
 # A step whose component does not exist yet is skipped and recorded as skipped;
@@ -253,6 +254,34 @@ PY
       --expect-fallback --output "$PREFLIGHT_WORK_DIR/fallback_${case}_report.json"
     rm -rf "$DB_ROOT/preflight-fallback-$case"
   done
+  # Online prices (zero calibration; opt-in): an L0-only
+  # turn_vdn arm at 2M, T=2, that prices every turn from its own host log
+  # (ONLINE_PRICES=1, cost stride 64). 03 must accept it (no fallback); the
+  # host log must be schema >= 5 with cost records and no problems; the
+  # trainer must log online_prices lines with finite, positive prices and
+  # end with online_prices 1.
+  ONLINE="$PREFLIGHT_WORK_DIR/online_smoke"
+  rm -rf "$ONLINE" "$DB_ROOT/preflight-online-smoke"
+  mkdir -p "$ONLINE"
+  "$PYTHON" - "$turn_settings" "$ONLINE/turn_settings.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+s["plugin"].update(turn_acting=1, turn_periods="1", turn_slow_explore_decisions=1,
+                   turn_l0_target_rungs=1, turn_l0_switch_margin=0.2)
+s["trainer"].update(online_prices=1, l0_warmup_turns=8, l0_refresh_turns=8)
+json.dump(s, open(sys.argv[2], "w"), indent=2)
+PY
+  CONFIRM_EXPERIMENTS=YES EXPERIMENT_ARMS=turn_vdn WORKLOAD_SIZES_M=2 \
+    SIZE_RATIOS=2 REPEATS=1 RESUME=0 PLUGIN_PLACEHOLDERS=1 DIAGNOSTIC_RUN=1 \
+    CONTROLLER_OBJECTIVE_MODE=read PRICES_FILE="$LEARNER_PRICES" \
+    ONLINE_PRICES=1 RL_COST_SAMPLE_STRIDE=64 DECAY=0 LEVEL_READS=1 \
+    TURN_SETTINGS_FILE="$ONLINE/turn_settings.json" \
+    RESULTS_ROOT="$ONLINE/results" \
+    DB_ROOT="$DB_ROOT/preflight-online-smoke" \
+    "$LIB/run_experiment.sh"
+  rm -rf "$DB_ROOT/preflight-online-smoke"
+  "$PYTHON" "$LIB/check_online_smoke.py" "$ONLINE/results/2M/T2/turn_vdn" \
+    --output "$PREFLIGHT_WORK_DIR/online_smoke_report.json"
   pass 5
 fi
 

@@ -2,7 +2,9 @@
 """One run's standard summary, run_summary.json beside the run: the numbers 12_report.py compares, so every batch
 is read out the same way.
 
-  run_summary.py --prices PRICES --q-bar-file QBAR [--beta-star B] [--modes read,write] RUN_DIR...
+  run_summary.py [--prices PRICES --q-bar-file QBAR] [--beta-star B] [--modes read,write] RUN_DIR...
+
+Without --prices and --q-bar-file a run gets no "priced" block, only the rest (metrics, physical, decisions).
 
 For each run directory (<tag>-<priority>-<W>/T<T>-l1<MiB>-k<K>/<ops>M/T<T>/<arm>, the layout run_block.sh writes):
   status      ok, or why the run is not scored: "fallback: <reason>" (the plugin refused its config or weights),
@@ -18,6 +20,15 @@ For each run directory (<tag>-<priority>-<W>/T<T>-l1<MiB>-k<K>/<ops>M/T<T>/<arm>
               merge price and input bytes over the run, and the bytes still owed per start level when the run
               ended (the drain's merges). own_prices_match says whether a controller run was charged the same
               prices (its plugin_config.json) as it is priced with here.
+  physical    no calibration needed (a diagnostic, not the learners' cost): the measured phase's wall seconds, the
+              background seconds (every flush and merge, clipped to measure_start..drain_end, so the drain's merges
+              count), the in-store foreground seconds (Gets and Puts at RocksDB's own timers, scans at db_bench's,
+              the write stall taken off), the held byte-
+              seconds (H over measure_start..drain_start), and per priority J_phys per operation = beta_R p wall/N +
+              beta_W p bg/N + beta_S c_s held/N with the contract's core price p and storage price c_s
+              (J_phys_instore the same with the in-store seconds in place of wall)
+  pricing     "online" when the run priced itself online (metadata online_prices=1): then its own prices are not
+              the calibration's and own_prices_match is None, not a problem; else "calibrated"
   decisions   a turn_vdn run's K per turn (path = most common per 100 turns, end = most common in the last
               quarter), each learning level's multiplier path and end, and the trainer's lag (s from the host
               log's last write to the trainer's summary)
@@ -176,6 +187,75 @@ def price(run: Path, cfg: dict, ops_m: int) -> dict:
                 drain_bytes=drain_bytes(recs, ops_m))
 
 
+def physical(recs: list[dict], row: dict, contract: dict, modes: list[str], beta_star: float) -> dict | None:
+    """The run's cost from measured time and bytes alone (no machine calibration): see the module's docstring.
+    None when the host log lacks a measure_start, drain_start or drain_end stamp."""
+    at = {}
+    for r in recs:
+        if r.get("type") == "stamp" and r.get("name") in ("measure_start", "drain_start", "drain_end"):
+            at.setdefault(r["name"], r)
+    if len(at) != 3:
+        return None
+    t0, t1, t2 = (at[k]["t_us"] for k in ("measure_start", "drain_start", "drain_end"))
+    n = at["drain_start"]["op"] - at["measure_start"]["op"]
+    if n <= 0 or t1 <= t0:
+        return None
+    begin, bg, bg_drain, jobs = {}, 0.0, 0.0, 0
+    for r in recs:
+        kind = r.get("type")
+        if kind in ("flush_begin", "job_begin"):
+            begin[(kind[:-6], r.get("job"))] = r["t_us"]
+        elif kind in ("flush_end", "job_end"):
+            if kind == "job_end" and r.get("ok") not in (True, 1, "true", "1"):
+                continue
+            b = begin.pop((kind[:-4], r.get("job")), None)
+            if b is None:
+                continue
+            lo, hi = max(b, t0), min(r["t_us"], t2)
+            if hi > lo:
+                bg += (hi - lo) / 1e6
+                bg_drain += max(0, hi - max(lo, t1)) / 1e6
+                jobs += 1
+    samples = sorted((r["t_us"], r["h"]) for r in recs if "h" in r and "t_us" in r
+                     and r.get("type") in ("h", "stamp") and isinstance(r["h"], (int, float)))
+    held, h_now, t_prev = 0.0, None, t0   # H is a step function: each sample holds until the next
+    for t, h in samples:
+        if t <= t0:
+            h_now = h
+            continue
+        if t >= t1:
+            break
+        if h_now is not None:
+            held += h_now * (t - t_prev) / 1e6
+        h_now, t_prev = h, t
+    if h_now is not None:
+        held += h_now * (t1 - t_prev) / 1e6
+    def num(key):
+        x = row.get(key)
+        return float(x) if isinstance(x, (int, float)) and math.isfinite(x) else None
+    # RocksDB's own Get and Write timers (a Write's includes its stall, taken off), a scan at db_bench's latency
+    # (RocksDB times only its Seek, not its Nexts); None when a timer an operation needs is missing.
+    terms = [(num("get_operations"), num("get_latency_internal_avg_us")),
+             (num("put_operations"), num("write_latency_internal_avg_us")),
+             (num("scan_operations"), num("scan_latency_avg_us"))]
+    stall = num("stall_seconds") or 0.0
+    instore = None
+    if all(n_ is not None and (n_ == 0 or us is not None) for n_, us in terms):
+        instore = max(0.0, sum(n_ * us for n_, us in terms if n_) / 1e6 - stall)
+    p, cs = contract["prices"]["price_per_core_second"], contract["prices"]["storage_price_per_byte_second"]
+    wall = (t1 - t0) / 1e6
+    out = dict(ops=n, wall_s=wall, bg_s=bg, bg_drain_s=bg_drain, jobs=jobs, fg_in_store_s=instore, stall_s=stall,
+               held_byte_s=held, p_dev=p, c_s=cs, J_phys_per_op={}, J_phys_instore_per_op={}, parts={})
+    for mode in modes:
+        bw, br, bs = research_objective.mode_weights(contract, mode, beta_star)
+        parts = dict(foreground=br * p * wall / n, background=bw * p * bg / n, space=bs * cs * held / n)
+        out["parts"][mode] = parts
+        out["J_phys_per_op"][mode] = sum(parts.values())
+        out["J_phys_instore_per_op"][mode] = (None if instore is None
+                                              else br * p * instore / n + parts["background"] + parts["space"])
+    return out
+
+
 def decisions(run: Path) -> dict:
     cfg = json.loads((run / "plugin_config.json").read_text())
     acting = int(cfg.get("turn_acting") or 1)
@@ -193,7 +273,7 @@ def decisions(run: Path) -> dict:
     return out
 
 
-def summarize(run: Path, prices: dict, qbar: dict, beta_star: float, modes: list[str]) -> dict:
+def summarize(run: Path, prices: dict | None, qbar: dict | None, beta_star: float, modes: list[str]) -> dict:
     m = CELL.search(run.as_posix())
     if not m:
         raise ValueError(f"{run}: not <tag>-<priority>-<W>/T<T>-l1<MiB>-k<K>/<ops>M/T<T>/<arm>")
@@ -219,15 +299,21 @@ def summarize(run: Path, prices: dict, qbar: dict, beta_star: float, modes: list
         out["identity"][key] = f.read_text().strip() if f.exists() else None
     contract, _ = research_objective.load_contract()
     own = json.loads((run / "plugin_config.json").read_text()) if (run / "plugin_config.json").exists() else None
-    out["priced"] = {}
-    for mode in (modes if own is None else [cell["mode"]]):
-        cfg = price_config(prices, contract, mode, beta_star, qbar[cell["workload"]])
-        res = price(run, cfg, cell["ops_m"])
-        if own is not None:
-            res["own_prices_match"] = sig(own) == res["sig"]
-            if not res["own_prices_match"]:
-                problems.append(f"{mode}: charged prices {sig(own)}, priced with {res['sig']}")
-        out["priced"][mode] = res
+    online = meta.get("online_prices") == "1"
+    out["pricing"] = "online" if online else "calibrated"
+    own_modes = modes if own is None else [cell["mode"]]
+    out["physical"] = physical(rows(run / "host_log.jsonl"), row, contract, own_modes, beta_star) \
+        if (run / "host_log.jsonl").exists() else None
+    if prices is not None and qbar is not None:
+        out["priced"] = {}
+        for mode in own_modes:
+            cfg = price_config(prices, contract, mode, beta_star, qbar[cell["workload"]])
+            res = price(run, cfg, cell["ops_m"])
+            if own is not None:
+                res["own_prices_match"] = None if online else sig(own) == res["sig"]
+                if res["own_prices_match"] is False:
+                    problems.append(f"{mode}: charged prices {sig(own)}, priced with {res['sig']}")
+            out["priced"][mode] = res
     if own is not None and own.get("mode") == "turn":
         out["decisions"] = decisions(run)
     out["problems"] = problems
@@ -296,14 +382,17 @@ def _one(job):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--prices", type=Path, required=True, help="the machine's prices file (schema 6)")
-    ap.add_argument("--q-bar-file", type=Path, required=True, help='the machine\'s q-bar per workload {"W1": ops/s}')
+    ap.add_argument("--prices", type=Path, help="the machine's prices file (schema 6); without it no priced block")
+    ap.add_argument("--q-bar-file", type=Path, help='the machine\'s q-bar per workload {"W1": ops/s}')
     ap.add_argument("--beta-star", type=float, default=10.0)
     ap.add_argument("--modes", default="read,write", help="the priorities a native is priced at, comma-separated")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("runs", nargs="+", type=Path)
     a = ap.parse_args()
-    prices, qbar = json.loads(a.prices.read_text()), json.loads(a.q_bar_file.read_text())
+    if (a.prices is None) != (a.q_bar_file is None):
+        ap.error("--prices and --q-bar-file go together")
+    prices = json.loads(a.prices.read_text()) if a.prices else None
+    qbar = json.loads(a.q_bar_file.read_text()) if a.q_bar_file else None
     modes = [m for m in a.modes.split(",") if m]
     jobs = [(str(r.resolve()), prices, qbar, a.beta_star, modes) for r in a.runs]
     bad = 0

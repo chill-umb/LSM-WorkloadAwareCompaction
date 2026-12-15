@@ -25,6 +25,7 @@ run's own logs or the machine's calibration (plugin_config.json).
 from __future__ import annotations
 
 import bisect
+import copy
 import math
 
 import numpy as np
@@ -52,6 +53,17 @@ def l0_read_parts(pricing, block: dict) -> tuple[float, float]:
     return pricing.beta_r * lin, pricing.beta_r * hst
 
 
+def l0_read_counts(block: dict) -> dict:
+    """L0's raw read counts of one turn by step type (online prices: the
+    prior keeps counts and prices them with the current prices): probe,
+    block, seek, reopen, and hidden steps as step."""
+    out = {"probe": 0.0, "block": 0.0, "seek": 0.0, "reopen": 0.0}
+    for name, x in LINEAR_READS.items():
+        out[x] += float(block[name][0])
+    out["step"] = float(block[H_KEY][0])
+    return out
+
+
 def window_inputs(pricer, lo: int, hi: int) -> dict:
     """The L0 prior's and bill's inputs of the host-log window (lo, hi), the
     one merge_prices prices: flush bytes and files, the L0 -> L1 jobs that
@@ -76,6 +88,7 @@ def window_inputs(pricer, lo: int, hi: int) -> dict:
               if ("t_us" in a and "t_us" in b) else None)
     return {"flush_bytes": flush_bytes, "flush_files": flush_files, "l0_jobs": l0_jobs,
             "s0_done": sum(jb.s for jb in l0_jobs), "rho": cm.rho_of(pricer.p.v2, counts, ops),
+            "rho_counts": {x: float(counts[x]) / ops for x in cm.STEP_TYPES},
             "turn_ops": float(ops), "turn_s": turn_s}
 
 
@@ -99,10 +112,24 @@ class L0PriorV2:
     empty, put the reference at 4 files where L0 held about 1.
     """
 
-    def __init__(self, pricing, half_life: float = 16.0):
+    def __init__(self, pricing, half_life: float = 16.0, raw_counts: bool = False,
+                 duty_cap: bool = False, fg_threads: float = 1.0):
+        """raw_counts (online prices): the read EMAs are kept as counts and
+        priced at the current prices in predict_turn_cost, so a price change
+        reprices the whole history; duty_cap: the interference is scaled down
+        when the foreground's priced busy share exceeds fg_threads. Both off:
+        the original curve, unchanged."""
         if not (math.isfinite(half_life) and half_life > 0):
             raise ValueError(f"half_life must be finite and > 0, not {half_life!r}")
+        if not (math.isfinite(fg_threads) and fg_threads > 0):
+            raise ValueError(f"fg_threads must be finite and > 0, not {fg_threads!r}")
         self.p = pricing
+        self.raw_counts = bool(raw_counts)
+        self.duty_cap = bool(duty_cap)
+        self.fg_threads = float(fg_threads)
+        self.l0_cnt_ema = {x: 0.0 for x in ("probe", "block", "seek", "reopen", "step")}
+        self.rho_cnt_ema = {x: 0.0 for x in cm.STEP_TYPES}
+        self.has_raw_counts = False
         self.alpha = 1.0 - 0.5 ** (1.0 / half_life)
         self.turns = 0
         self.r0_lin = self.r0_hst = self.nq = self.k_ema = self.i0 = 0.0
@@ -143,11 +170,22 @@ class L0PriorV2:
 
     def update(self, k_now: float, n_l0_obs: float, m1_c1: float, r0_lin_turn: float,
                r0_hst_turn: float, flush_bytes: float, flush_files: int, l0_jobs: list,
-               rho_turn: dict, turn_ops: float = 64000.0, turn_s: float | None = None) -> None:
+               rho_turn: dict, turn_ops: float = 64000.0, turn_s: float | None = None,
+               l0_counts: dict | None = None, rho_counts: dict | None = None) -> None:
         """One priced turn at trigger k_now with n_l0_obs L0 files (those not
         being merged) at its end; turn_ops and turn_s are its operations and
-        wall seconds (turn_s None: turn_ops / q_bar)."""
+        wall seconds (turn_s None: turn_ops / q_bar). With raw_counts,
+        l0_counts (l0_read_counts) and rho_counts (window_inputs) are
+        required."""
         self.turns += 1
+        if self.raw_counts:
+            if l0_counts is None or rho_counts is None:
+                raise ValueError("raw_counts needs l0_counts and rho_counts every turn")
+            for x in self.l0_cnt_ema:
+                self.l0_cnt_ema[x] = self._ema(self.l0_cnt_ema[x], float(l0_counts.get(x, 0.0)))
+            for x in cm.STEP_TYPES:
+                self.rho_cnt_ema[x] = self._ema(self.rho_cnt_ema[x], float(rho_counts.get(x, 0.0)))
+            self.has_raw_counts = True
         self.m1_c1 = float(m1_c1)
         self.r0_lin = self._ema(self.r0_lin, r0_lin_turn)
         self.r0_hst = self._ema(self.r0_hst, r0_hst_turn)
@@ -199,18 +237,41 @@ class L0PriorV2:
         n_ref = max(0.5, self.n_obs_ema)
         n_k = max(0.5, nq + self._n_cycle(K))
         rho_k = n_k / n_ref
-        r0 = self.r0_lin * rho_k + self.r0_hst * rho_k * rho_k
+        if self.raw_counts and self.has_raw_counts:
+            base, br = self.p.v2.base, self.p.beta_r
+            c = self.l0_cnt_ema
+            r0_lin = br * sum(base[x] * c[x] for x in ("probe", "block", "seek", "reopen"))
+            r0_hst = br * base["step"] * c["step"]
+            rho = {x: base[x] * self.rho_cnt_ema[x] for x in cm.STEP_TYPES}
+        else:
+            r0_lin, r0_hst, rho = self.r0_lin, self.r0_hst, self.rho
+        r0 = r0_lin * rho_k + r0_hst * rho_k * rho_k
         if not self.has_flush or self.i0 <= 0 or self.f_bytes <= 0 or self.m1_c1 <= 0:
             return (r0, r0, 0.0, 0.0)
         v2, p = self.p.v2, self.p
         tau, y, t_dev = self._merge_stats(K)
 
         def interference(types) -> float:
-            return p.q_bar * sum(self.rho[x] * (v2.kappa_b[x] * y + v2.kappa_j[x]["l0"] * t_dev)
+            return p.q_bar * sum(rho[x] * (v2.kappa_b[x] * y + v2.kappa_j[x]["l0"] * t_dev)
                                  for x in types)
         direct = p.beta_w * tau
         interf = p.beta_r * interference(cm.READ_TYPES) + p.beta_w * interference(cm.WRITE_TYPES)
+        if self.duty_cap:
+            # The foreground's priced busy share (core-seconds per second);
+            # interference cannot slow more than the foreground threads run.
+            fg_duty = p.q_bar * sum(rho[x] for x in cm.STEP_TYPES) / v2.p_dev
+            if fg_duty > self.fg_threads:
+                interf *= self.fg_threads / fg_duty
         return (r0 + direct + interf, r0, direct, interf)
+
+    def snapshot(self) -> "L0PriorV2":
+        """A copy of the curve's state (its own dicts), to price later with
+        other prices (online prices' hold repricing)."""
+        snap = copy.copy(self)
+        snap.rho = dict(self.rho)
+        snap.l0_cnt_ema = dict(self.l0_cnt_ema)
+        snap.rho_cnt_ema = dict(self.rho_cnt_ema)
+        return snap
 
 
 class L0OwedCleanBill:

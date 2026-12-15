@@ -1,7 +1,8 @@
 """lib/run_summary.py: one run's standard summary. The pricing on a real (thinned) 2M host log: its 16 parts add up
 to the priced J and the drain's bytes are found; the price set is the one plugin_config.compose gives a turn_vdn
 arm; the cross-run sums (clean-up at the run's own or the pooled price, true cost, time view) on hand-made numbers;
-the status of a run that was not scored; the decision summary; the cell from the path."""
+the status of a run that was not scored; the decision summary; the cell from the path; the physical block (no
+calibration) on a hand-made host log and on the real one, a run summarized without prices, an online-priced run."""
 import gzip
 import importlib.util
 import json
@@ -117,6 +118,70 @@ class CrossRunTest(unittest.TestCase):
         self.assertAlmostEqual(t["wall"], 500.0)
 
 
+def host_log(extra=()):
+    """A hand-made host log: measured phase 0..10 s, drain 10..12 s, H 100 then 300 bytes from 4 s, a flush
+    from -1 s to 1 s (half of it measured), a merge 9..11 s (1 s of it in the drain), a failed merge and a job
+    whose begin is not in the log (neither counted)."""
+    s = 1_000_000
+    recs = [{"type": "header", "schema": 4},
+            {"type": "flush_begin", "job": 1, "t_us": -1 * s},
+            {"type": "stamp", "name": "measure_start", "t_us": 0, "op": 0, "h": 100},
+            {"type": "flush_end", "job": 1, "t_us": 1 * s},
+            {"type": "h", "t_us": 1 * s, "h": 100},
+            {"type": "h", "t_us": 4 * s, "h": 300},
+            {"type": "job_begin", "job": 2, "t_us": 9 * s},
+            {"type": "job_begin", "job": 3, "t_us": 9 * s},
+            {"type": "job_end", "job": 3, "t_us": 9.5 * s, "ok": 0},
+            {"type": "job_end", "job": 9, "t_us": 9.5 * s, "ok": 1},
+            {"type": "stamp", "name": "drain_start", "t_us": 10 * s, "op": 1000, "h": 300},
+            {"type": "job_end", "job": 2, "t_us": 11 * s, "ok": 1},
+            {"type": "h", "t_us": 11 * s, "h": 50},
+            {"type": "stamp", "name": "drain_end", "t_us": 12 * s, "op": 1000, "h": 50}, *extra]
+    return recs
+
+
+class PhysicalTest(unittest.TestCase):
+    ROW = {"get_operations": 600.0, "get_latency_internal_avg_us": 1000.0, "put_operations": 400.0,
+           "write_latency_internal_avg_us": 5000.0, "scan_operations": 0.0, "scan_latency_avg_us": float("nan"),
+           "stall_seconds": 1.0}
+
+    def test_times_bytes_and_the_cost_per_operation(self):
+        ph = RS.physical(host_log(), self.ROW, CONTRACT, ["read", "write"], 10)
+        self.assertEqual((ph["ops"], ph["jobs"]), (1000, 2))
+        self.assertAlmostEqual(ph["wall_s"], 10.0)
+        self.assertAlmostEqual(ph["bg_s"], 1.0 + 2.0)         # the flush's measured half + the merge to its end
+        self.assertAlmostEqual(ph["bg_drain_s"], 1.0)
+        self.assertAlmostEqual(ph["held_byte_s"], 100 * 4 + 300 * 6)
+        self.assertAlmostEqual(ph["fg_in_store_s"], 0.6 + 2.0 - 1.0)   # Gets + Puts - the stall; no scans
+        p, cs = CONTRACT["prices"]["price_per_core_second"], CONTRACT["prices"]["storage_price_per_byte_second"]
+        for mode, (bw, br, bs) in (("read", (1, 10, 1)), ("write", (10, 1, 1))):
+            want = (br * p * 10.0 + bw * p * 3.0 + bs * cs * 2200) / 1000
+            self.assertAlmostEqual(ph["J_phys_per_op"][mode], want, delta=1e-12 * want)
+            self.assertAlmostEqual(sum(ph["parts"][mode].values()), want, delta=1e-12 * want)
+            self.assertAlmostEqual(ph["J_phys_instore_per_op"][mode], want - br * p * (10.0 - 1.6) / 1000,
+                                   delta=1e-12 * want)
+
+    def test_a_missing_timer_or_stamp(self):
+        row = dict(self.ROW, scan_operations=5.0)             # scans ran but their latency is missing
+        self.assertIsNone(RS.physical(host_log(), row, CONTRACT, ["read"], 10)["fg_in_store_s"])
+        self.assertIsNone(RS.physical(host_log(), row, CONTRACT, ["read"], 10)["J_phys_instore_per_op"]["read"])
+        self.assertIsNone(RS.physical([r for r in host_log() if r.get("name") != "drain_end"], self.ROW, CONTRACT,
+                                      ["read"], 10))
+
+    def test_on_the_real_host_log(self):
+        with gzip.open(FIXTURE, "rt") as fh:
+            recs = [json.loads(x) for x in fh if x.strip()]
+        ph = RS.physical(recs, {}, CONTRACT, ["write"], 10)
+        self.assertEqual(ph["ops"], 2_000_000)
+        self.assertAlmostEqual(ph["wall_s"], (204423511298 - 204397288224) / 1e6)
+        self.assertGreater(ph["bg_s"], 0)
+        self.assertGreater(ph["bg_drain_s"], 0)
+        self.assertLess(ph["bg_drain_s"], ph["bg_s"])
+        self.assertGreater(ph["held_byte_s"], 20.8e9 * ph["wall_s"])   # H stays above 20.8 GB in this run
+        self.assertLess(ph["held_byte_s"], 21.1e9 * ph["wall_s"])
+        self.assertIsNone(ph["fg_in_store_s"])
+
+
 class RunTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -145,6 +210,38 @@ class RunTest(unittest.TestCase):
         self.assertNotIn("priced", out)
         with self.assertRaisesRegex(ValueError, "not <tag>"):
             RS.summarize(Path(self.tmp.name), PRICES6, {}, 10, ["read"])
+
+    def completed_run(self, online: str, real_log=False):
+        (self.rundir / "COMPLETED").touch()
+        (self.rundir / "metadata.env").write_text(
+            f"arm=turn_vdn\nsize_ratio=5\nmax_bytes_for_level_base={256 * 2 ** 20}\n"
+            f"level0_file_num_compaction_trigger=8\nonline_prices={online}\n")
+        if real_log:
+            with gzip.open(FIXTURE, "rb") as src, open(self.rundir / "host_log.jsonl", "wb") as dst:
+                shutil.copyfileobj(src, dst)
+        else:
+            (self.rundir / "host_log.jsonl").write_text("".join(json.dumps(r) + "\n" for r in host_log()))
+        (self.rundir / "plugin_config.json").write_text(json.dumps({"mode": "hold", "c_w": 1.0}))
+
+    def test_without_prices_a_run_gets_no_priced_block(self):
+        self.completed_run("0")
+        out = RS.summarize(self.rundir, None, None, 10, ["read", "write"])
+        self.assertEqual((out["status"], out["pricing"]), ("ok", "calibrated"))
+        self.assertNotIn("priced", out)
+        self.assertEqual(set(out["physical"]["J_phys_per_op"]), {"read"})   # a controller run: its own priority
+        self.assertEqual(out["problems"], [])
+
+    @unittest.skipUnless(has_learner(), "the learner's pricer needs torch")
+    def test_an_online_priced_run_is_not_a_price_mismatch(self):
+        self.completed_run("1", real_log=True)
+        out = RS.summarize(self.rundir, PRICES6, {"W1": 50000.0}, 10, ["read"])
+        self.assertEqual(out["pricing"], "online")
+        self.assertIsNone(out["priced"]["read"]["own_prices_match"])
+        self.assertEqual(out["problems"], [])
+        self.completed_run("0", real_log=True)
+        out = RS.summarize(self.rundir, PRICES6, {"W1": 50000.0}, 10, ["read"])
+        self.assertIs(out["priced"]["read"]["own_prices_match"], False)
+        self.assertEqual(len(out["problems"]), 1)
 
     def test_the_decisions(self):
         (self.rundir / "plugin_config.json").write_text(json.dumps({"turn_acting": 3}))

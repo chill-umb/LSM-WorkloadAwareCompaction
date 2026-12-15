@@ -112,6 +112,7 @@ from __future__ import annotations
 import bisect
 import math
 import random
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -532,11 +533,14 @@ class LevelBillsTrainer(TurnTrainer):
             self.log.close()
             raise ValueError(problem)
         if on3 == 1:
-            self.b3 = LB3.Bill3Run(learning, out_floor=floor3 == 1, a4_form=a4, owed=owed3, a3=a3 == 1,
-                                   st_trap=None if trap3 is None else float(trap3),
+            # the replay of online prices (deep_reprice) builds a fresh run with the same arguments
+            self.b3_args = dict(out_floor=floor3 == 1, a4_form=a4, owed=owed3, a3=a3 == 1,
+                                st_trap=None if trap3 is None else float(trap3),
+                                m_scope=m_scope3, l1_m0_baseline_turns=m0_tau3)
+            self.b3_probe = probe3 == 1
+            self.b3 = LB3.Bill3Run(learning, **self.b3_args,
                                    probe_price=(self.pricer.p.beta_r * self.pricer.p.v2.base["probe"]
-                                                if probe3 == 1 else None),
-                                   m_scope=m_scope3, l1_m0_baseline_turns=m0_tau3)
+                                                if probe3 == 1 else None))
             self.b3_new = owed3 != "decided" or a3 == 1 or trap3 is not None or probe3 == 1
             # the read model (level_bill3_a4 "model"): follows the real tree, forecasts a level's size change
             # (read_model_live 1: built from the run's own host log, live_read_model.py)
@@ -767,6 +771,129 @@ class LevelBillsTrainer(TurnTrainer):
             self.l0_prior_raw = [0.0] * len(k_rungs)
             self.l0_prior_score = [0.0] * len(k_rungs)
             self.l0_lspread = 1.0
+        # Online prices (zero calibration, phase 2; spec 2026-12-15 with its
+        # changes after gate zcgate-20261215): opt-in. Every turn's prices come
+        # from the run's own host log (online_prices.py); L0's curve keeps
+        # counts, and its stored turns and holds are repriced at each L0
+        # refresh. The deep levels (turn_target_rungs 1 on Bill3r): every
+        # priced turn's inputs are kept and,
+        # at each deep refresh, Bill3r, the merge prior's tracker, every
+        # stored hold, the spreads and the prior at each earlier refresh are
+        # replayed from the start at the current prices (deep_reprice).
+        # Refused: the read model's bill (level_bill3_a4 'model'). Deep levels
+        # that learn without target rungs, and design 2, cannot meet L0 on
+        # target rungs (TurnTrainer: acting 1 or turn_target_rungs 1, which
+        # needs Bill3r).
+        op = settings.get("online_prices", 0)
+        if isinstance(op, bool) or op not in (0, 1):
+            self.log.close()
+            raise ValueError(f"online_prices must be 0 or 1, not {op!r}")
+        self.online = None
+        self.l0_raw = []         # online: each priced L0 turn's raw inputs, in order
+        self.l0_raw_holds = []   # online: (first index, turns, k_held, is_stay, may use, t_end)
+        self.deep_raw = []       # online, deep: each priced turn's inputs to Bill3r and the holds, in order
+        self.deep_refreshes = {}  # online, deep: refresh turn -> (L0's spread then, {level: read prior / step price})
+        self.b3_start = None     # online, deep: Bill3Run.start's arguments
+        self.quiet = False       # a replay: nothing logged, the live read models not fed
+        if op == 1:
+            deep = [j for j in range(1, self.acting) if self.learns(j)]
+            problem = None
+            if not self.l0_target_rungs:
+                problem = "online_prices 1 needs L0's learner on target rungs (turn_l0_target_rungs 1)"
+            elif self.b2 is not None or (deep and not self.target_rungs):   # unreachable today, kept as a guard
+                problem = (f"online_prices 1 reprices the deep levels on target rungs with Bill3r only; "
+                           f"learning deep levels {deep} would learn from holds priced at earlier prices")
+            elif self.b3 is not None and self.rm is not None:
+                problem = "online_prices 1 does not reprice the read model's bill (level_bill3_a4 'model')"
+            if problem:
+                self.log.close()
+                raise ValueError(problem)
+            from learner.online_prices import OnlinePriceEstimator
+            p0 = self.pricer.p
+            self.online = OnlinePriceEstimator(p_dev=p0.v2.p_dev, c_s=p0.c_s, beta_w=p0.beta_w,
+                                               beta_r=p0.beta_r, beta_s=p0.beta_s,
+                                               n_win=p0.v2.n_win)
+            self.l0_prior = L0P.L0PriorV2(self.pricer.p, half_life=self.l0s["l0_prior_half_life"],
+                                          raw_counts=True, duty_cap=True)
+
+    def before_price(self, bounds: tuple, line) -> None:
+        """Online prices: the turn's records feed the estimator, and its
+        prices price this window and everything after it."""
+        if self.online is None:
+            return
+        pr = self.pricer
+        if pr.schema is None or int(pr.schema) < 5 or pr.cost_stride <= 0:
+            raise SystemExit("online_prices 1 needs host log schema >= 5 with "
+                             "--rl_cost_sample_stride > 0")
+        if self.online.fg.clk_ns <= 0:
+            self.online.fg.clk_ns = float(pr.cost_clk_ns)
+        new_p = self.online.update_turn(pr.recs, pr.names, bounds[0], bounds[1])
+        pr.set_pricing(new_p)
+        if self.l0_target_rungs:
+            self.l0_prior.p = new_p
+        self.c_set = self.online.current_c_set()
+        if self.b3 is not None and self.b3_probe:
+            self.set_probe_price()
+
+    def set_probe_price(self) -> None:
+        """Bill3r's probe account (level_bill3_probe 1) at the current prices."""
+        pp = self.pricer.p.beta_r * self.pricer.p.v2.base["probe"]
+        self.b3.probe_price = pp
+        for bill in self.b3.bills.values():
+            bill.probe_price = pp
+
+    def l0_reprice(self) -> None:
+        """Online prices: every stored L0 turn's bill and forecast at the
+        current prices (its merges re-priced from the host log, its reads from
+        their counts, its forecast from the curve's state at that turn), then
+        the holds, the spread and the bill's running price per merged byte
+        rebuilt from them, so the fit sees one price vector."""
+        from learner.turn_trainer import merge_prices
+        p = self.pricer.p
+        base, br = p.v2.base, p.beta_r
+        p_l0, init = 0.0, False
+        for r in self.l0_raw:
+            m0 = float(merge_prices(self.pricer, r["lo"], r["hi"]).get(0, [0.0, 0.0])[0])
+            c = r["l0c"]
+            r_lin = br * sum(base[x] * c[x] for x in ("probe", "block", "seek", "reopen"))
+            r_hst = br * base["step"] * c["step"]
+            snap = r["snap"]
+            snap.p = p
+            if r["s0"] > 0:
+                cur = m0 / r["s0"]
+                p_l0 = cur if not init else 0.85 * p_l0 + 0.15 * cur
+                init = True
+                p_use = p_l0
+            elif not init and snap.has_flush and snap.i0 > 0:
+                _, _, direct, interf = snap.predict_turn_cost(r["k"])
+                p_use = (direct + interf) / snap.i0
+            else:
+                p_use = p_l0
+            r["bill"] = r_lin + r_hst + m0 + r["db0"] * p_use
+            r["pred"] = snap.predict_turn_cost(r["k"])[0]
+        lr = self.l0_learner
+        lr.holds = []
+        spread = L0P.L0Spread(self.l0s["l0_hold_turns"])
+        for r in self.l0_raw:
+            spread.add_turn(r["bill"])
+        for i0, n, k_held, is_stay, may_use, t_end in self.l0_raw_holds:
+            seg = self.l0_raw[i0:i0 + n]
+            b_bar = sum(r["bill"] for r in seg) / n
+            pred_bar = sum(r["pred"] for r in seg) / n
+            spread.add_hold(b_bar, int(round(k_held)), is_stay)
+            if may_use and math.isfinite(b_bar) and math.isfinite(pred_bar):
+                lr.add_hold(k_held, b_bar, n, t_end, -pred_bar)
+        self.l0_spread = spread
+        if self.l0_bill is not None:
+            self.l0_bill.p_l0_per_s, self.l0_bill.p_l0_init = p_l0, init
+        nb = len(self.l0_buf)
+        if nb:
+            self.l0_buf = [(k, dict(q, bill=r["bill"]), r["pred"])
+                           for (k, q, _), r in zip(self.l0_buf, self.l0_raw[-nb:])]
+
+    def emit(self, record: dict) -> None:
+        if not self.quiet:
+            super().emit(record)
 
     def learns(self, j: int) -> bool:
         """Level j learns from holds: a slow level, or (level_bill3 1) a level
@@ -824,6 +951,9 @@ class LevelBillsTrainer(TurnTrainer):
                 raise SystemExit(f"turn {line.t}'s C has no L1 and L2 targets: Bill3r needs T")
             self.b3.start(line.B, self.line_targets(line), self.decided_sizes(line), C[2] / C[1],
                           Cn=[float(v) for v in C])
+            if self.online is not None:
+                self.b3_start = (list(line.B), self.line_targets(line), self.decided_sizes(line),
+                                 C[2] / C[1], [float(v) for v in C])
             if self.target_rungs:
                 self.merge_tracker = DP.MergePriorTracker(self.b3_levels, len(line.B), C[2] / C[1])
                 sx = self.slow_x.get(line.t)
@@ -843,11 +973,13 @@ class LevelBillsTrainer(TurnTrainer):
                              "needs the decided sizes")
         return {j: float(line.C[j]) * float(r[j]) for j in self.b3_levels}
 
-    def bill3_turn(self, prev, line, price: dict, reads: dict) -> None:
+    def bill3_turn(self, prev, line, price: dict, reads: dict, sizes: list | None = None) -> None:
         """Bill3r's parts of the turn `line` closes, for every learning level;
-        after debt_change, whose rebuilt sizes are the turn's end."""
+        after debt_change, whose rebuilt sizes are the turn's end (a replay
+        gives them: `sizes`)."""
         lo, hi = price["bounds"]
-        n = len(self.sizes.sizes)
+        sizes = self.sizes.sizes if sizes is None else sizes
+        n = len(sizes)
         paid, moved, fed = level_flows(self.pricer, lo, hi, price.get("merges", {}), n)
         mergeout = merge_sources(self.pricer, lo, hi, n)
         R, H = TL.read_cells(self.pricer.p, reads)
@@ -859,7 +991,7 @@ class LevelBillsTrainer(TurnTrainer):
         if self.rm is not None:           # the read model follows the turn's real flushes and merges
             qs["model_move"] = self.read_model_turn(prev, line, lo, hi, reads, C)
         Cn = [float(v) for v in line.C]
-        out, st = self.b3.add(line.t, self.sizes.sizes, C, cs, paid, moved, fed, mergeout, R, H, Cn=Cn, **qs)
+        out, st = self.b3.add(line.t, sizes, C, cs, paid, moved, fed, mergeout, R, H, Cn=Cn, **qs)
         if self.rm is not None and self.rm_live and self.rm.tree is not None and self.rm.tree[0] == line.t:
             x = self.rm.x                 # the live read model built its tree this turn: its health
             self.emit({"type": "read_model", "t": line.t, "edits": len(x.edits), "rows": self.rm.fitted,
@@ -879,7 +1011,7 @@ class LevelBillsTrainer(TurnTrainer):
                 rec["tm"] = None                 # the move never ends (f = 0): Yeff = 0
             self.emit(rec)
         if self.target_rungs:
-            if self.prior_rm is not None:
+            if self.prior_rm is not None and not self.quiet:   # price-free: a replay leaves it as it is
                 seeks = [float(v) for v in reads["seeks"]]
                 scans = max(seeks[1:]) if len(seeks) > 1 else 0.0
                 self.prior_rm.turn(line.t, self.pricer.recs[self.prior_rm_cursor:hi], line.op0, line.op1, scans)
@@ -1043,10 +1175,117 @@ class LevelBillsTrainer(TurnTrainer):
                 if self.deep_slow_min_scale > 0.0:
                     ss = [max(v, self.deep_slow_min_scale) for v in ss]
                 self.slow_mean[j], self.slow_scale[j] = sm, ss
-                self.centre[j] = self.b_stats[j].mean[0] if self.b_stats[j].n else 0.0
-                self.lspread[j] = self.deep_spread_turn(j)
             elif self.b_stats[j].n:
                 self.centre[j], self.lspread[j] = reward_scale(self.b_stats[j])
+        if self.target_rungs:
+            self.freeze_deep_spread()
+
+    def freeze_deep_spread(self) -> None:
+        """Target rungs: each deep level's centre and spread from its stats."""
+        for j in range(1, self.acting):
+            self.centre[j] = self.b_stats[j].mean[0] if self.b_stats[j].n else 0.0
+            self.lspread[j] = self.deep_spread_turn(j)
+
+    def deep_reprice(self, t: int) -> None:
+        """Online prices, deep levels: Bill3r, the merge prior's tracker, every
+        stored hold, the deep learners' holds, the spreads and the prior at
+        each earlier refresh, replayed from the first priced turn at the
+        current prices (each turn's merges priced again on the kept host
+        log, its reads from their counts; the read prior rescaled by the step
+        price), so every deep bill and hold the learners see has one price
+        vector. Nothing is logged and the live read models are not fed: they
+        are price-free and stay as they are. Then one deep_reprice line."""
+        if self.b3_start is None or not self.deep_raw:
+            return
+        from learner.turn_trainer import merge_prices
+        clock = time.perf_counter()
+        p = self.pricer.p
+        step_price = p.beta_r * p.v2.base["step"]
+        B0, C0, cs0, T0, Cn0 = self.b3_start
+        spread_live, used = self.spread, 0
+        self.quiet = True
+        try:
+            self.b3 = LB3.Bill3Run(self.b3_levels, **self.b3_args,
+                                   probe_price=p.beta_r * p.v2.base["probe"] if self.b3_probe else None)
+            self.b3.start(B0, C0, cs0, T0, Cn=Cn0)
+            self.b3_turns = {j: {} for j in self.b3_levels}
+            self.merge_tracker = DP.MergePriorTracker(self.b3_levels, len(B0), T0)
+            self.open = [None] * self.acting
+            self.holds = [[] for _ in range(self.acting)]
+            self.b_stats = [Running(1) for _ in range(self.acting)]
+            self.turn_b_stats = [Running(1) for _ in range(self.acting)]
+            self.turn_diff_spread = [DP.LocalDiffSpread() for _ in range(self.acting)]
+            self.hold_diff_spread = [DP.LocalDiffSpread() for _ in range(self.acting)]
+            self.centre = [0.0] * self.acting
+            self.lspread = [1.0] * self.acting
+            self.last_prior_ctx = None
+            zero = [0.0] * len(self.m_rungs)
+            for j in range(1, self.acting):
+                for d in (self.prior_raw, self.prior_delta_merge, self.prior_delta_read, self.prior_money_pt,
+                          self.prior_score):
+                    d[j] = list(zero)
+                lr = self.deep_learners[j]
+                lr.holds = []
+                lr.counts = [0] * lr.n_rungs
+            for r in self.deep_raw:
+                lo, hi = r["bounds"]
+                self.bill3_turn(r["prev"], r["line"], {"bounds": (lo, hi), "merges": merge_prices(self.pricer, lo, hi)},
+                                r["reads"], sizes=r["B"])
+                self.close_holds(r["line"], r["decided"])
+                at = self.deep_refreshes.get(r["line"].t)
+                if at is not None:
+                    spread, sp_then, dr_then = at
+                    self.spread = spread
+                    self.freeze_deep_spread()
+                    for j in self.b3_levels:
+                        dr = dr_then[j] if sp_then == step_price else [
+                            v * step_price / sp_then if sp_then > 0.0 else 0.0 for v in dr_then[j]]
+                        self.deep_prior(j, self.last_prior_ctx, dr)
+                    used += 1
+        finally:
+            self.spread = spread_live
+            self.quiet = False
+        self.emit({"type": "deep_reprice", "t": t, "turns": len(self.deep_raw), "refreshes": used,
+                   "holds": [len(h) for h in self.holds], "secs": time.perf_counter() - clock})
+
+    def deep_prior(self, j: int, ctx: dict | None, dr: list) -> list:
+        """Level j's prior at the context `ctx` (the last priced turn's) with
+        the read part `dr`: the merge part from the tracker, the per-turn
+        score (capped) and its money per turn; returns the raw score."""
+        H = self.deep_prior_horizon
+        if ctx is not None and self.merge_tracker is not None and self.deep_prior_merge:
+            delta_fn = (self.merge_tracker.delta_rungs_v2 if self.deep_prior_merge_mode == "v2"
+                        else self.merge_tracker.delta_rungs)
+            dm = delta_fn(j, self.m_rungs, ctx["B"], ctx["Cn"], ctx["st"], ctx["w"], H=float(H))
+        else:
+            dm = [0.0] * len(self.m_rungs)
+        delta = [a + b for a, b in zip(dm, dr)]
+        self.prior_delta_merge[j] = dm
+        self.prior_delta_read[j] = dr
+        raw = DP.prior_to_per_turn_reward(delta, float(H), self.lspread[j])
+        self.prior_raw[j] = raw
+        if self.deep_prior_cap > 0.0:
+            # the capped score and its money/turn twin stay on one scale
+            if self.deep_prior_cap_anchor == "zero":
+                self.prior_score[j] = DP.cap_scores(raw, self.deep_prior_cap)
+                self.prior_money_pt[j] = [s * self.lspread[j] for s in self.prior_score[j]]
+            else:
+                legal = None
+                if (ctx is not None and j + 1 < len(ctx["C"]) and j + 1 < len(ctx["Cn"])
+                        and ctx["Cn"][j + 1] > 0.0 and self.merge_tracker is not None):
+                    below_T = ctx["C"][j + 1] / ctx["Cn"][j + 1] * self.merge_tracker.T
+                    legal = [m <= below_T + 1e-9 for m in self.m_rungs]
+                self.prior_score[j] = DP.cap_scores(
+                    raw, self.deep_prior_cap, anchor="best", legal=legal)
+                # prior_money_pt stays anchored at the native rung, so the
+                # best-rung shift never leaks into the stored hold priors
+                s_nat = self.prior_score[j][self.native_rung]
+                self.prior_money_pt[j] = [(s - s_nat) * self.lspread[j]
+                                          for s in self.prior_score[j]]
+        else:
+            self.prior_money_pt[j] = DP.prior_money_per_turn(delta, float(H))
+            self.prior_score[j] = raw
+        return raw
 
     def update_deep_target_rungs(self, t: int, redraw: bool) -> None:
         """Recompute matched-horizon calibrated physics prior for all rungs and
@@ -1054,44 +1293,15 @@ class LevelBillsTrainer(TurnTrainer):
         H = self.deep_prior_horizon
         ctx = self.last_prior_ctx
         step_price = self.pricer.p.beta_r * self.pricer.p.v2.base["step"]
+        unit = {}
         for j in self.b3_levels:
-            if ctx is not None and self.merge_tracker is not None:
-                delta_fn = (self.merge_tracker.delta_rungs_v2 if self.deep_prior_merge_mode == "v2"
-                            else self.merge_tracker.delta_rungs)
-                dm = (delta_fn(j, self.m_rungs, ctx["B"], ctx["Cn"], ctx["st"], ctx["w"], H=float(H))
-                      if self.deep_prior_merge else [0.0] * len(self.m_rungs))
-                dr = (DP.phi_read_v3_rungs(self.prior_rm, j, self.m_rungs, ctx["C"], ctx["Cn"],
-                                           ctx["K"], step_price, H=H, scan_share=ctx["scan_share"])
-                      if self.deep_prior_read_model else [0.0] * len(self.m_rungs))
+            if ctx is not None and self.merge_tracker is not None and self.deep_prior_read_model:
+                dr = DP.phi_read_v3_rungs(self.prior_rm, j, self.m_rungs, ctx["C"], ctx["Cn"],
+                                          ctx["K"], step_price, H=H, scan_share=ctx["scan_share"])
             else:
-                dm = [0.0] * len(self.m_rungs)
                 dr = [0.0] * len(self.m_rungs)
-            delta = [a + b for a, b in zip(dm, dr)]
-            self.prior_delta_merge[j] = dm
-            self.prior_delta_read[j] = dr
-            raw = DP.prior_to_per_turn_reward(delta, float(H), self.lspread[j])
-            self.prior_raw[j] = raw
-            if self.deep_prior_cap > 0.0:
-                # the capped score and its money/turn twin stay on one scale
-                if self.deep_prior_cap_anchor == "zero":
-                    self.prior_score[j] = DP.cap_scores(raw, self.deep_prior_cap)
-                    self.prior_money_pt[j] = [s * self.lspread[j] for s in self.prior_score[j]]
-                else:
-                    legal = None
-                    if (ctx is not None and j + 1 < len(ctx["C"]) and j + 1 < len(ctx["Cn"])
-                            and ctx["Cn"][j + 1] > 0.0 and self.merge_tracker is not None):
-                        below_T = ctx["C"][j + 1] / ctx["Cn"][j + 1] * self.merge_tracker.T
-                        legal = [m <= below_T + 1e-9 for m in self.m_rungs]
-                    self.prior_score[j] = DP.cap_scores(
-                        raw, self.deep_prior_cap, anchor="best", legal=legal)
-                    # prior_money_pt stays anchored at the native rung, so the
-                    # best-rung shift never leaks into the stored hold priors
-                    s_nat = self.prior_score[j][self.native_rung]
-                    self.prior_money_pt[j] = [(s - s_nat) * self.lspread[j]
-                                              for s in self.prior_score[j]]
-            else:
-                self.prior_money_pt[j] = DP.prior_money_per_turn(delta, float(H))
-                self.prior_score[j] = raw
+            unit[j] = list(dr)    # a replay rescales it: phi_read_v3_rungs is linear in the step's price
+            raw = self.deep_prior(j, ctx, dr)
             lr = self.deep_learners[j]
             guarded = (redraw and self.deep_ts_require_signal
                        and max(abs(v) for v in self.prior_score[j]) <= 1e-9
@@ -1125,6 +1335,8 @@ class LevelBillsTrainer(TurnTrainer):
                         sd[r] = math.sqrt(max(0.0, float(cov_d[i, i])))
                     rec.update(c_j=c_j, post_mean=[float(v) for v in mu_d], post_std=sd)
                 self.emit(rec)
+        if self.online is not None:
+            self.deep_refreshes[t] = (self.spread, step_price, unit)
         if ctx is not None and self.merge_tracker is not None:
             rm_ready = (not self.deep_prior_read_model
                         or ctx["scan_share"] <= 0.0
@@ -1318,9 +1530,12 @@ class LevelBillsTrainer(TurnTrainer):
         p = self.pricer.p
         win = L0P.window_inputs(self.pricer, lo, hi)
         r_lin, r_hst = L0P.l0_read_parts(p, reads)
+        raw = {}
+        if self.online is not None:
+            raw = {"l0_counts": L0P.l0_read_counts(reads), "rho_counts": win["rho_counts"]}
         self.l0_prior.update(k_now, n0, m1_c1, r_lin, r_hst, win["flush_bytes"], win["flush_files"],
                              win["l0_jobs"], win["rho"], turn_ops=win["turn_ops"],
-                             turn_s=win["turn_s"])
+                             turn_s=win["turn_s"], **raw)
         if self.l0_bill is None:
             if prev.B is None:
                 raise SystemExit(f"turn {prev.t} has no B: L0's bill starts from the tree")
@@ -1329,8 +1544,14 @@ class LevelBillsTrainer(TurnTrainer):
         flush, jobs = DB.finished(self.pricer.recs, self.pricer.job_idx, self.l0_upto, hi)
         self.l0_upto = max(self.l0_upto, hi)
         m0 = float(price.get("merges", {}).get(0, [0.0, 0.0])[0])
+        b0_prev = self.l0_bill.b0()
         parts = self.l0_bill.turn(flush, jobs, r_lin, r_hst, m0, win["s0_done"], self.l0_prior, k_now)
         pred = self.l0_prior.predict_turn_cost(k_now)[0]
+        if self.online is not None:
+            self.l0_raw.append({"t": line.t, "k": float(k_now), "lo": lo, "hi": hi,
+                                "l0c": raw["l0_counts"], "db0": parts["b0"] - b0_prev,
+                                "s0": float(win["s0_done"]), "snap": self.l0_prior.snapshot(),
+                                "bill": parts["bill"], "pred": pred})
         self.l0_spread.add_turn(parts["bill"])
         self.l0_buf.append((k_now, parts, pred))
         self.l0_rec.pop(prev.t, None)
@@ -1347,6 +1568,9 @@ class LevelBillsTrainer(TurnTrainer):
         used = (is_stay or not self.l0s["l0_res_stay_only"]) and math.isfinite(b_bar) and math.isfinite(pred_bar)
         if used:
             self.l0_learner.add_hold(k_held, b_bar, n, line.t, -pred_bar)
+        if self.online is not None:
+            self.l0_raw_holds.append((len(self.l0_raw) - n, n, k_held, is_stay,
+                                      is_stay or not self.l0s["l0_res_stay_only"], line.t))
         self.l0_holds += 1
         self.emit({"type": "l0_hold", "t0": line.t - n + 1, "t1": line.t, "turns": n, "k_held": k_held,
                    "is_stay": int(is_stay), "used": int(used), "bill_per_turn": b_bar,
@@ -1371,6 +1595,9 @@ class LevelBillsTrainer(TurnTrainer):
         lr, pr = self.l0_learner, self.l0_prior
         if lr.k_nat is None:
             raise SystemExit("L0's learner has no k_nat: the turn_start line is missing")
+        if self.online is not None:
+            self.l0_reprice()
+            self.emit({"type": "online_prices", "t": t, **self.online.telemetry()})
         c_nat = pr.predict_turn_cost(lr.k_nat)[0]
         prior_pt = [-(pr.predict_turn_cost(k)[0] - c_nat) for k in self.k_rungs]
         self.l0_lspread = self.l0_spread.turn_spread()
@@ -1489,6 +1716,9 @@ class LevelBillsTrainer(TurnTrainer):
             if self.b2 is not None:
                 self.bill2_turn(prev, line, price, reads)
             else:
+                if self.online is not None:
+                    self.deep_raw.append({"prev": prev, "line": line, "bounds": tuple(price["bounds"]),
+                                          "reads": reads, "decided": decided, "B": list(self.sizes.sizes)})
                 self.bill3_turn(prev, line, price, reads)
         if self.target_rungs:
             sx = self.slow_x.get(line.t)
@@ -1560,6 +1790,8 @@ class LevelBillsTrainer(TurnTrainer):
                 deep_due = self.target_rungs
             if self.target_rungs and line.t < self.deep_warmup_turns:
                 deep_due = False             # deep_warmup_turns: the deep levels export native until then
+            if deep_due and self.online is not None and self.b3 is not None:
+                self.deep_reprice(line.t)
             self.freeze(update_deep=deep_due)
             if deep_due:
                 self.update_deep_target_rungs(line.t, redraw=ts_due)
@@ -1664,5 +1896,7 @@ class LevelBillsTrainer(TurnTrainer):
         if self.l0_target_rungs:
             record.update(l0_target_rungs=1, zero_mlp=int(self.zero_mlp), l0_draws=self.l0_learner.draws,
                           l0_holds=self.l0_holds, l0_holds_used=len(self.l0_learner.holds), **self.l0s)
+        if self.online is not None:
+            record.update(online_prices=1, online_final=self.online.telemetry())
         self.emit(record)
         return super().finish(why)

@@ -143,6 +143,14 @@ for w in $RL_WORKLOADS; do
   suite_workload_recipe "$w" > /dev/null || fail "unknown workload $w (W1-W5)"
   qbar_for "$w" > /dev/null || fail "no q-bar for $w (RL_QBAR_FILE $RL_QBAR_FILE)"
 done
+# Online prices (ONLINE_PRICES=1): the turn arms price live; a PRICES_FILE,
+# when given, still scores every run (J_model), and the cost records are on
+# (stride 64 unless set).
+[[ "$ONLINE_PRICES" =~ ^[01]$ ]] || fail "ONLINE_PRICES is 0 or 1"
+if (( ONLINE_PRICES )) && (( RL_COST_SAMPLE_STRIDE == 0 )); then
+  RL_COST_SAMPLE_STRIDE=64
+fi
+[[ "$ONLINE_PRICES" == 1 && ! -f "$PRICES_FILE" ]] ||
 "$PY" - "$PRICES_FILE" <<'PY' || fail "PRICES_FILE must be a schema-6 (cost model 2) record"
 import json, sys
 r = json.load(open(sys.argv[1]))
@@ -158,6 +166,7 @@ stamp "rl batch: arms $RL_ARMS; T $RL_T; setting $RL_SETTING; modes $RL_MODES; w
       "$RL_WORKLOADS; beta* $RL_BETA_STAR; q-bar ${RL_QBAR_FILE:-stand-in $RL_QBAR_STANDIN};" \
       "prices $PRICES_FILE; turn settings $TURN_SETTINGS_FILE; machine calibration $MACHINE_CAL_ID;" \
       "decay $DECAY; prior $PRIOR; l0 bill $L0_BILL; compact floor $COMPACT_FLOOR;" \
+      "online prices $ONLINE_PRICES (cost stride $RL_COST_SAMPLE_STRIDE);" \
       "level reads $LEVEL_READS (hold window $LEVEL_READS_OPS)"
 for T in $RL_T; do
   id="$(setting_id "$T")"
@@ -195,6 +204,7 @@ for T in $RL_T; do
         MACHINE_CAL_ID="$MACHINE_CAL_ID" DECAY="$DECAY" PRIOR="$PRIOR" \
         L0_BILL="$L0_BILL" COMPACT_FLOOR="$COMPACT_FLOOR" \
         LEVEL_READS="$LEVEL_READS" LEVEL_READS_OPS="$LEVEL_READS_OPS" \
+        ONLINE_PRICES="$ONLINE_PRICES" RL_COST_SAMPLE_STRIDE="$RL_COST_SAMPLE_STRIDE" \
         RESUME=1 SESSION_ID="$RL_TAG-$mode-$w" RESULTS_ROOT="$NVME/$RL_TAG-$mode-$w/$id" \
         DB_ROOT="$NVME/suite-dbs/$w/$id-$RL_TAG-$mode" "$LIB/run_experiment.sh" ||
         status=$?

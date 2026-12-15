@@ -497,6 +497,7 @@ class TurnTrainer:
                     self.prev = self.pending.pop(0)
                     continue
                 break
+            self.before_price(b, line)
             price = self.pricer.price(*b)
             merges = merge_prices(self.pricer, *b)
             for level, (cost, nbytes) in merges.items():
@@ -506,6 +507,10 @@ class TurnTrainer:
             new.append((self.prev, line, dict(price, merges=merges, bounds=b)))
             self.prev = self.pending.pop(0)
         return new
+
+    def before_price(self, bounds: tuple, line) -> None:
+        """Called before each turn's window is priced (online prices update
+        the pricer here); nothing by default."""
 
     def observe(self, x: list) -> None:
         self.x_stats.add(x)

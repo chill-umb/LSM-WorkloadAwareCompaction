@@ -9,7 +9,8 @@ D-29's generator options and D-27's preloaded tree added on 2026-10-16, each
 segment present only when used. options.ttl (ttl<N>, absent = RocksDB's
 default) added on 2026-11-22. A controller arm's sampled-scan stride
 (scanstride<N>, inside the plugin segment: natives never sample) added on
-2026-11-29.
+2026-11-29; its sampled foreground timings (coststride<N>, after it, host log
+schema 5) on 2026-12-15.
 """
 
 from __future__ import annotations
@@ -30,7 +31,8 @@ def parse_fingerprint_options(fingerprint: str) -> dict[str, object]:
         r"cache(\d+):bloom(\d+):bg(\d+):threads(\d+):wal([01]):"
         r"dio([01])(?::cap([0-9.x]+))?(?::ltm([0-9.x]+))?(?::ttl(\d+))?"
         r"(?::settle(\d+))?(?::qbar([0-9.]+))?(?::prices([0-9a-f]{64}))?"
-        r"(?::plugin([0-9a-f]{64}):pcfg([0-9a-f]{64})(?::scanstride(\d+))?)?:"
+        r"(?::plugin([0-9a-f]{64}):pcfg([0-9a-f]{64})(?::scanstride(\d+))?"
+        r"(?::coststride(\d+))?)?:"
         r"dynamic([01]):soft(\d+):hard(\d+):"
         r"binary([0-9a-f]{64}):objective([0-9a-f]{64})$"
     )
@@ -54,6 +56,7 @@ def parse_fingerprint_options(fingerprint: str) -> dict[str, object]:
         "static_capacity_scales", "level_target_multipliers", "ttl_seconds",
         "settle_hold_seconds", "reference_rate", "prices_sha256",
         "plugin_sha256", "plugin_config_sha256", "scan_sample_stride",
+        "cost_sample_stride",
         "level_compaction_dynamic_level_bytes",
         "soft_pending_compaction_bytes_limit",
         "hard_pending_compaction_bytes_limit",
@@ -72,7 +75,7 @@ def parse_fingerprint_options(fingerprint: str) -> dict[str, object]:
                 "prices_sha256": str, "plugin_sha256": str,
                 "plugin_config_sha256": str, "tree_keys": int,
                 "tree_seed": int, "tree_sha256": str, "ttl_seconds": int,
-                "scan_sample_stride": int,
+                "scan_sample_stride": int, "cost_sample_stride": int,
                 # C5 (2026-12-14): the tree copy read into RAM first; absent
                 # on every run before it and on runs that do not prewarm.
                 "prewarm": int}

@@ -16,6 +16,13 @@ phase_start stamp, with the phase that starts, at every switch. Schema 4
 flush_end ("out") and job_end ("in", "out", "rin", "rout"), the live files on
 a stamp ("tree"), "scan_stride" in the header and "scans" records (sampled
 scans) after a flush's or a job's H sample; the level rows stay 8 wide.
+Schema 5 (2026-12-15, online prices) only adds "cost_stride" and
+"cost_clk_ns" to the header and "cost" records (lib/rocksdb/db/
+rl_cost_sampler.h): sampled foreground timings summed since the last cost
+record, written every 16,000 operations by the snapshot poller and before
+each stamp, never while cost_stride is 0. A cost record's "m" has one row per
+COST_METRICS entry, each [nanos, count] per COST_BUCKETS entry and then the
+multi bucket's job count summed per unit.
 """
 
 from __future__ import annotations
@@ -35,7 +42,14 @@ REOPEN_TICKERS = ("rocksdb.read.table.reopen", "rocksdb.read.table.reopen.nanos"
 # Schema 3: kind 7, the hidden steps per level. A memtable's and a reverse
 # step's are not counted per level, so the levels sum to at most the ticker.
 HIDDEN, HIDDEN_TICKER = 7, "rocksdb.number.iter.skip"
-ROW_WIDTH = {1: 4, 2: 7, 3: 8, 4: 8}
+ROW_WIDTH = {1: 4, 2: 7, 3: 8, 4: 8, 5: 8}
+# Schema 5: a cost record's rows (RLCostMetric order) and buckets
+# (RLCostBucket order).
+COST_METRICS = ("get_clean", "get_timed", "get_inner_calls", "memtable",
+                "probe_neg", "probe_pos", "probe_neg_l0", "get_fixed",
+                "run_seek", "scan_seek", "scan_steps", "put", "set_options")
+COST_BUCKETS = ("quiet", "l0", "deep", "flush", "multi")
+COST_ROW_WIDTH = 2 * len(COST_BUCKETS) + 1
 # Records that carry the fg counters (schema 3).
 FG_RECORDS = ("job_begin", "job_end", "flush_begin", "flush_end", "snap")
 
@@ -51,6 +65,27 @@ def fg_of(record: dict, names: list[str]) -> list[int]:
     if record.get("type") == "stamp":
         return [int(record["tickers"][name]) for name in names]
     return [int(v) for v in record["fg"]]
+
+
+def cost_sums(records: list[dict], op0: int | None = None,
+              op1: int | None = None) -> dict[str, dict]:
+    """The schema-5 cost records with op0 < op <= op1 (either bound may be
+    None), summed: {metric: {"nanos": [per bucket], "count": [per bucket],
+    "multi_jobs": n}}."""
+    out = {m: {"nanos": [0] * len(COST_BUCKETS),
+               "count": [0] * len(COST_BUCKETS), "multi_jobs": 0}
+           for m in COST_METRICS}
+    for r in records:
+        if r.get("type") != "cost":
+            continue
+        if (op0 is not None and r["op"] <= op0) or (op1 is not None and r["op"] > op1):
+            continue
+        for name, row in zip(COST_METRICS, r["m"]):
+            for b in range(len(COST_BUCKETS)):
+                out[name]["nanos"][b] += row[2 * b]
+                out[name]["count"][b] += row[2 * b + 1]
+            out[name]["multi_jobs"] += row[-1]
+    return out
 
 
 def load(path: Path) -> list[dict]:
@@ -150,6 +185,8 @@ def check(records: list[dict]) -> list[str]:
         problems.append(f"{begins} jobs began, {ends} ended")
     if records and records[0].get("schema", 0) >= 3:
         problems += _check_schema3(records)
+    if records and records[0].get("schema", 0) >= 5:
+        problems += _check_schema5(records)
     # A listener registered twice writes every record twice and keeps the
     # counts above equal, so each job's records are checked one by one. (A job
     # id is unique within one DB with one column family and no atomic flush,
@@ -233,6 +270,33 @@ def _check_schema3(records: list[dict]) -> list[str]:
                             "its flush_end")
         previous = r
     return problems
+
+
+def _check_schema5(records: list[dict]) -> list[str]:
+    """Schema 5: the header's cost_stride and cost_clk_ns are non-negative
+    integers; every cost record carries the header's clk_ns and one row per
+    metric of COST_ROW_WIDTH non-negative integers; and there are none when
+    cost_stride is 0."""
+    header = records[0]
+    stride, clk = header.get("cost_stride"), header.get("cost_clk_ns")
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0
+               for v in (stride, clk)):
+        return ["schema 5 header without non-negative cost_stride and "
+                "cost_clk_ns"]
+    costs = [r for r in records if r.get("type") == "cost"]
+    if stride == 0 and costs:
+        return [f"{len(costs)} cost records with cost_stride 0"]
+    for r in costs:
+        rows = r.get("m")
+        if (r.get("clk_ns") != clk or not isinstance(rows, list) or
+                len(rows) != len(COST_METRICS) or
+                any(not isinstance(row, list) or len(row) != COST_ROW_WIDTH or
+                    any(not isinstance(v, int) or isinstance(v, bool) or v < 0
+                        for v in row) for row in rows)):
+            return [f"cost record at op {r.get('op')} is not {len(COST_METRICS)}"
+                    f" rows of {COST_ROW_WIDTH} non-negative integers with the "
+                    "header's clk_ns"]
+    return []
 
 
 def problems(path: Path) -> list[str]:

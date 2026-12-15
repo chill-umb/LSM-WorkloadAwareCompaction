@@ -268,7 +268,7 @@ BUILD_JOBS="${BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}"
 # own gtest files, listed here relative to lib/rocksdb, in a separate Debug
 # tree so RocksDB's asserts fire; upstream test files are never listed. A
 # listed file that does not exist yet is skipped.
-FORK_TEST_SOURCES="${FORK_TEST_SOURCES:-db/level_target_multipliers_test.cc db/per_level_read_counters_test.cc db/rl_controller_host_test.cc tools/mixgraph_suite_test.cc db/rl_zero_overlap_test.cc}"
+FORK_TEST_SOURCES="${FORK_TEST_SOURCES:-db/level_target_multipliers_test.cc db/per_level_read_counters_test.cc db/rl_controller_host_test.cc db/rl_cost_sampler_test.cc tools/mixgraph_suite_test.cc db/rl_zero_overlap_test.cc}"
 DBBENCH_TEST_BUILD_DIR="${DBBENCH_TEST_BUILD_DIR:-build-dbbench-debug}"
 # The controller plugin (controller/, plan §3): its Release library, built by
 # 13's step 1, and the Debug tree 01b builds its unit tests in.
@@ -390,6 +390,15 @@ RL_HOST_LOG_STRIDE="${RL_HOST_LOG_STRIDE:-100}"
 # controller arms only: natives run without it, since the sampling is a fork addition and its
 # cost belongs to the controller. 0 samples none. The fingerprint carries scanstride<N> when it is passed.
 RL_SCAN_SAMPLE_STRIDE="${RL_SCAN_SAMPLE_STRIDE:-0}"
+# Sampled foreground timings (host log schema 5, 2026-12-15; db_bench --rl_cost_sample_stride): one in
+# RL_COST_SAMPLE_STRIDE Gets, Puts and forward seeks timed into the host log's "cost" records, the online prices'
+# input. Like the scan stride, 03 passes it to controller arms only (natives never sample); 0 samples none. The
+# fingerprint carries coststride<N> when it is passed.
+RL_COST_SAMPLE_STRIDE="${RL_COST_SAMPLE_STRIDE:-0}"
+# ONLINE_PRICES 1 (zero calibration, phase 3; opt-in): the turn arms price every turn
+# from the run's own host log (trainer setting online_prices 1, needs RL_COST_SAMPLE_STRIDE > 0); the
+# plugin's config carries the online estimator's seed prices. 0 (default): prices from PRICES_FILE.
+ONLINE_PRICES="${ONLINE_PRICES:-0}"
 # Money prices (OBJ-2), written by "calibrate_prices.py compare" from two
 # of 18's sessions (D-22 f). 03 copies the file into every arm and records
 # its hash in the fingerprint; an arm run before it exists is scored without

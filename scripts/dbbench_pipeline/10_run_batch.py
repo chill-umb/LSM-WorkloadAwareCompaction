@@ -107,6 +107,8 @@ def settings_for(spec: dict, arm: dict, cal: Path, smoke: bool = False) -> tuple
         edits.update((spec.get("smoke") or {}).get("set", {}))
     c_set = json.loads((cal / "turn_settings.machine.json").read_text())["trainer"]["c_set"]
     edits["trainer.c_set"] = c_set
+    if arm.get("online_prices"):
+        edits["trainer.online_prices"] = 1      # the arm's own key (zero calibration, 2026-12-15)
     for k, v in edits.items():
         set_key(out, k, v)
     unset = arm.get("unset", [])
@@ -207,6 +209,7 @@ def norm(text: str, root: Path) -> str:
     for pat, rep in ((r"--rl_host_log=\S*", "--rl_host_log=HOSTLOG"), (r"--reads=[0-9]+", "--reads=N"),
                      (r"--mix_phases=\S*", "--mix_phases=P"), (r" --rl_plugin(_config)?=\S*", ""),
                      (r" --ttl_seconds=[0-9]*", ""), (r" --rl_scan_sample_stride=[0-9]*", ""),
+                     (r" --rl_cost_sample_stride=[0-9]*", ""),
                      (r" --level_target_multipliers=\S*", "")):
         text = re.sub(pat, rep, text)
     return text
@@ -261,6 +264,8 @@ class Batch:
                "POLICY_SEED_BASE": str(seed_base), "DBBENCH_TTL_SECONDS": str(self.spec["ttl"]),
                "MACHINE_CAL": "off", "PRICES_FILE": str(cal / "prices.machine.json"),
                "RL_QBAR_FILE": str(cal / "qbar.json"), "RL_SCAN_SAMPLE_STRIDE": str(arm.get("scan_stride", 0)),
+               "RL_COST_SAMPLE_STRIDE": str(arm.get("cost_stride", 64 if arm.get("online_prices") else 0)),
+               "ONLINE_PRICES": str(int(arm.get("online_prices", 0))),
                "RL_TAG": ("s" if smoke else "") + arm["tag"], "RL_T": str(block["T"]),
                "RL_SETTING": f"{block['L1']}:{block['K']}", "RL_MODES": mode, "RL_WORKLOADS": w,
                "RL_ARMS": arm["arm"], "RL_BETA_STAR": str(self.spec["beta_star"])}

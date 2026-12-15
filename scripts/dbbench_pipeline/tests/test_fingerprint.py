@@ -139,6 +139,20 @@ class FingerprintTest(unittest.TestCase):
             select.parse_fingerprint_options(
                 fingerprint.replace(":pcfg" + "e" * 64, ""))
         self.assertIsNone(options["scan_sample_stride"])
+        self.assertIsNone(options["cost_sample_stride"])
+
+    def test_a_controller_arms_cost_stride_travels_with_its_plugin(self):
+        """2026-12-15 (host log schema 5): coststride<N> sits inside the plugin
+        segment, after an optional scanstride, so a native cannot carry it."""
+        plugin = ":plugin" + "d" * 64 + ":pcfg" + "e" * 64
+        for tail, scan in ((":coststride64", None), (":scanstride16:coststride64", 16)):
+            options = select.parse_fingerprint_options(
+                fingerprint_from_03(PLUGIN_FINGERPRINT=plugin + tail))
+            self.assertEqual((options["scan_sample_stride"], options["cost_sample_stride"]),
+                             (scan, 64), tail)
+        for bad in (":coststride64", plugin + ":coststride64:scanstride16"):
+            with self.subTest(bad), self.assertRaises(SystemExit):
+                select.parse_fingerprint_options(fingerprint_from_03(PLUGIN_FINGERPRINT=bad))
 
     def test_a_controller_arms_scan_stride_travels_with_its_plugin(self):
         """2026-11-29: scanstride<N> sits inside the plugin segment, so a

@@ -106,6 +106,13 @@ class HostLogPricer:
         self.job_idx, self.jobs = [], []
         self.snap_ops, self.snaps, self.snap_idx = [], [], []
         self.h_idx, self.h = [], []
+        self.schema = None
+        self.cost_stride = 0
+        self.cost_clk_ns = 0
+
+    def set_pricing(self, pricing: "prices_module.Pricing") -> None:
+        """New prices for every window priced from now on (online prices)."""
+        self.p = pricing
 
     def add(self, r: dict) -> None:
         i = len(self.recs)
@@ -113,6 +120,9 @@ class HostLogPricer:
         t = r.get("type")
         if t == "header":
             self.names = list(r.get("fg", []))
+            self.schema = r.get("schema")
+            self.cost_stride = int(r.get("cost_stride", 0) or 0)
+            self.cost_clk_ns = int(r.get("cost_clk_ns", 0) or 0)
             return
         if t == "stamp":
             if r.get("name") == "measure_start" and self.ms is None:

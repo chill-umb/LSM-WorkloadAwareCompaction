@@ -47,6 +47,9 @@ DEFINITIONS = [
     "End K = the L0 trigger most used in the last quarter of the run; sizes = each learning level's multiplier.",
     "Time view (appendix): foreground = core-µs per operation on the client thread, background = flushes, merges "
     "and the clean-up, wall = measured µs per operation; weights removed.",
+    "J_phys (last column, a diagnostic with no machine calibration): the priority's weights on measured wall "
+    "seconds and background (flush and merge, drain included) seconds at the contract's core price, and on held "
+    "byte-seconds at its storage price, per operation (lib/run_summary.physical).",
 ]
 
 
@@ -85,6 +88,11 @@ def find(runs, machine, tag, mode, w, b):
 
 def scored(s, mode):
     return s is not None and s.get("status") == "ok" and mode in s.get("priced", {})
+
+
+def jphys(s, mode):
+    """A run's J_phys per operation at this priority (run_summary.physical), else None."""
+    return ((s.get("physical") or {}).get("J_phys_per_op") or {}).get(mode) if s else None
 
 
 def cells(spec, runs, pcs):
@@ -131,6 +139,8 @@ def cells(spec, runs, pcs):
                         a = dict(vs=ref, cost=pct(cost[r], cost[ref]), cost_vs_native=pct(cost[r], cost["native"]),
                                  amp=[pct(s["metrics"][k], refs["metrics"][k]) for _, k in AMP],
                                  lat=[pct(s["metrics"][k], refs["metrics"][k]) for _, k in LAT],
+                                 jphys=pct(jphys(s, mode), jphys(refs, mode)),
+                                 jphys_vs_native=pct(jphys(s, mode), jphys(nat, mode)),
                                  decisions=s.get("decisions"))
                         if ref == "control":
                             sp, cp = RS.cost_split(s["priced"][mode], np_, nw), RS.cost_split(
@@ -198,7 +208,8 @@ def table(spec, cs, arm, w, mode):
     head = f"| T | start K | start L1 MiB | end K {'control / ' if has_ctl else ''}{arm} | "
     if has_ctl:
         head += "control vs native RA/WA/SA % | cost % | Get/Put/Scan/Tput % | "
-    head += f"{arm} vs {ref} RA/WA/SA % | cost % | Get/Put/Scan/Tput % |"
+    head += f"{arm} vs {ref} RA/WA/SA % | cost % | Get/Put/Scan/Tput % | "
+    head += f"J_phys % {'control / ' if has_ctl else ''}{arm} |"
     out = [f"### {w}, {mode} priority: {arm}", "", head, "|" + "---|" * (head.count("|") - 1)]
     for c in sel:
         a = c["arms"][arm]
@@ -209,7 +220,8 @@ def table(spec, cs, arm, w, mode):
         if has_ctl:
             cc = c["arms"]["control"]
             row += f"{'/'.join(map(fmt, cc['amp']))} | {fmt(cc['cost'])} | {'/'.join(map(fmt, cc['lat']))} | "
-        row += f"{'/'.join(map(fmt, a['amp']))} | **{fmt(a['cost'])}** | {'/'.join(map(fmt, a['lat']))} |"
+        row += f"{'/'.join(map(fmt, a['amp']))} | **{fmt(a['cost'])}** | {'/'.join(map(fmt, a['lat']))} | "
+        row += (f"{fmt(c['arms']['control'].get('jphys'))} / " if has_ctl else "") + f"{fmt(a.get('jphys'))} |"
         out.append(row)
     return out + [""]
 

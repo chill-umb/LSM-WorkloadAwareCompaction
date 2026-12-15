@@ -706,6 +706,30 @@ class ControllerArmsTest(unittest.TestCase):
                 self.assertEqual(meta["rl_scan_sample_stride"], str(stride or 0), arm)
                 self.assertEqual("--rl_scan_sample_stride=16" in command, stride is not None, arm)
 
+    def test_cost_sampling_reaches_controller_arms_only(self):
+        """Host log schema 5 (2026-12-15): RL_COST_SAMPLE_STRIDE goes to the
+        controller arms' db_bench with the plugin, into their fingerprint
+        (coststride<N>, after scanstride<N>) and metadata; a native never
+        samples. Off by default: no flag and stride 0 everywhere."""
+        for arm in ("native", "hold"):
+            self.assertNotIn("rl_cost_sample_stride",
+                             (self.cell / arm / "command.txt").read_text())
+            self.assertEqual(self.metadata(arm)["rl_cost_sample_stride"], "0")
+        with tempfile.TemporaryDirectory() as tmp:
+            ran = run03_plugin(Path(tmp), EXPERIMENT_ARMS="native hold",
+                               PLUGIN_PLACEHOLDERS="1", RL_SCAN_SAMPLE_STRIDE="16",
+                               RL_COST_SAMPLE_STRIDE="64")
+            self.assertEqual(ran.returncode, 0, ran.stderr[-3000:])
+            cell = Path(tmp) / "results" / "1M" / "T2"
+            for arm, stride in (("native", None), ("hold", 64)):
+                command = (cell / arm / "command.txt").read_text()
+                meta = dict(line.split("=", 1) for line in
+                            (cell / arm / "metadata.env").read_text().splitlines())
+                options = select.parse_fingerprint_options(meta["experiment_fingerprint"])
+                self.assertEqual(options["cost_sample_stride"], stride, arm)
+                self.assertEqual(meta["rl_cost_sample_stride"], str(stride or 0), arm)
+                self.assertEqual("--rl_cost_sample_stride=64" in command, stride is not None, arm)
+
     def test_level_reads_reach_the_hold_arm_and_stay_out_of_the_fingerprint(self):
         """LEVEL_READS=1: the hold arm's config carries level_reads 1 and its
         window (LEVEL_READS_OPS, config.sh's 64000), the run records both,

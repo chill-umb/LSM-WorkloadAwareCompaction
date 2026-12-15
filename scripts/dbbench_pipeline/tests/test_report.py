@@ -125,6 +125,21 @@ class ReportTest(unittest.TestCase):
         self.assertAlmostEqual(cell["arms"]["tf"]["cost_vs_native"], -19.0)
         self.assertEqual(js["summary"][0]["cheaper"], 1)
 
+    def test_the_j_phys_column(self):
+        runs = [summary("tn", "native", 10.0, 5.0, 8.0, 4.0, 1000.0),
+                summary("tc", "turn_vdn", 9.0, 4.0, 10.0, 4.4, 900.0, k_end=2),
+                summary("tf", "turn_vdn", 8.1, 4.4, 9.0, 4.4, 990.0, k_end=4)]
+        for s, j in zip(runs, (2.0, 1.5, 1.8)):
+            s["physical"] = {"J_phys_per_op": {"read": j * 1e-9}}
+        md, js = self.run_report(runs)
+        self.assertIn("| J_phys % control / tf |", md)
+        self.assertIn("| **-10.0** | +0.0/+0.0/–/+10.0 | -25.0 / +20.0 |", md)
+        self.assertAlmostEqual(js["cells"][0]["arms"]["tf"]["jphys_vs_native"], -10.0)
+        md, js = self.run_report([summary("tn", "native", 10.0, 5.0, 8.0, 4.0, 1000.0),
+                                  summary("tc", "turn_vdn", 9.0, 4.0, 10.0, 4.4, 900.0, k_end=2),
+                                  summary("tf", "turn_vdn", 8.1, 4.4, 9.0, 4.4, 990.0, k_end=4)])
+        self.assertIn("| **-10.0** | +0.0/+0.0/–/+10.0 | – / – |", md)   # summaries without the block
+
     def test_a_run_not_scored_or_missing_is_a_problem(self):
         md, js = self.run_report([summary("tn", "native", 10.0, 5.0, 8.0, 4.0, 1000.0),
                                   summary("tc", "turn_vdn", 0, 0, 0, 0, 0, status="fallback: config: K 16")])

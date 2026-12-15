@@ -245,6 +245,37 @@ PLACEHOLDERS = {
 }
 
 
+def online_seed_prices(contract: dict) -> dict:
+    """--online-prices (zero calibration): a schema-6
+    record of the online estimator's seeds (rl_agent/learner/online_prices.py)
+    in money at the contract's core price, provisional, so the plugin's
+    config validates unchanged; the trainer prices every turn from the run's
+    own host log (trainer setting online_prices 1)."""
+    import cost_model_v2
+    rl_agent = str(Path(__file__).resolve().parents[3] / "rl_agent")
+    if rl_agent not in sys.path:
+        sys.path.insert(0, rl_agent)
+    from learner import online_prices as OP
+    p = contract["prices"]["price_per_core_second"]
+    S = OP.SEED_CORE_SECONDS
+    kinds = ("flush", "l0", "deep")
+
+    def kappa(x: str, k: str) -> float:
+        unit = OP.KAPPA_OF_TYPE[x]
+        return OP.SEED_KAPPA[unit] if unit is not None and k in kinds else 0.0
+    return {
+        "schema": 6, "cost_model": 2, "kind": "online_seed", "price_per_core_second": p,
+        **{key: S[x] * p for x, key in cost_model_v2.BASE_PRICE.items()},
+        "c_w": S["c_w"] * p, "c_cr": 0.0,
+        "job_prices": {k: S["job_" + k] * p for k in cost_model_v2.KINDS},
+        "kappa": {"lambda": 0.0, "B": {x: 0.0 for x in cost_model_v2.STEP_TYPES},
+                  "J": {x: {k: kappa(x, k) for k in cost_model_v2.KINDS}
+                        for x in cost_model_v2.STEP_TYPES}},
+        "n_win": 1000, "reopen_timer": {"seconds_per_reopen": S["reopen"]},
+        "c_s": contract["prices"]["storage_price_per_byte_second"],
+    }
+
+
 def cost_model_2_keys(record: dict) -> dict:
     """Cost model 2's plugin keys from a schema-6 prices record, checked by
     the evaluator's loader (ValueError otherwise), so the plugin, the
@@ -596,7 +627,12 @@ def main() -> int:
     parser.add_argument("--family", required=True)
     parser.add_argument("--bounds", type=Path, required=True)
     parser.add_argument("--settings", type=Path, required=True)
-    parser.add_argument("--prices", type=Path, required=True)
+    parser.add_argument("--prices", type=Path,
+                        help="the prices file (required unless --online-prices)")
+    parser.add_argument("--online-prices", action="store_true",
+                        help="the turn arms only: the online estimator's seed prices in "
+                             "place of a prices file (the trainer, online_prices 1, prices "
+                             "every turn live); diagnostic runs only")
     parser.add_argument("--admission", type=Path, required=True)
     parser.add_argument("--decision-log", required=True)
     parser.add_argument("--transition-log", required=True)
@@ -661,8 +697,20 @@ def main() -> int:
     try:
         learner_file = _load(args.learner_settings, "learner settings")
         contract, _ = research_objective.load_contract()
-        prices = (json.loads(args.prices.read_text())
-                  if args.prices.exists() else None)
+        if args.online_prices:
+            if args.prices is not None:
+                raise ValueError("--online-prices takes no --prices: the trainer prices live")
+            if args.arm not in TURN_ARMS:
+                raise ValueError(f"--online-prices is for the turn arms, not {args.arm}")
+            if not args.diagnostic:
+                raise ValueError("--online-prices: a diagnostic run only (its seed prices "
+                                 "are provisional, D-22 j)")
+            prices = online_seed_prices(contract)
+        elif args.prices is None:
+            raise ValueError("--prices is required (or --online-prices)")
+        else:
+            prices = (json.loads(args.prices.read_text())
+                      if args.prices.exists() else None)
         config, filled = compose(
             args.arm, args.objective_mode, args.family,
             bounds=_load(args.bounds, "action bounds"),
@@ -684,7 +732,10 @@ def main() -> int:
     except (ValueError, KeyError, OSError, json.JSONDecodeError) as error:
         print(f"[plugin_config] refused: {error}", file=sys.stderr)
         return 1
-    if prices is not None and not research_objective.prices_final(prices, contract):
+    if args.online_prices:
+        print("[plugin_config] online prices: seed prices in the config; the trainer "
+              "prices every turn from the host log", file=sys.stderr)
+    elif prices is not None and not research_objective.prices_final(prices, contract):
         print(f"[plugin_config] provisional prices ({args.prices}; D-22 j): "
               "a diagnostic run only", file=sys.stderr)
     args.output.parent.mkdir(parents=True, exist_ok=True)

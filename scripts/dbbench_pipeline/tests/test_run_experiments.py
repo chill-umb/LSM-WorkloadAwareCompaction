@@ -28,6 +28,7 @@ for a in "$@"; do
       # STUB_OLD=1: a binary before the interim instruments (D-23 §3(a)).
       [[ "${{STUB_OLD:-0}}" == 1 ]] || echo "    -rl_host_log_stride (stub)"
       [[ "${{STUB_OLD:-0}}" == 1 ]] || echo "    -rl_scan_sample_stride (stub)"
+      [[ "${{STUB_OLD:-0}}" == 1 ]] || echo "    -rl_cost_sample_stride (stub)"
       exit 1 ;;
     --rl_host_log=*) log="${{a#*=}}" ;;
     --db=*) db="${{a#*=}}" ;;
@@ -163,6 +164,18 @@ class RunExperimentsTest(unittest.TestCase):
             refused = run03(Path(tmp), RL_SCAN_SAMPLE_STRIDE="1/16")
             self.assertNotEqual(refused.returncode, 0)
             self.assertIn("RL_SCAN_SAMPLE_STRIDE must be", refused.stderr)
+
+    def test_a_cost_stride_needs_a_schema_5_binary_and_a_whole_number(self):
+        # Host log schema 5 (2026-12-15): the same rules for sampled timings.
+        with tempfile.TemporaryDirectory() as tmp:
+            refused = run03(Path(tmp), STUB_OLD="1", RL_HOST_LOG_STRIDE="0",
+                            RL_COST_SAMPLE_STRIDE="64")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("RL_COST_SAMPLE_STRIDE=0", refused.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            refused = run03(Path(tmp), RL_COST_SAMPLE_STRIDE="-64")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("RL_COST_SAMPLE_STRIDE must be", refused.stderr)
 
     def test_each_run_keeps_its_manifest(self):
         # Owner, 2026-10-16: each run keeps its MANIFEST, copied before the

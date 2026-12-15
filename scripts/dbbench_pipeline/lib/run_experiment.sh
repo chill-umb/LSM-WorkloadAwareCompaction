@@ -103,6 +103,27 @@ if (( RL_SCAN_SAMPLE_STRIDE > 0 )) && ! grep -q 'rl_scan_sample_stride' <<<"$db_
        "schema 4); set RL_SCAN_SAMPLE_STRIDE=0 to run it." >&2
   exit 1
 fi
+# Sampled foreground timings (config.sh RL_COST_SAMPLE_STRIDE; host log schema 5): the same rules.
+[[ "$RL_COST_SAMPLE_STRIDE" =~ ^[0-9]+$ ]] || {
+  echo "RL_COST_SAMPLE_STRIDE must be a whole number of operations (0 = none)." >&2
+  exit 1
+}
+# Online prices (config.sh ONLINE_PRICES): the turn arms' trainer prices
+# every turn from the host log's cost records, so they must be sampled, and
+# the turn settings must say so too (online_prices 1), and only then.
+[[ "$ONLINE_PRICES" =~ ^[01]$ ]] || {
+  echo "ONLINE_PRICES must be 0 or 1." >&2
+  exit 1
+}
+if (( ONLINE_PRICES )) && (( RL_COST_SAMPLE_STRIDE == 0 )); then
+  echo "ONLINE_PRICES=1 needs RL_COST_SAMPLE_STRIDE > 0 (the host log's cost records)." >&2
+  exit 1
+fi
+if (( RL_COST_SAMPLE_STRIDE > 0 )) && ! grep -q 'rl_cost_sample_stride' <<<"$db_bench_help"; then
+  echo "$DB_BENCH has no --rl_cost_sample_stride (a binary before host log" \
+       "schema 5); set RL_COST_SAMPLE_STRIDE=0 to run it." >&2
+  exit 1
+fi
 [[ -x "$PYTHON" ]] || PYTHON="$(command -v python3)"
 # The binary's identity (metadata dbbench_sha256, fingerprint binary<sha>):
 # db_bench as loaded, i.e. the executable plus the librocksdb it loads, where
@@ -523,7 +544,21 @@ fi
 # The turn arm also takes its seed ($3) and its weights file beside the
 # config.
 compose_plugin_config() {  # $1=arm, $2=output, $3=learner seed
-  local placeholder_flag=() learner_flag=()
+  local placeholder_flag=() learner_flag=() prices_flag=(--prices "$PRICES_FILE")
+  # Online prices: the turn arms' config carries seed prices (plugin_config
+  # --online-prices); the settings' online_prices must agree.
+  if is_turn_arm "$1"; then
+    local settings_online
+    settings_online="$("$PYTHON" -c 'import json, sys
+s = json.load(open(sys.argv[1])); t = s.get("trainer", s)
+print(int(t.get("online_prices", 0)))' "$TURN_SETTINGS_FILE")" || return 1
+    if [[ "$settings_online" != "$ONLINE_PRICES" ]]; then
+      echo "ONLINE_PRICES=$ONLINE_PRICES but $TURN_SETTINGS_FILE has online_prices" \
+           "$settings_online: they must agree." >&2
+      return 1
+    fi
+    (( ! ONLINE_PRICES )) || prices_flag=(--online-prices)
+  fi
   (( ! PLUGIN_PLACEHOLDERS )) || placeholder_flag=(--placeholders)
   (( ! DIAGNOSTIC_RUN )) || placeholder_flag+=(--diagnostic)
   # beta* other than the headline: plugin_config refuses it unless diagnostic.
@@ -562,7 +597,7 @@ compose_plugin_config() {  # $1=arm, $2=output, $3=learner seed
   "$PYTHON" "$LIB/plugin_config.py" --arm "$1" \
     --objective-mode "$CONTROLLER_OBJECTIVE_MODE" --family "$WORKLOAD_FAMILY" \
     --bounds "$ACTION_BOUNDS_FILE" --settings "$CONTROLLER_RULES_FILE" \
-    --prices "$PRICES_FILE" --admission config/admission_test.json \
+    ${prices_flag[@]+"${prices_flag[@]}"} --admission config/admission_test.json \
     --decision-log "$(dirname "$2")/decisions.jsonl" \
     --transition-log "$(dirname "$2")/transitions.jsonl" \
     --output "$2" ${placeholder_flag[@]+"${placeholder_flag[@]}"} \
@@ -1147,7 +1182,7 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
   local multipliers settle_step="settle," multiplier_flag=()
   local MULTIPLIER_FINGERPRINT="" SETTLE_FINGERPRINT=":settle${SETTLE_HOLD_SECONDS}"
   local QBAR_FINGERPRINT="$QBAR_SEGMENT" PRICES_FINGERPRINT="$PRICES_SEGMENT" PLUGIN_FINGERPRINT=""
-  local plugin_flag=() plugin_config_sha="" plugin_placeholders="" scan_stride=0
+  local plugin_flag=() plugin_config_sha="" plugin_placeholders="" scan_stride=0 cost_stride=0
   multipliers="$(arm_multipliers "$arm")"
   if [[ -n "$multipliers" ]]; then
     multiplier_flag=(--level_target_multipliers="$multipliers")
@@ -1181,6 +1216,12 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
       scan_stride="$RL_SCAN_SAMPLE_STRIDE"
       plugin_flag+=(--rl_scan_sample_stride="$scan_stride")
       PLUGIN_FINGERPRINT+=":scanstride${scan_stride}"
+    fi
+    # Sampled foreground timings travel with the plugin too.
+    if (( RL_COST_SAMPLE_STRIDE > 0 )); then
+      cost_stride="$RL_COST_SAMPLE_STRIDE"
+      plugin_flag+=(--rl_cost_sample_stride="$cost_stride")
+      PLUGIN_FINGERPRINT+=":coststride${cost_stride}"
     fi
   fi
 
@@ -1347,6 +1388,8 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
     printf 'settle_hold_seconds=%s\n' "$SETTLE_HOLD_SECONDS"
     printf 'rl_host_log_stride=%s\n' "$RL_HOST_LOG_STRIDE"
     printf 'rl_scan_sample_stride=%s\n' "$scan_stride"
+    printf 'rl_cost_sample_stride=%s\n' "$cost_stride"
+    printf 'online_prices=%s\n' "$ONLINE_PRICES"
     printf 'instrument_subset=%s\n' "$INSTRUMENT_SUBSET"
     printf 'max_bytes_for_level_base=%s\n' "$MAX_BYTES_FOR_LEVEL_BASE"
     printf 'baseline_level_base_scale=%s\n' "${BASELINE_LEVEL_BASE_SCALE:-1}"

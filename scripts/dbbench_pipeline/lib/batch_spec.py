@@ -96,6 +96,15 @@ def check(spec: dict) -> list[str]:
                 p.append(f"arm {a.get('tag')}: reuse_runs names each workload's run with {{W}}")
             elif key == "reuse_runs" and not a.get("reuse_trees"):
                 p.append(f"arm {a.get('tag')}: reuse_runs needs reuse_trees (a native is reused only with its tree)")
+        online = a.get("online_prices", 0)
+        if isinstance(online, bool) or online not in (0, 1):
+            p.append(f"arm {a.get('tag')}: online_prices is 0 or 1")
+        elif online and a.get("arm") != "turn_vdn":
+            p.append(f"arm {a.get('tag')}: online_prices is for a turn_vdn arm")
+        elif online and "trainer.online_prices" in (a.get("set") or {}):
+            p.append(f"arm {a.get('tag')}: online_prices sets trainer.online_prices itself")
+        elif online and a.get("cost_stride", 64) == 0:
+            p.append(f"arm {a.get('tag')}: online_prices needs a cost_stride > 0")
         if a.get("arm") == "turn_vdn" and not a.get("base"):
             p.append(f"arm {a.get('tag')}: a turn_vdn arm needs its base settings file")
         unset = a.get("unset", [])
