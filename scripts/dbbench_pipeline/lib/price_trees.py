@@ -296,6 +296,8 @@ def main() -> int:
     c.add_argument("--report", type=Path, required=True)
     lv = sub.add_parser("levels")
     lv.add_argument("stdout", type=Path)
+    lv.add_argument("--require-empty-l0", action="store_true",
+                    help="fail unless L0 holds 0 files (C4, 2026-12-14)")
     br = sub.add_parser("build-record")
     br.add_argument("--archive-dir", type=Path, required=True)
     br.add_argument("--build-root", type=Path, required=True)
@@ -326,7 +328,11 @@ def main() -> int:
                       file=sys.stderr)
                 return 1
         elif args.command == "levels":
-            print(json.dumps(levels(args.stdout.read_text(errors="replace"))))
+            table = levels(args.stdout.read_text(errors="replace"))
+            if args.require_empty_l0 and table.get("0", {}).get("files", 0) != 0:
+                raise ValueError(f"{args.stdout}: L0 holds {table['0']['files']} "
+                                 "files after the build; the reads need 0")
+            print(json.dumps(table))
         elif args.command == "build-record":
             tree_set = identity(args.archive_dir / MANIFEST)
             record = build_record(args.archive_dir, args.build_root,

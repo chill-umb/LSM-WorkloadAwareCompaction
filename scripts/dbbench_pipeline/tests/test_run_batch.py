@@ -152,6 +152,24 @@ class ChecksTest(unittest.TestCase):
         self.assertNotEqual(RB.norm(native, root), RB.norm(arm.replace(" 0ac2 ", " 342f "), root))
         self.assertNotEqual(RB.norm(native, root), RB.norm(arm.replace("k4-n2", "k8-n2"), root))
 
+    def test_a_prewarmed_copy_names_its_own_record(self):
+        """PREWARM_TREE_COPY=1: each run's command names prewarm.json in its own result folder (tier4-20261215
+        smoke on .176/.244 failed on exactly this); the prewarm itself must still be on both sides."""
+        root = Path("/repo/db/b")
+        cmd = ("bash -c S copy-and-check /repo/db/b/suite-trees/T5-l1512-k8-n20000000-s1000/db {db} "
+               "/repo/.venv-dbbench/bin/python /repo/scripts/dbbench_pipeline/lib/tree_identity.py 0ac2 "
+               "/repo/scripts/dbbench_pipeline/lib/prewarm_db.py {rd}/prewarm.json taskset -c 0-7 db_bench "
+               "--benchmarks=x --rl_host_log={rd}/host_log.jsonl --reads={n} --db={db} --ttl_seconds=0{extra}")
+        native = cmd.format(db="/repo/db/b/suite-dbs/W1/T5-l1512-k8-nat-read/40M/T5/native",
+                            rd="/repo/db/b/nat-read-W1/T5-l1512-k8/40M/T5/native", n=40000000, extra="")
+        arm = cmd.format(db="/repo/db/b/suite-dbs/W1/T5-l1512-k8-sl0v2-read/2M/T5/turn_vdn",
+                         rd="/repo/db/b/sl0v2-read-W1/T5-l1512-k8/2M/T5/turn_vdn", n=2000000,
+                         extra=" --rl_plugin=/p.so --rl_plugin_config=/c.json --rl_scan_sample_stride=16")
+        self.assertEqual(RB.norm(native, root), RB.norm(arm, root))
+        unwarmed = arm.replace("/repo/scripts/dbbench_pipeline/lib/prewarm_db.py /repo/db/b/sl0v2-read-W1/"
+                               "T5-l1512-k8/2M/T5/turn_vdn/prewarm.json ", "")
+        self.assertNotEqual(RB.norm(native, root), RB.norm(unwarmed, root))
+
     def test_ttl_config_and_lag(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)

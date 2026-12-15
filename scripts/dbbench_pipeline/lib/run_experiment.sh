@@ -655,6 +655,18 @@ elif [[ -n "$SUITE_WORKLOAD" ]] && (( LONG_MATRIX )); then
        "set TREE_DIR (preload_tree.sh builds it)." >&2
   exit 1
 fi
+# C5 (2026-12-14): a tree run's copy read into RAM before db_bench opens it.
+PREWARM_FINGERPRINT=""
+case "$PREWARM_TREE_COPY" in
+  0) ;;
+  1) (( TREE_MODE )) || {
+       echo "PREWARM_TREE_COPY=1 prewarms a tree's copy: set TREE_DIR." >&2
+       exit 1
+     }
+     PREWARM_FINGERPRINT=":prewarm1" ;;
+  *) echo "PREWARM_TREE_COPY must be 0 or 1, not $PREWARM_TREE_COPY." >&2
+     exit 1 ;;
+esac
 if (( ! TREE_MODE )); then
 (( LOAD_PERCENT > 0 && LOAD_PERCENT < 100 )) || {
   echo "LOAD_PERCENT must be between 1 and 99." >&2
@@ -994,6 +1006,7 @@ cp "$LIB/config.sh" "$RESULTS_ROOT/config.sh"
   printf 'MIXGRAPH_DECOUPLE_SIZES=%q\n' "$MIXGRAPH_DECOUPLE_SIZES"
   printf 'TREE_DIR=%q\n' "$TREE_DIR"
   printf 'TREE_SHA256=%q\n' "$TREE_SHA256"
+  printf 'PREWARM_TREE_COPY=%q\n' "$PREWARM_TREE_COPY"
   printf 'RUN_MEMORY_MAX=%q\n' "$RUN_MEMORY_MAX"
   printf 'OPEN_FILES=%q\n' "$OPEN_FILES"
 } > "$RESULTS_ROOT/effective_config.env"
@@ -1176,7 +1189,7 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
   local effective_l0_slowdown="$L0_SLOWDOWN_TRIGGER"
   local effective_l0_stop="$L0_STOP_TRIGGER"
   local effective_priority="$COMPACTION_PRIORITY"
-  fingerprint="${WORKLOAD_PROFILE}:${size_label}:T${ratio}:k${KEY_SIZE}:v${VALUE_SIZE}:wb${WRITE_BUFFER_SIZE}:sst${TARGET_FILE_SIZE}:block${BLOCK_SIZE}:l1${MAX_BYTES_FOR_LEVEL_BASE}:levels${NUM_LEVELS}:l0-${effective_l0_compaction}-${effective_l0_slowdown}-${effective_l0_stop}:pri${effective_priority}:load${LOAD_PERCENT}:mix${MIX_GET_RATIO}-${MIX_PUT_RATIO}-${MIX_SEEK_RATIO}:scan${SCAN_LENGTH}-${MIX_MAX_SCAN_LENGTH}${SKEW_FINGERPRINT}${POWER_FINGERPRINT}${SUITE_FINGERPRINT}${TREE_FINGERPRINT}:cache${BLOCK_CACHE_SIZE}:bloom${BLOOM_BITS}:bg${MAX_BACKGROUND_JOBS}:threads${THREADS}:wal${DISABLE_WAL}:dio${USE_DIRECT_IO}${MULTIPLIER_FINGERPRINT}${TTL_FINGERPRINT}${SETTLE_FINGERPRINT}${QBAR_FINGERPRINT}${PRICES_FINGERPRINT}${PLUGIN_FINGERPRINT}:dynamic0:soft${SOFT_PENDING_BYTES}:hard${HARD_PENDING_BYTES}:binary${DBBENCH_SHA256}:objective${RESEARCH_OBJECTIVE_SHA256}"
+  fingerprint="${WORKLOAD_PROFILE}:${size_label}:T${ratio}:k${KEY_SIZE}:v${VALUE_SIZE}:wb${WRITE_BUFFER_SIZE}:sst${TARGET_FILE_SIZE}:block${BLOCK_SIZE}:l1${MAX_BYTES_FOR_LEVEL_BASE}:levels${NUM_LEVELS}:l0-${effective_l0_compaction}-${effective_l0_slowdown}-${effective_l0_stop}:pri${effective_priority}:load${LOAD_PERCENT}:mix${MIX_GET_RATIO}-${MIX_PUT_RATIO}-${MIX_SEEK_RATIO}:scan${SCAN_LENGTH}-${MIX_MAX_SCAN_LENGTH}${SKEW_FINGERPRINT}${POWER_FINGERPRINT}${SUITE_FINGERPRINT}${TREE_FINGERPRINT}${PREWARM_FINGERPRINT}:cache${BLOCK_CACHE_SIZE}:bloom${BLOOM_BITS}:bg${MAX_BACKGROUND_JOBS}:threads${THREADS}:wal${DISABLE_WAL}:dio${USE_DIRECT_IO}${MULTIPLIER_FINGERPRINT}${TTL_FINGERPRINT}${SETTLE_FINGERPRINT}${QBAR_FINGERPRINT}${PRICES_FINGERPRINT}${PLUGIN_FINGERPRINT}:dynamic0:soft${SOFT_PENDING_BYTES}:hard${HARD_PENDING_BYTES}:binary${DBBENCH_SHA256}:objective${RESEARCH_OBJECTIVE_SHA256}"
   if is_turn_arm "$arm"; then
     start_turn_trainer "$result_dir" || exit 5
   fi
@@ -1200,6 +1213,14 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
     local script='cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5" && shift 5 && exec "$@"'
     copy_and_check=(bash -c "$script" copy-and-check "$TREE_DIR/db" "$db_dir"
                     "$PYTHON" "$LIB/tree_identity.py" "$TREE_SHA256")
+    if (( PREWARM_TREE_COPY )); then
+      # C5: the checked copy is read into RAM in the same memory scope, and
+      # the run fails unless >= 99.9% of its tables are resident.
+      script='cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5" && "$3" "$6" "$2" --out "$7" && shift 7 && exec "$@"'
+      copy_and_check=(bash -c "$script" copy-and-check "$TREE_DIR/db" "$db_dir"
+                      "$PYTHON" "$LIB/tree_identity.py" "$TREE_SHA256"
+                      "$LIB/prewarm_db.py" "$result_dir/prewarm.json")
+    fi
   fi
   [[ -z "$mix_phases" ]] || phases_flag=(--mix_phases="$mix_phases")
   command=(

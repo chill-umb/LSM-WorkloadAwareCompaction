@@ -184,6 +184,34 @@ class ReadsTest(unittest.TestCase):
         self.assertEqual(done.returncode, 1)
         self.assertIn("refused", done.stderr)
 
+    def write_levels(self, l0_by_t):
+        for ratio in m38.price_trees.SIZE_RATIOS:
+            d = self.root / "reads" / "build" / f"T{ratio}"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "levels.txt").write_text(json.dumps(
+                {"0": {"files": l0_by_t.get(ratio, 0), "mb": 0}, "1": {"files": 30, "mb": 120}}))
+
+    def test_c4_the_reads_refuse_a_price_tree_with_l0_files(self):
+        write_rounds(self.root / "reads")
+        (self.root / "base.json").write_text(json.dumps(base_record()))
+        args = [str(PIPELINE / "lib" / "machine_calibration.py"), "reads",
+                "--runs", str(self.root / "reads"), "--base", str(self.root / "base.json"),
+                "--db-bench-sha256", "c" * 64, "--out", str(self.root / "out.json")]
+        self.write_levels({10: 2})
+        done = subprocess.run(["python3", *args], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("T10 2", done.stderr)
+        done = subprocess.run(["python3", *args, "--allow-nonempty-l0"],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.write_levels({})
+        done = subprocess.run(["python3", *args], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        out = json.loads((self.root / "out.json").read_text())
+        self.assertEqual(0, out["machine_calibration"]["l0_files"]["T10"])
+        self.assertEqual(len(m38.price_trees.SIZE_RATIOS),
+                         len(out["machine_calibration"]["l0_files"]))
+
 
 class NativesTest(unittest.TestCase):
     def setUp(self):
@@ -389,6 +417,46 @@ class ShellStagesTest(unittest.TestCase):
                        CALIB_MT_WRITE_BUFFER="16M")
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("CALIB_MT_WRITE_BUFFER", done.stderr)
+
+    def test_38b_suite_geometry_dry_run(self):
+        """C6-1 (2026-12-14): suite-sized masters with settle, compact0, settle, the suite's
+        geometry on every run, the writer-only arm, and writer_bps per run."""
+        build = stub_db_bench(self.root)
+        out = self.root / "suite"
+        done = self.sh("lib/cost_model_runs.sh", CALIB_DRY_RUN="1", OUT=str(out),
+                       DBS=str(self.root / "dbs"), CALIB_REPEATS="1",
+                       DBBENCH_BUILD_DIR=str(build), CALIB_SUITE_GEOMETRY="1",
+                       CALIB_MT_WRITE_BUFFER="16777216", CALIB_MTFILL_KEYS="7680")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # 15 quiet + 5 readers x (4 rates + nbbig nb2j nbgarb nbflush nbwriter)
+        self.assertIn("60 runs", done.stdout)
+        load = (out / "build" / "b4k" / "load.command.txt").read_text().replace("\\,", ",")
+        # settle before compact0: settle flushes the memtable into L0.
+        self.assertIn("--benchmarks=filluniquerandom,settle,compact0,settle,levelstats", load)
+        self.assertFalse((out / "build" / "b4k" / "overwrite.command.txt").exists())
+        hit = (out / "runs" / "r1-quiet-hit" / "command.txt").read_text().split()
+        for flag in ("--write_buffer_size=16777216", "--target_file_size_base=4194304",
+                     "--max_bytes_for_level_base=134217728", "--cache_size=8388608",
+                     "--num=20000000"):
+            self.assertIn(flag, hit)
+        nbw = (out / "runs" / "r1-nbwriter-hit" / "neighbour.command.txt").read_text().split()
+        for flag in ("--disable_auto_compactions=1", "--arena_block_size=2097152",
+                     "--benchmark_write_rate_limit=16000000"):
+            self.assertIn(flag, nbw)
+        self.assertEqual([f for f in nbw if f.startswith("--write_buffer_size=")][-1],
+                         "--write_buffer_size=4294967296")
+        env = lambda label: (out / "runs" / label / "run.env").read_text()
+        self.assertIn("writer_bps=0\n", env("r1-quiet-hit"))
+        self.assertIn("writer_bps=16000000\n", env("r1-nbwriter-miss"))
+        self.assertIn("writer_bps=48000000\n", env("r1-nb48-seek0"))
+        self.assertIn("writer_bps=32000000\n", env("r1-nb2j-put"))
+        self.assertFalse((out / "runs" / "r1-nb4-hit").exists())
+        self.assertIn("suite_geometry=1", (out / "setup.env").read_text())
+        # A source tree needs the suite geometry.
+        done = self.sh("lib/cost_model_runs.sh", OUT=str(self.root / "s2"),
+                       DBS=str(self.root / "dbs2"), DBBENCH_BUILD_DIR=str(build),
+                       CALIB_B4K_SOURCE=str(self.root))
+        self.assertNotEqual(done.returncode, 0)
 
     def test_36_takes_each_workloads_q_bar_from_the_file(self):
         q = self.root / "qbar.json"

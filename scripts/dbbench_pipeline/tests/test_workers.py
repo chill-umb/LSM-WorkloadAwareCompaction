@@ -196,6 +196,11 @@ class CalibrateWorkersTest(WorkersBase):
             f"base={home}/node_ops/prices/prices.base.v5.json prices={home}/node_ops/prices/prices.provisional.v5.json"
             f" short= confirm=YES"))
         self.assertEqual(len(self.calls("tmux new-session -d -s fleet-calibrate")), 2)
+        # One log per calibration and T (12-14: a shared calibrate-T<T>.log was overwritten).
+        jobs = home / "node_ops" / "fleet-jobs"
+        self.assertTrue((jobs / "calibrate-this-machine-T2.log").is_file())
+        self.assertTrue((jobs / "calibrate-this-machine-T3.log").is_file())
+        self.assertFalse((jobs / "calibrate-T2.log").exists())
 
     def test_a_failed_t_is_named_and_the_next_t_still_runs(self):
         ran = self.calibrate("1 10.0.0.11\n2 10.0.0.12\n",

@@ -135,6 +135,9 @@ def row(kind, arm="quiet", tree="b4k", nexts=0, per=1e-6, ops=100000, **extra):
     elif kind == "memtable":
         perf = {"get_from_memtable_time": int(0.22e-6 * 1e9 * ops),
                 "get_from_memtable_count": ops}
+    elif kind == "mtfill":
+        perf = {"get_from_memtable_time": int(0.35e-6 * 1e9 * ops),
+                "get_from_memtable_count": ops}
     elif kind == "put":
         hist["rocksdb.db.write.micros"] = (ops, int(0.5e-6 * per / 1e-6 * ops * 1e6))
     elif kind == "seek":
@@ -200,12 +203,19 @@ class ForegroundTest(unittest.TestCase):
         lam = 0.5
         specs = [("miss", 0, "probe"), ("hit", 0, "block"),
                  ("seek", 0, "seek"), ("seek", 64, "step"), ("put", 0, "put")]
+        # A scan's time is its seek plus its advance (C3, 2026-12-14): the
+        # seek slows as the seek type, the steps as the step type.
+        q0, adv = 2e-6, 0.3e-6 * 64 * 1.2 + 1.5e-6 * 64 * 1.2 / 32
         for kind, nexts, x_type in specs:
             for x_rate in (5e6, 20e6, 40e6, 80e6):
                 for read_rate in (1.1 * x_rate, 4 * x_rate):
                     busy = rng.uniform(0.3, 1.8)
                     kb, kj = truth[x_type]
                     s = kb * (x_rate + lam * read_rate) + kj * busy
+                    if x_type == "step":
+                        kbs, kjs = truth["seek"]
+                        s_seek = kbs * (x_rate + lam * read_rate) + kjs * busy
+                        s = (q0 * (1 + s_seek) + adv * (1 + s)) / (q0 + adv) - 1
                     rows.append(row(kind, arm="neighbour", nexts=nexts,
                                     per=1e-6 * (1 + s),
                                     neighbour={"x_rate": x_rate,
@@ -225,6 +235,146 @@ class ForegroundTest(unittest.TestCase):
         prices = {"schema": 6, "cost_model": 2}
         self.assertTrue(set(cm.STEP_TYPES) <= set(kappa["B"]))
         del prices
+
+
+def loaded(kind, busy, nexts=0, arm="nb", label="", x_per_job=8e8, writer_bps=None,
+           s=0.0, **extra):
+    """A loaded run whose neighbour ran `busy` jobs writing x_per_job B/s each."""
+    nb = {"x_rate": x_per_job * busy, "read_rate": 0.9 * x_per_job * busy,
+          "busy_flush": 0.1 * busy, "busy_l0": 0.2 * busy, "busy_deep": 0.7 * busy,
+          "busy_move": 0.0}
+    out = row(kind, arm=arm, nexts=nexts, per=1e-6 * (1 + s), neighbour=nb,
+              label=label, **extra)
+    if writer_bps is not None:
+        out["writer_bps"] = str(writer_bps)
+    return out
+
+
+class FixesTest(unittest.TestCase):
+    """The 2026-12-14 fixes C1, C2, C3 and C6-1's writer column."""
+
+    def test_c1_scaling_leaves_the_fit_and_scales_the_errors(self):
+        rng = random.Random(5)
+        x = [[1.0, rng.uniform(0, 2)] for _ in range(20)]
+        y = [0.3 + 0.2 * b + rng.gauss(0, 0.01) for _, b in x]
+        import numpy as np
+        c1, se1, rss1 = cal.ols(np.array(x), np.array(y))
+        big = np.array(x) * np.array([1.0, 1e8])
+        c2, se2, rss2 = cal.ols(big, np.array(y))
+        self.assertAlmostEqual(rss1, rss2, places=12)
+        self.assertAlmostEqual(c1[1], c2[1] * 1e8, places=9)
+        self.assertAlmostEqual(se1[1], se2[1] * 1e8, places=9)
+
+    def test_c1_drops_an_unidentified_byte_term_and_refits_busy(self):
+        # Bytes/s ~1e8 rise with busy; the slowdown follows busy alone. The
+        # kept kappa_j is busy's own slope (0.2), and lambda falls to 0.
+        rng = random.Random(11)
+        rows = ForegroundTest().quiet_rows()
+        for kind, nexts in (("miss", 0), ("hit", 0), ("seek", 0), ("seek", 64), ("put", 0)):
+            for i in range(10):
+                busy = rng.uniform(0.2, 1.5)
+                rows.append(loaded(kind, busy, nexts=nexts,
+                                   x_per_job=8e8 * (1 + rng.gauss(0, 0.15)),
+                                   s=0.2 * busy + rng.gauss(0, 0.004)))
+        kappa = cal.fit_kappa(rows)
+        self.assertEqual(0.0, kappa["lambda"])
+        for x in ("probe", "block", "seek", "put"):
+            self.assertEqual(0.0, kappa["B"][x], x)
+            self.assertAlmostEqual(0.2, kappa["J"][x]["l0"], delta=0.01, msg=x)
+        self.assertTrue(kappa["refitted"])
+        self.assertIn("block: busy", kappa["basis"])
+
+    def test_c2_the_mtfill_timer_prices_the_memtable(self):
+        base = ForegroundTest.BASE
+        rows = ForegroundTest().quiet_rows() + [row("mtfill", perf_level="4")]
+        fg = cal.fit_foreground(rows, base)
+        self.assertAlmostEqual(0.35e-6, fg["core_seconds"]["c_mt"], delta=1e-9)
+        self.assertIn("mtfill", fg["notes"]["c_mt"])
+        # Without it, the 1 GiB memtable run still prices it.
+        fg = cal.fit_foreground(ForegroundTest().quiet_rows(), base)
+        self.assertAlmostEqual(0.22e-6, fg["core_seconds"]["c_mt"], delta=1e-9)
+        self.assertIn("fallback", fg["notes"]["c_mt"])
+        # An untimed mtfill run (perf level 1) is not a timer.
+        rows = ForegroundTest().quiet_rows() + [row("mtfill", perf_level="1")]
+        self.assertAlmostEqual(0.22e-6, cal.fit_foreground(rows, base)["core_seconds"]["c_mt"],
+                               delta=1e-9)
+
+    def test_c3_steps_are_priced_apart_from_the_seek(self):
+        # The seek slows 25% per running job, the advance 5%: the whole scan
+        # would show ~9% per job; the paired seek_nexts 0 run takes the seek off.
+        rows = ForegroundTest().quiet_rows()
+        q0, adv = 2e-6, 0.3e-6 * 64 * 1.2 + 1.5e-6 * 64 * 1.2 / 32
+        rng = random.Random(2)
+        for rep_ in range(1, 4):
+            for arm, busy in (("nb8", 0.3), ("nb16", 0.6), ("nb32", 1.1), ("nb2j", 1.6)):
+                b = busy * (1 + rng.gauss(0, 0.03))
+                label = f"r{rep_}-{arm}"
+                xj = lambda: 8e8 * (1 + rng.gauss(0, 0.2))   # bytes per job vary by run
+                rows.append(loaded("seek", b, arm=arm, label=label + "-seek0", s=0.25 * b,
+                                   x_per_job=xj()))
+                whole = (q0 * (1 + 0.25 * b) + adv * (1 + 0.05 * b)) / (q0 + adv) - 1
+                rows.append(loaded("seek", b, nexts=64, arm=arm, label=label + "-seek64", s=whole,
+                                   x_per_job=xj()))
+                for kind in ("hit", "miss", "put"):
+                    rows.append(loaded(kind, b, arm=arm, label=f"{label}-{kind}", s=0.2 * b,
+                                       x_per_job=xj()))
+        kappa = cal.fit_kappa(rows)
+        self.assertAlmostEqual(0.25, kappa["J"]["seek"]["l0"], delta=0.005)
+        self.assertAlmostEqual(0.05, kappa["J"]["step"]["l0"], delta=0.005)
+        self.assertEqual(12, kappa["step_isolation"]["paired"])
+        self.assertEqual(0, kappa["step_isolation"]["model"])
+
+    def test_c3_unpaired_scans_subtract_the_seek_fit(self):
+        # No labels: the twins are ambiguous, so the seek fit's prediction of
+        # the seek is taken off instead.
+        rows = ForegroundTest().quiet_rows()
+        q0, adv = 2e-6, 0.3e-6 * 64 * 1.2 + 1.5e-6 * 64 * 1.2 / 32
+        rng = random.Random(8)
+        xj = lambda: 8e8 * (1 + rng.gauss(0, 0.2))
+        for b in (0.3, 0.6, 1.1, 1.6, 0.4, 0.9):
+            rows.append(loaded("seek", b, s=0.25 * b, x_per_job=xj()))
+            b2 = b * 1.4
+            rows.append(loaded("seek", b2, nexts=64, x_per_job=xj(),
+                               s=(q0 * (1 + 0.25 * b2) + adv * (1 + 0.05 * b2)) / (q0 + adv) - 1))
+            for kind in ("hit", "miss", "put"):
+                rows.append(loaded(kind, b, s=0.2 * b, x_per_job=xj()))
+        kappa = cal.fit_kappa(rows)
+        self.assertEqual(6, kappa["step_isolation"]["model"])
+        self.assertAlmostEqual(0.05, kappa["J"]["step"]["l0"], delta=0.005)
+
+    def test_c6_writer_rate_is_a_nuisance_not_a_job(self):
+        # The writer alone slows reads 1.3% per 16 MB/s; each job 18.5%.
+        rows = ForegroundTest().quiet_rows()
+        rng = random.Random(4)
+        for rep_ in range(1, 4):
+            for arm, busy, w in (("nbwriter", 0.0, 16e6), ("nb16", 0.24, 16e6),
+                                 ("nb32", 0.5, 32e6), ("nb2j", 0.55, 32e6)):
+                for kind, nexts in (("hit", 0), ("miss", 0), ("seek", 0), ("seek", 64), ("put", 0)):
+                    b = busy * (1 + rng.gauss(0, 0.05))
+                    s = 0.185 * b + 0.013 * w / 16e6 + rng.gauss(0, 0.002)
+                    rows.append(loaded(kind, b, nexts=nexts, arm=arm, writer_bps=int(w),
+                                       label=f"r{rep_}-{arm}-{kind}{nexts}", s=s,
+                                       x_per_job=8e8 * (1 + rng.gauss(0, 0.2))))
+        kappa = cal.fit_kappa(rows)
+        self.assertAlmostEqual(0.185, kappa["J"]["block"]["l0"], delta=0.02)
+        self.assertAlmostEqual(0.013, kappa["writer_nuisance"]["per_16_MB_s"]["block"], delta=0.004)
+        # Without the writer-only arm there is no nuisance column.
+        rows = [r for r in rows if r.get("arm") != "nbwriter"]
+        self.assertNotIn("writer_nuisance", cal.fit_kappa(rows))
+
+
+class ColdRunTest(unittest.TestCase):
+    def test_c6_a_run_that_read_from_the_ssd_is_left_out(self):
+        rows = ForegroundTest().quiet_rows()
+        cold = row("hit", per=3e-6, disk_sectors_read="900000")   # 3x slower, from the SSD
+        warm = row("hit", disk_sectors_read="1200")
+        base = ForegroundTest.BASE
+        plain = cal.fit_foreground(rows, base)["core_seconds"]["c_get0"]
+        self.assertAlmostEqual(plain, cal.fit_foreground(rows + [cold, warm], base)
+                               ["core_seconds"]["c_get0"], delta=1e-12)
+        self.assertFalse(cal.warm_enough(cold))
+        self.assertTrue(cal.warm_enough(warm))
+        self.assertTrue(cal.warm_enough(row("hit")))   # older runs record nothing
 
 
 class CommandsTest(unittest.TestCase):

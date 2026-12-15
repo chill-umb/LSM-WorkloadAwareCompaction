@@ -130,6 +130,11 @@ PRELOAD_SEED="${PRELOAD_SEED:-1000}"
 # need SUITE_MEMORY_MAX).
 TREE_ROOT="${TREE_ROOT:-.dbbench_pipeline_trees}"
 TREE_DIR="${TREE_DIR:-}"
+# C5 (2026-12-14): 1 reads a tree run's copy into the page cache inside the
+# run's memory cap (lib/prewarm_db.py, >= 99.9% of its tables resident, else
+# the run fails) before db_bench opens it; the run's fingerprint then carries
+# :prewarm1. 0 (default) leaves the copy as cp left it.
+PREWARM_TREE_COPY="${PREWARM_TREE_COPY:-0}"
 RUN_MEMORY_MAX="${RUN_MEMORY_MAX:-}"
 
 # D-29 §2: "<profile> <family> <WORKLOAD_SKEW> <get> <put> <seek> <insert>

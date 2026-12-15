@@ -54,17 +54,73 @@ def warmed_prior(k_now=4.0, n0=None, r_lin=2e-6, r_hst=1e-6, flush=16 * M, files
 
 class PriorTest(unittest.TestCase):
     def test_reads_scale_linearly_and_hidden_steps_quadratically_with_the_queue(self):
+        # P1 (2026-12-14): the cycle holds (K - 1) / 2 files on average when no
+        # merge runs (no flush yet: b = 0), so the queue is 5 - 1.5 = 3.5.
         pr = warmed_prior(k_now=4.0, n0=5.0, r_lin=3.0, r_hst=2.0, flush=0.0, files=0)
-        nq = 5.0 - 0.5 * 4.0                        # the files above half the trigger
+        nq = 5.0 - 0.5 * (4.0 - 1.0)
         self.assertAlmostEqual(pr.nq, nq)
-        n_ref = nq + 0.5 * 4.0
+        self.assertAlmostEqual(pr.n_obs_ema, 5.0)
+        n_ref = 5.0
         for k in (2.0, 5.0, 8.0):                   # 5: a K between rungs (the live cap)
-            ratio = (nq + 0.5 * k) / n_ref
+            ratio = (nq + 0.5 * (k - 1.0)) / n_ref
             total, r0, direct, interf = pr.predict_turn_cost(k)
             self.assertAlmostEqual(r0, 3.0 * ratio + 2.0 * ratio * ratio)
             self.assertEqual((direct, interf), (0.0, 0.0))       # no flush yet: reads alone
             self.assertAlmostEqual(total, r0)
         self.assertAlmostEqual(pr.predict_turn_cost(4.0)[1], 5.0)  # the trigger in force: as measured
+
+    def p1_prior(self, k_ema, n_obs, t_dev_share):
+        """A prior in a given state whose merges take t_dev_share[K] of a turn."""
+        pr = L0P.L0PriorV2(pricing(), half_life=16.0)
+        pr.turns, pr.k_ema, pr.n_obs_ema, pr.r0_lin, pr.r0_hst = 5, k_ema, n_obs, 1.0, 0.0
+        t_turn = pr.turn_ops_ema / pr.p.q_bar
+        pr._merge_stats = lambda K: (0.0, 0.0, t_dev_share.get(K, 0.0) * t_turn)
+        return pr
+
+    def test_p1_steady_state_k2_against_k3(self):
+        # At K 2 an L0 merge runs 14% of the turn, at K 3 9.5% (the l0v2 runs).
+        share = {2.0: 0.14, 3.0: 0.095}
+        pr = self.p1_prior(2.0, 0.5 + 0.5 * 0.14 * 3.0, share)   # steady state: n_obs = n_cycle(2)
+        self.assertAlmostEqual(0.71, pr._n_cycle(2.0), places=6)
+        self.assertAlmostEqual(1.19, pr._n_cycle(3.0), places=6)
+        rho3 = pr.predict_turn_cost(3.0)[1]                 # r0_lin 1: the read ratio
+        self.assertAlmostEqual(1.19 / 0.71, rho3, places=6)
+        self.assertAlmostEqual(1.68, rho3, delta=0.01)       # K / 2 gave 1.50
+        self.assertAlmostEqual(1.0, pr.predict_turn_cost(2.0)[1], places=6)
+
+    def test_p1_update_adds_the_merge_term_from_the_turns_l0_jobs(self):
+        pr = L0P.L0PriorV2(pricing(), half_life=16.0)
+        job = cm.Job(kind="l0", level=0, s=1.0, o=1.0, x=1.0, span_s=0.14)
+        pr.update(2.0, 0.5, 256 * M, 1.0, 0.0, 0.0, 0, [job], rho(), turn_ops=64000.0, turn_s=1.0)
+        # n0 leaves out the K files being merged: b K added back (owner 2026-12-14).
+        self.assertAlmostEqual(0.5 + 0.14 * 2.0, pr.n_obs_ema)         # the first turn sets it
+        pr = L0P.L0PriorV2(pricing(), half_life=16.0)
+        pr.update(8.0, 3.0, 256 * M, 1.0, 0.0, 0.0, 0, [job], rho(), turn_ops=64000.0, turn_s=0.5)
+        self.assertAlmostEqual(3.0 + 0.28 * 8.0, pr.n_obs_ema)
+        self.assertEqual(64000.0, pr.turn_ops_ema)
+
+    def test_p1_startup_on_an_empty_l0_at_k8(self):
+        # A tree starting at K 8 with L0 empty: n0 0, 0, 1, 1 and no merge yet.
+        pr = L0P.L0PriorV2(pricing(), half_life=16.0)
+        for n0 in (0.0, 0.0, 1.0, 1.0):
+            pr.update(8.0, n0, 256 * M, 1.0, 0.0, 0.0, 0, [], rho())
+        self.assertLess(pr.n_obs_ema, 1.0)
+        self.assertEqual(0.0, pr.nq)
+        step_new = pr.predict_turn_cost(3.0)[1] - pr.predict_turn_cost(2.0)[1]
+        # The old reference was K / 2 = 4 files: a file cost 1 / 4 of the reads.
+        step_old = (0.5 * 3.0 - 0.5 * 2.0) / (0.5 * 8.0)
+        self.assertGreaterEqual(step_new, 4.0 * step_old)
+
+    def test_p1_no_phantom_queue_when_l0_cycles_at_k8(self):
+        pr = L0P.L0PriorV2(pricing(), half_life=16.0)
+        old_nq = 0.0
+        alpha = 1.0 - 0.5 ** (1.0 / 16.0)
+        for t in range(400):
+            n0 = float(t % 8)                    # 0 .. 7, no backlog
+            pr.update(8.0, n0, 256 * M, 1.0, 0.0, 0.0, 0, [], rho())
+            old_nq = max(0.0, n0 - 4.0) if t == 0 else (1 - alpha) * old_nq + alpha * max(0.0, n0 - 4.0)
+        self.assertLess(pr.nq, 0.3)
+        self.assertGreater(old_nq, 0.5)          # K / 2 counted ~0.75 files of queue
 
     def test_merge_overlap_falls_as_one_over_k_and_the_charges_are_cost_model_2s(self):
         p = pricing()

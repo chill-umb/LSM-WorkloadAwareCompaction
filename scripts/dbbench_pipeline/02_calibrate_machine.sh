@@ -111,7 +111,9 @@ if [[ "${1:-}" == workers ]]; then
     echo "cd $root || exit 1"
     echo 'all=0'
     for T in $1; do
-      clog="\"\$HOME/node_ops/fleet-jobs/calibrate-T$T.log\""
+      # One log per calibration and T: a rerun of another calibration never
+      # overwrites an older one's log (12-14: the 12-13 logs were).
+      clog="\"\$HOME/node_ops/fleet-jobs/calibrate-${CAL_SET[name]}-T$T.log\""
       echo "env CONFIRM_MACHINE_CALIBRATION=YES NVME=$root/db ALLOW_ROOT_DISK=1 CAL_T=$T" \
            "CAL_OPS=$(printf %q "${CAL_SET[ops]}") CAL_TAG=${CAL_SET[tag]}t$T" \
            "MACHINE_CAL_DIR=\"\$HOME/node_ops/machine-cal/${CAL_SET[name]}-T$T\"" \
@@ -278,10 +280,13 @@ if has_part natives; then
     stamp "natives: $w, ${OPS[$w]}M operations"
     status=0
     # MACHINE_CAL=off: these runs measure the calibration, so they cannot
-    # use it; 03 trims the SSD before each.
+    # use it; 03 trims the SSD before each. C5 (2026-12-14): the tree copy is
+    # read into RAM first (PREWARM_TREE_COPY=1) and the statistics are dumped
+    # every second, for compose's slowdown cross-check (C6-1).
     env SUITE_RUN_OPERATIONS_M="${OPS[$w]}" NVME="$NVME" RESUME=1 RL_TAG="$CAL_TAG" \
       RL_T="$CAL_T" RL_SETTING="$CAL_SETTING" RL_MODES=read RL_WORKLOADS="$w" \
       RL_ARMS=native PRICES_FILE="$PRICES_FILE" MACHINE_CAL=off \
+      PREWARM_TREE_COPY="${CAL_PREWARM:-1}" STATS_DUMP_PERIOD_SECONDS="${CAL_STATS_DUMP:-1}" \
       "$LIB/run_block.sh" >> "$CAL_OUT/natives.log" 2>&1 || status=$?
     if (( status != 0 )) || [[ ! -f "$(summary_of "$w")" ]]; then
       stamp "natives: $w FAILED (36 exit $status; see $CAL_OUT/natives.log)"
@@ -325,11 +330,16 @@ if has_part reads; then
       trim_now "$out/trim.txt"
       stamp "reads: building T$ratio"
       status=0
+      # C4 (2026-12-14): every price tree is read with L0 at 0 files (the
+      # reads' fits assume it): settle (which flushes the memtable first),
+      # then compact0 empties L0, then settle again (nothing left to flush,
+      # so L0 stays empty while L1 and below settle). compact0 before the
+      # first settle left the memtable's 1-2 files in L0 (12-14 calibration).
       ${launcher[@]+"${launcher[@]}"} "$DB_BENCH" \
-        --benchmarks=filluniquerandom,settle,levelstats --use_existing_db=0 \
+        --benchmarks=filluniquerandom,settle,compact0,settle,levelstats --use_existing_db=0 \
         "${TREE[@]}" "${DBBENCH_COMMON[@]}" > "$out/stdout.txt" 2>&1 || status=$?
       if (( status == 0 )) && grep -q '^RL_SETTLED ok=1' "$out/stdout.txt" &&
-         "$PY" "$LIB/price_trees.py" levels "$out/stdout.txt" > "$out/levels.txt"; then
+         "$PY" "$LIB/price_trees.py" levels --require-empty-l0 "$out/stdout.txt" > "$out/levels.txt"; then
         touch "$out/BUILT"
       else
         stamp "reads: T$ratio did not build and settle (exit $status; $out)"
@@ -382,9 +392,22 @@ if has_part cost; then
     # A memtable half full at the suite's write buffer (the 2 MiB recipe's
     # 960 entries, scaled): what a Get searches in the experiments' runs.
     mtfill=$(( 960 * SUITE_WRITE_BUFFER_SIZE / 2097152 ))
+    # C6-1 (2026-12-14): kappa measured at the suite's 20 GiB geometry, both
+    # copies in RAM (CAL_SUITE_GEOMETRY=0: the 3 GiB recipe). A settled T10
+    # suite tree of the suite's keys, if this machine still has one, is
+    # copied as the b4k master instead of building it (CAL_B4K_SOURCE).
+    suite_geometry="${CAL_SUITE_GEOMETRY:-1}"
+    b4k_source="${CAL_B4K_SOURCE:-}"
+    if [[ -z "$b4k_source" ]] && (( suite_geometry )); then
+      t10="$NVME/suite-trees/T10-l1128-k4-n${SUITE_PRELOAD_KEYS}-s1000"
+      if [[ -f "$t10/COMPLETED" && ! -e "$t10/DATABASE_REMOVED" && -f "$t10/db/CURRENT" ]]; then
+        b4k_source="$t10/db"
+      fi
+    fi
     status=0
     env OUT="$COST_DIR" DBS="$DBS/cost" CALIB_REPEATS="$CAL_COST_REPEATS" \
       CALIB_MT_WRITE_BUFFER="$SUITE_WRITE_BUFFER_SIZE" CALIB_MTFILL_KEYS="$mtfill" \
+      CALIB_SUITE_GEOMETRY="$suite_geometry" CALIB_B4K_SOURCE="$b4k_source" \
       "$LIB/cost_model_runs.sh" > "$CAL_OUT/cost.log" 2>&1 || status=$?
     if (( status == 0 )) && grep -q '^CALIB_RUNS_EXIT=0' "$CAL_OUT/cost.log"; then
       touch "$COST_DIR/DONE"

@@ -70,12 +70,34 @@ def window_inputs(pricer, lo: int, hi: int) -> dict:
     a, b = recs[lo], recs[hi]
     counts = cm.difference(cm._counts(a, pricer.names), cm._counts(b, pricer.names))
     ops = max(1, int(b["op"]) - int(a["op"]))
+    # P1 (2026-12-14): the window's operations and wall seconds, for the L0
+    # merges' busy share of the turn.
+    turn_s = (max(1e-6, (float(b["t_us"]) - float(a["t_us"])) / 1e6)
+              if ("t_us" in a and "t_us" in b) else None)
     return {"flush_bytes": flush_bytes, "flush_files": flush_files, "l0_jobs": l0_jobs,
-            "s0_done": sum(jb.s for jb in l0_jobs), "rho": cm.rho_of(pricer.p.v2, counts, ops)}
+            "s0_done": sum(jb.s for jb in l0_jobs), "rho": cm.rho_of(pricer.p.v2, counts, ops),
+            "turn_ops": float(ops), "turn_s": turn_s}
 
 
 class L0PriorV2:
-    """L0's tiered cost curve: predict_turn_cost(K) in money per turn."""
+    """L0's tiered cost curve: predict_turn_cost(K) in money per turn.
+
+    L0's mean file count at trigger K (P1, 2026-12-14; spec ~/node_ops/drafts/
+    2026-12-14-calibration-and-l0-prior-fixes-spec.md): between L0 merges L0
+    holds 0 .. K-1 files equally often, (K - 1) / 2 on average; for the share
+    b(K) of the turn an L0 merge runs it holds K, so
+    n_cycle(K) = (K - 1) / 2 + b(K) (K + 1) / 2. The observed count is the
+    plugin's n0 at each turn's end, which leaves out the files being merged
+    (controller/plugin.cc: num_files - num_files_compacting), plus b K, the K
+    files a running merge holds times the share b of the turn the turn's own
+    L0 jobs ran (owner, 2026-12-14: b K, not the spec's 0.5 b (K + 1); in the
+    Tier 2 replay of 284 runs it sat closer to the logged full count n0_all in
+    every K and mode); its EMA is n_obs_ema. The queue
+    above the cycle is nq = max(0, n_obs_ema - n_cycle(k_ema)), and reads at K
+    scale by (nq + n_cycle(K)) / n_obs_ema. This replaces K / 2, which counted
+    0.75 files of phantom queue at K 8 and, on a tree starting at K 8 with L0
+    empty, put the reference at 4 files where L0 held about 1.
+    """
 
     def __init__(self, pricing, half_life: float = 16.0):
         if not (math.isfinite(half_life) and half_life > 0):
@@ -90,23 +112,62 @@ class L0PriorV2:
         self.o_ratio = self.sat0 = self.rx = 1.0
         self.has_l0_merge = False
         self.m1_c1 = 0.0
+        self.n_obs_ema = 0.0
+        self.turn_ops_ema = 64000.0
 
     def _ema(self, cur: float, val: float) -> float:
         return val if self.turns == 1 else (1.0 - self.alpha) * cur + self.alpha * val
 
+    def _merge_stats(self, K: float) -> tuple[float, float, float]:
+        """(tau, y, t_dev) of a turn's L0 merges at trigger K: their price,
+        their bytes for kappa^B, and their device seconds."""
+        if not self.has_flush or self.i0 <= 0 or self.f_bytes <= 0 or self.m1_c1 <= 0 \
+                or not K > 0:
+            return (0.0, 0.0, 0.0)
+        v2 = self.p.v2
+        s_turn = self.i0
+        fl_turn = s_turn / self.f_bytes
+        o_turn = (fl_turn / K) * (self.o_ratio * self.m1_c1)
+        x_turn = self.rx * (s_turn + o_turn)
+        jobs_turn = fl_turn / (K * self.sat0)
+        tau = jobs_turn * v2.job["l0"] + v2.c_cr * (s_turn + o_turn) + v2.c_w * x_turn
+        y = x_turn + v2.lam * (s_turn + o_turn)
+        return (tau, y, tau / v2.p_dev)
+
+    def _n_cycle(self, K: float) -> float:
+        """L0's mean file count over a cycle at trigger K (no queue)."""
+        _, _, t_dev = self._merge_stats(K)
+        t_turn = max(self.turn_ops_ema / max(self.p.q_bar, 1.0), 1e-4)
+        b_k = min(1.0, t_dev / t_turn) if t_dev > 0.0 else 0.0
+        return 0.5 * (K - 1.0) + 0.5 * b_k * (K + 1.0)
+
     def update(self, k_now: float, n_l0_obs: float, m1_c1: float, r0_lin_turn: float,
                r0_hst_turn: float, flush_bytes: float, flush_files: int, l0_jobs: list,
-               rho_turn: dict) -> None:
-        """One priced turn at trigger k_now with n_l0_obs L0 files at its end."""
+               rho_turn: dict, turn_ops: float = 64000.0, turn_s: float | None = None) -> None:
+        """One priced turn at trigger k_now with n_l0_obs L0 files (those not
+        being merged) at its end; turn_ops and turn_s are its operations and
+        wall seconds (turn_s None: turn_ops / q_bar)."""
         self.turns += 1
         self.m1_c1 = float(m1_c1)
         self.r0_lin = self._ema(self.r0_lin, r0_lin_turn)
         self.r0_hst = self._ema(self.r0_hst, r0_hst_turn)
         self.k_ema = self._ema(self.k_ema, k_now)
         self.i0 = self._ema(self.i0, flush_bytes)
+        self.turn_ops_ema = self._ema(self.turn_ops_ema, float(turn_ops))
         for x in cm.STEP_TYPES:
             self.rho[x] = self._ema(self.rho[x], float(rho_turn.get(x, 0.0)))
-        self.nq = self._ema(self.nq, max(0.0, n_l0_obs - 0.5 * k_now))
+        # The turn's L0-merge busy share: its L0 jobs' spans (or their
+        # priced device time) over the turn's seconds.
+        dt = (float(turn_s) if (turn_s is not None and turn_s > 0.0)
+              else float(turn_ops) / max(self.p.q_bar, 1.0))
+        if l0_jobs and dt > 0.0:
+            span = sum(jb.span_s if (jb.span_s is not None and jb.span_s > 0.0)
+                       else cm.job_price(self.p.v2, jb) / self.p.v2.p_dev for jb in l0_jobs)
+            b_turn = min(1.0, span / dt)
+        else:
+            b_turn = 0.0
+        n_obs_turn = max(0.0, float(n_l0_obs)) + b_turn * float(k_now)
+        self.n_obs_ema = self._ema(self.n_obs_ema, n_obs_turn)
         if flush_files > 0 and flush_bytes > 0:
             f_t = flush_bytes / flush_files
             self.f_bytes = f_t if not self.has_flush else 0.9 * self.f_bytes + 0.1 * f_t
@@ -127,25 +188,22 @@ class L0PriorV2:
                     self.o_ratio = 0.85 * self.o_ratio + 0.15 * rat
                     self.sat0 = 0.85 * self.sat0 + 0.15 * sat
                     self.rx = 0.85 * self.rx + 0.15 * rx_t
+        # After the merge statistics, so the cycle uses this turn's.
+        self.nq = max(0.0, self.n_obs_ema - self._n_cycle(self.k_ema))
 
     def predict_turn_cost(self, K: float) -> tuple[float, float, float, float]:
         """(total, quiet reads, direct merge, interference), money per turn."""
         if self.turns == 0 or self.k_ema <= 0 or not K > 0:
             return (0.0, 0.0, 0.0, 0.0)
-        n_ref = max(0.5, self.nq + 0.5 * self.k_ema)
-        rho_k = max(0.5, self.nq + 0.5 * K) / n_ref
+        nq = max(0.0, self.n_obs_ema - self._n_cycle(self.k_ema))
+        n_ref = max(0.5, self.n_obs_ema)
+        n_k = max(0.5, nq + self._n_cycle(K))
+        rho_k = n_k / n_ref
         r0 = self.r0_lin * rho_k + self.r0_hst * rho_k * rho_k
         if not self.has_flush or self.i0 <= 0 or self.f_bytes <= 0 or self.m1_c1 <= 0:
             return (r0, r0, 0.0, 0.0)
         v2, p = self.p.v2, self.p
-        s_turn = self.i0
-        fl_turn = s_turn / self.f_bytes
-        o_turn = (fl_turn / K) * (self.o_ratio * self.m1_c1)
-        x_turn = self.rx * (s_turn + o_turn)
-        jobs_turn = fl_turn / (K * self.sat0)
-        tau = jobs_turn * v2.job["l0"] + v2.c_cr * (s_turn + o_turn) + v2.c_w * x_turn
-        y = x_turn + v2.lam * (s_turn + o_turn)
-        t_dev = tau / v2.p_dev
+        tau, y, t_dev = self._merge_stats(K)
 
         def interference(types) -> float:
             return p.q_bar * sum(self.rho[x] * (v2.kappa_b[x] * y + v2.kappa_j[x]["l0"] * t_dev)

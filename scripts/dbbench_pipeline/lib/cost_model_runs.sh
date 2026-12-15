@@ -64,6 +64,23 @@
 # CALIB_MTFILL_KEYS (960), CALIB_MT_WRITE_BUFFER (empty: the shared write
 # buffer), CALIB_PUT_BPS (20 MB/s), CALIB_READER_CPUS (0-3),
 # CALIB_NEIGHBOUR_CPUS (4-7), OUT, DBS. The last line is CALIB_RUNS_EXIT=0.
+#
+# Suite geometry (C6-1, 2026-12-14; spec ~/node_ops/drafts/2026-12-14-calibration-
+# and-l0-prior-fixes-spec.md, Phase 0 in ~/node_ops/diag/2026-12-14-c6-20g-check):
+# CALIB_SUITE_GEOMETRY=1 builds both masters as the suite builds its trees
+# (SUITE_PRELOAD_KEYS keys, 16 MiB write buffer, 4 MiB tables, 128 MiB L1, 8 MiB
+# cache; filluniquerandom,settle,compact0,settle, no overwrite step, L0 must
+# end empty: settle flushes the memtable, so compact0 comes after a first
+# settle), or copies b4k from CALIB_B4K_SOURCE (a settled suite tree's db
+# folder, LOG files left out) and runs settle,compact0,settle on it. Each run then: a reader
+# copy reused across read-only runs of one tree (fresh after a run that
+# writes), a fresh neighbour copy, the page cache dropped (CALIB_DROP_CACHE,
+# sudo), db_bench and its libraries re-read, and every copy read into RAM by
+# prewarm_db.py (CALIB_PREWARM; >= 99.9% resident or the run fails). It adds
+# arm nbwriter (CALIB_MID MB/s, no flush and no merge: compactions off, a 4 GiB
+# write buffer in 2 MiB arena blocks) and rates "8 16 32 48" by default.
+# Every run records writer_bps (the neighbour's set write rate, 0 when quiet)
+# and disk_sectors_read (the device's sectors read while the reader ran).
 
 set -Eeuo pipefail
 PIPE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -80,7 +97,16 @@ DRY="${CALIB_DRY_RUN:-0}"
 CALIB_REPEATS="${CALIB_REPEATS:-2}"
 CALIB_DURATION="${CALIB_DURATION:-20}"
 CALIB_LEAD="${CALIB_LEAD:-10}"
-read -r -a RATES <<< "${CALIB_RATES:-4 8 16 32}"
+CALIB_SUITE_GEOMETRY="${CALIB_SUITE_GEOMETRY:-0}"
+[[ "$CALIB_SUITE_GEOMETRY" =~ ^[01]$ ]] || { echo "[calib_v2] CALIB_SUITE_GEOMETRY must be 0 or 1" >&2; exit 1; }
+CALIB_B4K_SOURCE="${CALIB_B4K_SOURCE:-}"
+CALIB_PREWARM="${CALIB_PREWARM:-$CALIB_SUITE_GEOMETRY}"
+CALIB_DROP_CACHE="${CALIB_DROP_CACHE:-$CALIB_SUITE_GEOMETRY}"
+if (( CALIB_SUITE_GEOMETRY )); then
+  read -r -a RATES <<< "${CALIB_RATES:-8 16 32 48}"
+else
+  read -r -a RATES <<< "${CALIB_RATES:-4 8 16 32}"
+fi
 CALIB_MID="${CALIB_MID:-16}"
 CALIB_HIGH="${CALIB_HIGH:-32}"
 read -r -a NEXTS <<< "${CALIB_NEXTS:-0 16 64}"
@@ -143,7 +169,18 @@ if [[ "$DRY" != 1 ]]; then
   pgrep -x db_bench >/dev/null && fail "a db_bench is already running"
   mkdir -p "$DBS"
   free_gb="$(df --output=avail -BG "$DBS" | tail -n 1 | tr -dc 0-9)"
-  (( free_gb >= 40 )) || fail "only ${free_gb} GB free under $DBS; about 20 GB are used"
+  if (( CALIB_SUITE_GEOMETRY )); then
+    (( free_gb >= 150 )) || fail "only ${free_gb} GB free under $DBS; suite geometry uses about 100 GB"
+  else
+    (( free_gb >= 40 )) || fail "only ${free_gb} GB free under $DBS; about 20 GB are used"
+  fi
+  if [[ -n "$CALIB_B4K_SOURCE" ]]; then
+    (( CALIB_SUITE_GEOMETRY )) || fail "CALIB_B4K_SOURCE needs CALIB_SUITE_GEOMETRY=1"
+    [[ -f "$CALIB_B4K_SOURCE/CURRENT" ]] || fail "CALIB_B4K_SOURCE=$CALIB_B4K_SOURCE is no database folder"
+  fi
+  if (( CALIB_DROP_CACHE )); then
+    sudo -n true 2>/dev/null || fail "CALIB_DROP_CACHE=1 needs passwordless sudo"
+  fi
   ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
   (( $(ulimit -n) >= 16384 )) || fail "open-file limit $(ulimit -n) is under 16384"
 fi
@@ -151,8 +188,18 @@ command -v taskset >/dev/null || fail "taskset is not installed"
 reader=(taskset -c "$CALIB_READER_CPUS")
 neighbour=(taskset -c "$CALIB_NEIGHBOUR_CPUS")
 
+if (( CALIB_SUITE_GEOMETRY )); then
+  WRITE_BUFFER_SIZE="$SUITE_WRITE_BUFFER_SIZE"
+  TARGET_FILE_SIZE="$SUITE_TARGET_FILE_SIZE"
+  MAX_BYTES_FOR_LEVEL_BASE=134217728
+  BLOCK_CACHE_SIZE="$SUITE_BLOCK_CACHE_SIZE"
+fi
 dbbench_shared_flags
-load_ops="${LOAD_OPS:-$(programme1_load_operations)}"
+if (( CALIB_SUITE_GEOMETRY )); then
+  load_ops="${LOAD_OPS:-$SUITE_PRELOAD_KEYS}"
+else
+  load_ops="${LOAD_OPS:-$(programme1_load_operations)}"
+fi
 CALIB_OVERWRITES="${CALIB_OVERWRITES:-$((load_ops / 3))}"
 CALIB_GARBAGE_KEYS="${CALIB_GARBAGE_KEYS:-$((load_ops / 50))}"
 for want in --open_files= --key_size= --perf_level= --block_size=; do
@@ -204,7 +251,56 @@ mkdir -p "$OUT"
   echo "mtfill_keys=$CALIB_MTFILL_KEYS mt_write_buffer=${CALIB_MT_WRITE_BUFFER:-shared}"
   echo "rates_mb_s=${RATES[*]} mid=$CALIB_MID high=$CALIB_HIGH nexts=${NEXTS[*]}"
   echo "reader_cpus=$CALIB_READER_CPUS neighbour_cpus=$CALIB_NEIGHBOUR_CPUS"
+  echo "suite_geometry=$CALIB_SUITE_GEOMETRY b4k_source=${CALIB_B4K_SOURCE:-none} prewarm=$CALIB_PREWARM drop_cache=$CALIB_DROP_CACHE"
+  echo "write_buffer=$WRITE_BUFFER_SIZE target_file=$TARGET_FILE_SIZE l1=$MAX_BYTES_FOR_LEVEL_BASE cache=$BLOCK_CACHE_SIZE"
 } > "$OUT/setup.env"
+
+# --- suite geometry helpers (C6-1) ---------------------------------------
+copy_db() {  # $1 = source db folder, $2 = new copy: every file but LOG*
+  mkdir -p "$2"
+  find "$1" -maxdepth 1 -type f ! -name 'LOG*' -exec cp -a -t "$2" {} +
+}
+warm_programs() {  # db_bench and the libraries it loads, back into RAM
+  local libs
+  libs="$(ldd "$DB_BENCH" 2>/dev/null | awk '$3 ~ /^\// {print $3}')" || true
+  cat "$DB_BENCH" $libs > /dev/null 2>&1 || true
+}
+DISK_DEVICE=""
+disk_sectors_read() {  # sectors read so far on the device under $DBS
+  [[ -n "$DISK_DEVICE" ]] || DISK_DEVICE="$(basename "$(findmnt -n -o SOURCE --target "$DBS" 2>/dev/null)")"
+  awk -v d="$DISK_DEVICE" '$3 == d {print $6; found=1} END {if (!found) print 0}' /proc/diskstats
+}
+WORK_TREE_FILE="$DBS/work.tree"   # the master $WORK copies, unchanged since
+prepare_suite() {  # $1 = kind, $2 = tree, $3 = arm, $4 = run folder
+  local kind="$1" tree="$2" arm="$3" out="$4"
+  rm -rf "${WORK2:?}" "${DBS:?}/put"
+  trim_now "$out/trim.txt"
+  if [[ "$kind" != put ]]; then
+    if [[ "$(cat "$WORK_TREE_FILE" 2>/dev/null)" != "$tree" ]]; then
+      rm -rf "${WORK:?}" "$WORK_TREE_FILE"
+      copy_db "$MASTERS/$tree" "$WORK" || return 1
+      echo "$tree" > "$WORK_TREE_FILE"
+    fi
+    # A reader that writes (memtable, mtfill) changes its copy: the next
+    # run takes a fresh one.
+    [[ "$kind" != memtable && "$kind" != mtfill ]] || rm -f "$WORK_TREE_FILE"
+  fi
+  # (Called under ||, where set -e is off: each step checks its own status.)
+  if [[ "$arm" != quiet ]]; then copy_db "$MASTERS/b4k" "$WORK2" || return 1; fi
+  sync || return 1
+  if (( CALIB_DROP_CACHE )); then
+    echo 1 | sudo -n tee /proc/sys/vm/drop_caches > /dev/null || return 1
+  fi
+  warm_programs
+  if (( CALIB_PREWARM )); then
+    if [[ "$kind" != put ]]; then
+      "$PYTHON" "$PIPE/prewarm_db.py" "$WORK" --out "$out/prewarm_reader.json" > /dev/null || return 1
+    fi
+    if [[ "$arm" != quiet ]]; then
+      "$PYTHON" "$PIPE/prewarm_db.py" "$WORK2" --out "$out/prewarm_neighbour.json" > /dev/null || return 1
+    fi
+  fi
+}
 
 # 1. The two masters: load and settle (as stage 29), then overwrite and settle.
 for tree in b4k b16k; do
@@ -214,6 +310,30 @@ for tree in b4k b16k; do
   out="$OUT/build/$tree"; mkdir -p "$out"
   [[ "$DRY" == 1 ]] || { rm -rf "${MASTERS:?}/$tree"; mkdir -p "$MASTERS"; }
   trim_now "$out/trim.txt"
+  if (( CALIB_SUITE_GEOMETRY )); then
+    # C6-1: the suite's own tree, settled, L0 emptied (compact0), settled
+    # again (the first settle flushes the memtable into L0; the second has
+    # nothing to flush, so L0 stays empty).
+    if [[ "$tree" == b4k && -n "$CALIB_B4K_SOURCE" ]]; then
+      stamp "tree b4k: copy of $CALIB_B4K_SOURCE, settle, compact0, settle"
+      [[ "$DRY" == 1 ]] || copy_db "$CALIB_B4K_SOURCE" "$MASTERS/b4k"
+      run "$out/load.command.txt" "${reader[@]}" "$DB_BENCH" \
+        --benchmarks=settle,compact0,settle,levelstats --use_existing_db=1 \
+        "${GEOMETRY[@]}" --db="$MASTERS/$tree" "${FLAGS[@]}" > "$out/load.txt" 2>&1
+    else
+      stamp "tree $tree: load (suite geometry), settle, compact0, settle"
+      run "$out/load.command.txt" "${reader[@]}" "$DB_BENCH" \
+        --benchmarks=filluniquerandom,settle,compact0,settle,levelstats --use_existing_db=0 \
+        "${GEOMETRY[@]}" --db="$MASTERS/$tree" "${FLAGS[@]}" > "$out/load.txt" 2>&1
+    fi
+    if [[ "$DRY" != 1 ]]; then
+      grep -q '^RL_SETTLED ok=1' "$out/load.txt" || fail "tree $tree did not settle; see $out"
+      "$PYTHON" "$PIPE/price_trees.py" levels --require-empty-l0 "$out/load.txt" \
+        > "$out/levels.txt" || fail "tree $tree: L0 not empty after settle,compact0,settle; see $out"
+      cp "$out/load.txt" "$MASTERS/$tree.BUILT"
+    fi
+    continue
+  fi
   stamp "tree $tree: load"
   run "$out/load.command.txt" "${reader[@]}" "$DB_BENCH" \
     --benchmarks=filluniquerandom,settle,levelstats --use_existing_db=0 \
@@ -250,6 +370,9 @@ neighbour_flags() {  # $1 = arm: fills NB with the neighbour's own flags
     nb2j) rate="$CALIB_HIGH"; NB+=(--max_background_compactions=2) ;;
     nbgarb) rate="$CALIB_MID"; NB+=(--num="$CALIB_GARBAGE_KEYS") ;;
     nbflush) rate="$CALIB_MID"; NB+=(--disable_auto_compactions=1 --write_buffer_size=$((256 << 20))) ;;
+    # C6-1: the foreground writer alone (no flush, no merge over the run).
+    nbwriter) rate="$CALIB_MID"; NB+=(--disable_auto_compactions=1 --write_buffer_size=$((4 << 30))
+              --arena_block_size=$((2 << 20))) ;;
     *) fail "unknown neighbour arm $1" ;;
   esac
   NB+=(--benchmark_write_rate_limit=$((rate * MB)))
@@ -299,19 +422,27 @@ run_one() {  # $1 = label, $2 = arm, $3 = kind, $4 = tree, $5 = nexts, $6 = perf
                     --benchmark_write_rate_limit="$CALIB_PUT_BPS") ;;
   esac
   measured+=(--db="$db")
+  local writer_bps=0
+  if [[ "$arm" =~ ^nb([0-9]+)$ ]]; then writer_bps=$((BASH_REMATCH[1] * MB))
+  elif [[ "$arm" == nb2j ]]; then writer_bps=$((CALIB_HIGH * MB))
+  elif [[ "$arm" != quiet ]]; then writer_bps=$((CALIB_MID * MB)); fi
   if [[ "$DRY" != 1 ]]; then
-    rm -rf "${WORK:?}" "${WORK2:?}" "${DBS:?}/put"
-    trim_now "$out/trim.txt"
-    [[ "$kind" == put ]] || cp -a "$MASTERS/$tree" "$WORK"
-    [[ "$arm" == quiet ]] || cp -a "$MASTERS/b4k" "$WORK2"
-    sync
+    if (( CALIB_SUITE_GEOMETRY )); then
+      prepare_suite "$kind" "$tree" "$arm" "$out" || status=96
+    else
+      rm -rf "${WORK:?}" "${WORK2:?}" "${DBS:?}/put"
+      trim_now "$out/trim.txt"
+      [[ "$kind" == put ]] || cp -a "$MASTERS/$tree" "$WORK"
+      [[ "$arm" == quiet ]] || cp -a "$MASTERS/b4k" "$WORK2"
+      sync
+    fi
   fi
   {
     echo "label=$label"; echo "arm=$arm"; echo "kind=$kind"; echo "tree=$tree"
-    echo "nexts=$nexts"; echo "perf_level=$perf"
+    echo "nexts=$nexts"; echo "perf_level=$perf"; echo "writer_bps=$writer_bps"
     [[ "$arm" == quiet ]] || echo "neighbour_host_log=$out/neighbour_host_log.jsonl"
   } > "$out/run.env"
-  if [[ "$arm" != quiet ]]; then
+  if [[ "$arm" != quiet ]] && (( status == 0 )); then
     geometry b4k
     flags "$KEY_SIZE" 1
     neighbour_flags "$arm"
@@ -329,8 +460,11 @@ run_one() {  # $1 = label, $2 = arm, $3 = kind, $4 = tree, $5 = nexts, $6 = perf
     fi
   fi
   if (( status == 0 )); then
+    local sectors0=0
+    [[ "$DRY" == 1 ]] || sectors0="$(disk_sectors_read)"
     run "$out/command.txt" "${measured[@]}" > "$out/stdout.txt" 2>&1 || status=$?
     echo "end_wall_us=$(( $(date +%s%N) / 1000 ))" >> "$out/run.env"
+    [[ "$DRY" == 1 ]] || echo "disk_sectors_read=$(( $(disk_sectors_read) - sectors0 ))" >> "$out/run.env"
     if [[ -n "$nb_pid" ]] && ! kill -0 "$nb_pid" 2>/dev/null; then
       echo "[calib_v2] $label: the neighbour ended before the reader" >&2
       status=98
@@ -354,6 +488,7 @@ last_nexts="${NEXTS[${#NEXTS[@]}-1]}"
 arms=(quiet)
 for r in "${RATES[@]}"; do arms+=("nb$r"); done
 arms+=(nbbig nb2j nbgarb nbflush)
+if (( CALIB_SUITE_GEOMETRY )); then arms+=(nbwriter); fi
 for repeat in $(seq 1 "$CALIB_REPEATS"); do
   stamp "repeat $repeat"
   # Quiet first, then the loaded arms, the arm order rotated by repeat.

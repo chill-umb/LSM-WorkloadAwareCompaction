@@ -201,6 +201,9 @@ def norm(text: str, root: Path) -> str:
     text = re.sub(r"[^\s=]*/db/[^/\s]+/suite-dbs/\S*", "DBDIR", text)
     text = re.sub(r"[^\s=]*/db/[^/\s]+/suite-trees/", "TREES/", text)
     text = re.sub(r"[^\s=]*/tree_identity\.py", "TREECHECK", text)
+    # C5 prewarm (PREWARM_TREE_COPY=1): the reader script and its record, which lives in the run's own folder
+    text = re.sub(r"[^\s=]*/prewarm_db\.py", "PREWARMCHECK", text)
+    text = re.sub(r"[^\s=]*/prewarm\.json", "PREWARMREC", text)
     for pat, rep in ((r"--rl_host_log=\S*", "--rl_host_log=HOSTLOG"), (r"--reads=[0-9]+", "--reads=N"),
                      (r"--mix_phases=\S*", "--mix_phases=P"), (r" --rl_plugin(_config)?=\S*", ""),
                      (r" --ttl_seconds=[0-9]*", ""), (r" --rl_scan_sample_stride=[0-9]*", ""),

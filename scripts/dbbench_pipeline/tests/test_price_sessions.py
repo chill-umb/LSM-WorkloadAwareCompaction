@@ -275,6 +275,20 @@ class TreesTest(unittest.TestCase):
                          {"0": {"files": 2, "mb": 5}, "1": {"files": 4, "mb": 16},
                           "2": {"files": 30, "mb": 160}})
 
+    def test_c4_levels_can_require_an_empty_l0(self):
+        def run(l0, *flags):
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "stdout.txt"
+                out.write_text("\nLevel Files Size(MB)\n--------------------\n"
+                               f"  0        {l0}        5\n  1        4       16\n\n")
+                return subprocess.run(["python3", str(Path(price_trees.__file__)), "levels",
+                                       *flags, str(out)], capture_output=True, text=True)
+        self.assertEqual(0, run(0, "--require-empty-l0").returncode)
+        done = run(2, "--require-empty-l0")
+        self.assertEqual(1, done.returncode)
+        self.assertIn("L0 holds 2 files", done.stderr)
+        self.assertEqual(0, run(2).returncode)   # without the flag, as before
+
 
 class SessionTest(Ratio):
     def setUp(self):

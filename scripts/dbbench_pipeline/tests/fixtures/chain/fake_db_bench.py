@@ -46,7 +46,10 @@ if bench == "compact":
 if bench == "filluniquerandom,settle":
     print("RL_SETTLED ok=1 wait_micros=5 hold_micros=10000000")
     sys.exit(0)
-if bench == "filluniquerandom,settle,levelstats":
+# C4 (2026-12-14): price trees and cost masters build with settle, compact0,
+# settle (settle flushes the memtable, so compact0 needs a settle before it).
+if bench in ("filluniquerandom,settle,levelstats",
+             "filluniquerandom,settle,compact0,settle,levelstats"):
     db = Path(args["db"])
     marker = os.environ.get("FAKE_UNSETTLED_ONCE")
     if marker and db.as_posix().endswith("s1/T2") and not (Path(marker) / "s1-T2").exists():

@@ -27,6 +27,7 @@ SAMPLE = {
     "MAX_BACKGROUND_JOBS": "2", "THREADS": "1", "DISABLE_WAL": "0",
     "USE_DIRECT_IO": "0", "MULTIPLIER_FINGERPRINT": "", "TTL_FINGERPRINT": "",
     "POWER_FINGERPRINT": "", "SUITE_FINGERPRINT": "", "TREE_FINGERPRINT": "",
+    "PREWARM_FINGERPRINT": "",
     "SETTLE_FINGERPRINT": "", "QBAR_FINGERPRINT": "",
     "PRICES_FINGERPRINT": "", "PLUGIN_FINGERPRINT": "",
     "SOFT_PENDING_BYTES": "68719476736", "HARD_PENDING_BYTES": "274877906944",
@@ -77,7 +78,7 @@ class FingerprintTest(unittest.TestCase):
         for name in ("key_dist_a", "key_dist_b", "settle_hold_seconds",
                      "reference_rate", "prices_sha256", "plugin_sha256",
                      "plugin_config_sha256", "mix_phases", "tree_keys",
-                     "tree_seed", "tree_sha256"):
+                     "tree_seed", "tree_sha256", "prewarm"):
             self.assertIsNone(options[name], name)
         # D-29's generator options: absent is db_bench as released.
         self.assertEqual((options["decouple_query"], options["decouple_sizes"],
@@ -107,6 +108,23 @@ class FingerprintTest(unittest.TestCase):
             fingerprint_from_03(SUITE_FINGERPRINT=":dec10"))
         self.assertEqual((options["decouple_query"], options["decouple_sizes"],
                           options["mix_phases"]), (1, 0, None))
+
+    def test_c5_a_prewarmed_tree_copy_reaches_the_fingerprint_and_parses(self):
+        """2026-12-14 (C5): :prewarm1 follows the tree only when the copy was
+        read into RAM; without it a tree run's fingerprint is unchanged."""
+        tree = ":tree20000000-1000-" + "f" * 64
+        plain = fingerprint_from_03(TREE_FINGERPRINT=tree, LOAD_PERCENT="0")
+        warm = fingerprint_from_03(TREE_FINGERPRINT=tree, LOAD_PERCENT="0",
+                                   PREWARM_FINGERPRINT=":prewarm1")
+        self.assertNotIn("prewarm", plain)
+        self.assertIn(tree + ":prewarm1:cache", warm)
+        self.assertIsNone(select.parse_fingerprint_options(plain)["prewarm"])
+        options = select.parse_fingerprint_options(warm)
+        self.assertEqual(options["prewarm"], 1)
+        self.assertEqual(options["tree_keys"], 20000000)
+        self.assertEqual({k: v for k, v in options.items() if k != "prewarm"},
+                         {k: v for k, v in select.parse_fingerprint_options(plain).items()
+                          if k != "prewarm"})
 
     def test_a_controller_arm_carries_its_plugin_and_config(self):
         fingerprint = fingerprint_from_03(

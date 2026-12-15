@@ -26,7 +26,7 @@ def parse_fingerprint_options(fingerprint: str) -> dict[str, object]:
         r"mix([0-9.]+)-([0-9.]+)-([0-9.]+):scan(\d+)-(\d+)"
         r"(?::skew(\d+)-([0-9.]+))?(?::pow([0-9.]+)-([0-9.]+))?"
         r"(?::dec([01])([01]))?(?::ins([0-9.]+))?(?::ph([0-9._~]+))?"
-        r"(?::tree(\d+)-(\d+)-([0-9a-f]{64}))?:"
+        r"(?::tree(\d+)-(\d+)-([0-9a-f]{64}))?(?::prewarm([01]))?:"
         r"cache(\d+):bloom(\d+):bg(\d+):threads(\d+):wal([01]):"
         r"dio([01])(?::cap([0-9.x]+))?(?::ltm([0-9.x]+))?(?::ttl(\d+))?"
         r"(?::settle(\d+))?(?::qbar([0-9.]+))?(?::prices([0-9a-f]{64}))?"
@@ -48,7 +48,7 @@ def parse_fingerprint_options(fingerprint: str) -> dict[str, object]:
         "mix_max_scan_length", "keyrange_num", "value_theta",
         "key_dist_a", "key_dist_b",
         "decouple_query", "decouple_sizes", "mix_insert_ratio", "mix_phases",
-        "tree_keys", "tree_seed", "tree_sha256",
+        "tree_keys", "tree_seed", "tree_sha256", "prewarm",
         "block_cache_size", "bloom_bits",
         "max_background_jobs", "threads", "disable_wal", "use_direct_io",
         "static_capacity_scales", "level_target_multipliers", "ttl_seconds",
@@ -72,7 +72,10 @@ def parse_fingerprint_options(fingerprint: str) -> dict[str, object]:
                 "prices_sha256": str, "plugin_sha256": str,
                 "plugin_config_sha256": str, "tree_keys": int,
                 "tree_seed": int, "tree_sha256": str, "ttl_seconds": int,
-                "scan_sample_stride": int}
+                "scan_sample_stride": int,
+                # C5 (2026-12-14): the tree copy read into RAM first; absent
+                # on every run before it and on runs that do not prewarm.
+                "prewarm": int}
     # D-29 §1's generator options; absent is db_bench's released behaviour:
     # coupled draws, no inserts, no phases. W5's phases are written with "_"
     # for ":" and "~" for ";", and read back as db_bench's --mix_phases.

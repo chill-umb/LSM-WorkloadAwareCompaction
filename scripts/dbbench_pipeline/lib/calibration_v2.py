@@ -44,6 +44,23 @@ identified (two standard errors); the basis is reported. The step types the
 runs measure are probe (readmissing), block (readrandom), seek (seekrandom,
 seek_nexts 0), step (seekrandom, seek_nexts > 0) and put (Put-only); the
 others take a stated stand-in.
+
+Fixes of 2026-12-14 (spec ~/node_ops/drafts/2026-12-14-calibration-and-l0-
+prior-fixes-spec.md; Phase 0 in ~/node_ops/diag/2026-12-14-c6-20g-check):
+- C1: ols fits on unit-norm columns (bytes/s ~1e8 next to busy ~1 had left
+  x'x near singular), and a term that is not identified is dropped and the
+  fit redone without it, so the kept term is not the two-term partial slope.
+  lambda is 0 unless some step type keeps a byte term at some lambda.
+- C2: c_mt comes from the mtfill timer run (perf level 4, the suite's write
+  buffer half full), not the 1 GiB memtable run (kept as a fallback).
+- C3: a scan's steps are priced apart from its seek: a loaded seek_nexts > 0
+  run's time less its paired seek_nexts 0 run (same repeat, arm and tree,
+  similar busy), over the quiet advance time; unpaired runs subtract the
+  seek fit's prediction instead.
+- C6-1: when the runs record the neighbour's foreground write rate
+  (writer_bps) and a writer-only arm (nbwriter, no jobs) exists, the rate is
+  a nuisance column: its slowdown is reported (writer_nuisance), never
+  charged to the jobs.
 """
 
 from __future__ import annotations
@@ -74,17 +91,66 @@ DATA_BLOCKS = ("rocksdb.block.cache.data.hit", "rocksdb.block.cache.data.miss")
 # --- least squares --------------------------------------------------------
 
 def ols(x: np.ndarray, y: np.ndarray):
-    """Coefficients, standard errors and the residual sum of squares."""
-    coef, *_ = np.linalg.lstsq(x, y, rcond=None)
-    resid = y - x @ coef
+    """Coefficients, standard errors and the residual sum of squares, fitted
+    on unit-norm columns (C1): scaling changes neither the fitted values nor
+    the residuals, but keeps x'x well conditioned when one column is bytes
+    per second (~1e8) and another a job count (~1)."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    norms = np.linalg.norm(x, axis=0)
+    scale = np.where(norms > 0, norms, 1.0)
+    xs = x / scale
+    coef_s, *_ = np.linalg.lstsq(xs, y, rcond=None)
+    resid = y - xs @ coef_s
     rss = float(resid @ resid)
-    dof = max(len(y) - x.shape[1], 1)
-    cov = np.linalg.pinv(x.T @ x) * rss / dof
-    return coef, np.sqrt(np.maximum(np.diag(cov), 0.0)), rss
+    dof = max(len(y) - xs.shape[1], 1)
+    cov_s = np.linalg.pinv(xs.T @ xs) * rss / dof
+    return coef_s / scale, np.sqrt(np.maximum(np.diag(cov_s), 0.0)) / scale, rss
 
 
 def identified(value: float, se: float) -> bool:
     return value > 0 and value >= 2 * se
+
+
+def refit(cols: dict, y: np.ndarray, main: list, nuisance: list = ()) -> dict:
+    """C1's refit rule over the main terms; nuisance columns are always in
+    the fit and kept whatever their sign. Fit all main terms; if only some
+    are identified, fit again with those alone (each kept only if still
+    identified); if none is, take the one-term fit with the lowest residual
+    among those whose term is identified; else no main term. The coefficients,
+    errors and residual returned are those of the final fit."""
+    def fit(names):
+        use = list(names) + list(nuisance)
+        if not use:
+            return {}, {}, float(np.dot(y, y))
+        c, se, rss = ols(np.column_stack([cols[n] for n in use]), y)
+        return dict(zip(use, map(float, c))), dict(zip(use, map(float, se))), rss
+
+    c, se, _ = fit(main)
+    ok = [n for n in main if identified(c[n], se[n])]
+    # Columns that cannot be told apart (rank-deficient once scaled) give a
+    # minimum-norm split and meaningless errors: then no term counts as
+    # identified jointly, and the one-term fits decide.
+    xs = np.column_stack([cols[n] for n in list(main) + list(nuisance)]).astype(float)
+    norms = np.linalg.norm(xs, axis=0)
+    xs = xs / np.where(norms > 0, norms, 1.0)
+    if len(main) > 1 and np.linalg.matrix_rank(xs, tol=1e-9) < xs.shape[1]:
+        ok = []
+    if ok and len(ok) < len(main):
+        c, se, _ = fit(ok)
+        ok = [n for n in ok if identified(c[n], se[n])]
+    elif not ok:
+        best = None
+        for n in main:
+            c1, se1, rss1 = fit([n])
+            if identified(c1[n], se1[n]) and (best is None or rss1 < best[1]):
+                best = (n, rss1)
+        ok = [best[0]] if best else []
+    c, se, rss = fit(ok)
+    coef = {n: (c[n] if n in ok else 0.0) for n in main}
+    coef.update({n: c[n] for n in nuisance})
+    return {"coef": coef, "se": {n: se.get(n, math.nan) for n in list(main) + list(nuisance)},
+            "rss": rss, "kept": ok}
 
 
 # --- job prices -----------------------------------------------------------
@@ -342,6 +408,19 @@ def rows_command(args) -> int:
 
 # --- foreground prices and kappa ------------------------------------------
 
+# C6-1 (2026-12-14): a run whose device read more than this while the reader
+# ran (20 MiB; a DB open reads a few MB of MANIFEST and OPTIONS) read from
+# the SSD, not RAM: it is left out of every fit.
+DISK_LIMIT_SECTORS = 40960
+
+
+def warm_enough(row: dict) -> bool:
+    try:
+        return float(row.get("disk_sectors_read", 0)) <= DISK_LIMIT_SECTORS
+    except (TypeError, ValueError):
+        return True
+
+
 def timed(row: dict) -> bool:
     """A perf-level-4 run: its per-step timers are on, which slows it, so
     it gives timers (the memtable search) and never times."""
@@ -364,15 +443,27 @@ def fit_foreground(rows: list[dict], base_core: dict,
     blocks per step of the FOLD_TREE scans instead."""
     if fold_iblock is None:
         fold_iblock = not cm.TYPE_TICKERS["iblock"]
-    quiet = [r for r in rows if r.get("arm") == "quiet"]
+    quiet = [r for r in rows if r.get("arm") == "quiet" and warm_enough(r)]
     m = {id(r): per_op(r) for r in quiet}
     out, notes = {}, {}
     puts = [m[id(r)]["put"] for r in quiet if r.get("kind") == "put"]
     if puts:
         out["c_put"] = float(np.nanmean(puts))
-    mts = [m[id(r)]["memtable"] for r in quiet if r.get("kind") == "memtable"]
-    if mts:
-        out["c_mt"] = float(np.nanmean(mts))
+    # C2: the memtable search of the suite's write buffer, half full (mtfill
+    # at perf level 4); the 1 GiB memtable run only when there is none.
+    fills = [m[id(r)]["memtable"] for r in quiet
+             if r.get("kind") == "mtfill" and timed(r)
+             and not math.isnan(m[id(r)]["memtable"])]
+    mts = [m[id(r)]["memtable"] for r in quiet
+           if r.get("kind") == "memtable" and not math.isnan(m[id(r)]["memtable"])]
+    if fills:
+        out["c_mt"] = float(np.mean(fills))
+        notes["c_mt"] = ("get_from_memtable_time per Get, mtfill timer runs "
+                         "(perf level 4, the suite's write buffer half full)")
+    elif mts:
+        out["c_mt"] = float(np.mean(mts))
+        notes["c_mt"] = ("fallback: get_from_memtable_time per Get of the 1 GiB "
+                         "memtable run (no mtfill timer run)")
     gets = [m[id(r)] for r in quiet
             if r.get("kind") in ("hit", "miss") and not timed(r)]
     if gets:
@@ -443,7 +534,8 @@ def quiet_time(rows: list[dict], row: dict) -> float:
     """The in-store time per operation of the row's quiet twins."""
     key = lambda r: (r.get("kind"), r.get("tree"), r.get("nexts", "0"))
     twins = [per_op(r) for r in rows
-             if r.get("arm") == "quiet" and key(r) == key(row) and not timed(r)]
+             if r.get("arm") == "quiet" and key(r) == key(row) and not timed(r)
+             and warm_enough(r)]
     return float(np.nanmean([time_of(row.get("kind"), t) for t in twins])) \
         if twins else math.nan
 
@@ -454,48 +546,124 @@ def time_of(kind: str, measured: dict) -> float:
 
 
 KIND_TYPE = {"miss": "probe", "hit": "block", "put": "put"}
+REPEAT_TAG = re.compile(r"^(r\d+)-")
+# C3: a loaded scan and its seek_nexts 0 twin are paired when their
+# neighbours ran about as many jobs (within a quarter, or 0.05 when idle).
+PAIR_BUSY = 0.25
+
+
+def repeat_tag(row: dict) -> str:
+    """The repeat of a run's label (r1-nb16-hit -> r1), or ''."""
+    m = REPEAT_TAG.match(str(row.get("label", "")))
+    return m.group(1) if m else ""
+
+
+def busy_of(neighbour: dict) -> float:
+    return sum(neighbour.get("busy_" + k, 0.0) for k in cm.KINDS)
+
+
+def quiet_wall(rows: list[dict], tree, nexts) -> float:
+    twins = [per_op(r)["wall"] for r in rows
+             if r.get("arm") == "quiet" and r.get("kind") == "seek" and not timed(r)
+             and warm_enough(r)
+             and r.get("tree") == tree and str(r.get("nexts", "0")) == str(nexts)]
+    return float(np.mean(twins)) if twins else math.nan
 
 
 def fit_kappa(rows: list[dict]) -> dict:
-    """kappa^B and kappa^J per measured step type, and lambda (A10)."""
+    """kappa^B and kappa^J per measured step type, and lambda (A10), with the
+    fixes C1 (scaled fit, refit), C3 (steps apart from the seek) and, when
+    the runs record it, C6-1's writer-rate nuisance column."""
     loaded = []
     for r in rows:
-        if r.get("arm") == "quiet" or "neighbour" not in r or timed(r):
+        if r.get("arm") == "quiet" or "neighbour" not in r or timed(r) or not warm_enough(r):
             continue
         kind = r.get("kind")
+        nexts = int(r.get("nexts", 0))
         x_type = KIND_TYPE.get(kind) or (
-            "seek" if kind == "seek" and int(r.get("nexts", 0)) == 0 else
+            "seek" if kind == "seek" and nexts == 0 else
             "step" if kind == "seek" else None)
-        quiet = quiet_time(rows, r)
-        if x_type is None or not (quiet > 0):
-            continue
-        s = time_of(kind, per_op(r)) / quiet - 1
-        loaded.append((x_type, s, r["neighbour"]))
+        if x_type is not None:
+            loaded.append((x_type, r))
     if not loaded:
         raise ValueError("no loaded run with a quiet twin")
-    best = None
-    for lam in LAMBDA_GRID:
-        total, fits = 0.0, {}
-        for x_type in sorted({t for t, _, _ in loaded}):
-            data = [(s, n) for t, s, n in loaded if t == x_type]
-            v = np.array([n["x_rate"] + lam * n["read_rate"] for _, n in data])
-            busy = np.array([sum(n["busy_" + k] for k in cm.KINDS)
-                             for _, n in data])
-            y = np.array([s for s, _ in data])
-            coef, se, rss = ols(np.column_stack([v, busy]), y)
-            total += rss
-            fits[x_type] = (coef, se)
-        if best is None or total < best[0]:
-            best = (total, lam, fits)
-    _, lam, fits = best
+    writer = (all("writer_bps" in r for _, r in loaded) and
+              any(r.get("arm") == "nbwriter" and busy_of(r["neighbour"]) < 1e-9
+                  for _, r in loaded))
+    nuisance = ["w"] if writer else []
+
+    # Plain slowdowns (every type but step).
+    plain = {}
+    for x_type, r in loaded:
+        if x_type == "step":
+            continue
+        quiet = quiet_time(rows, r)
+        if quiet > 0:
+            plain.setdefault(x_type, []).append(
+                (time_of(r.get("kind"), per_op(r)) / quiet - 1, r))
+    # C3: seek_nexts 0 twins by (repeat, arm, tree), and by (arm, tree).
+    zeros, zeros_any = {}, {}
+    for x_type, r in loaded:
+        if x_type == "seek":
+            zeros.setdefault((repeat_tag(r), r.get("arm"), r.get("tree")), []).append(r)
+            zeros_any.setdefault((r.get("arm"), r.get("tree")), []).append(r)
+
+    def step_rows(seek_fit, lam):
+        out, how = [], {"paired": 0, "model": 0}
+        for x_type, r in loaded:
+            if x_type != "step":
+                continue
+            tree, n = r.get("tree"), r.get("nexts")
+            q0, qn = quiet_wall(rows, tree, 0), quiet_wall(rows, tree, n)
+            if not (qn - q0 > 0):
+                continue
+            wall = per_op(r)["wall"]
+            busy = busy_of(r["neighbour"])
+            twins = (zeros.get((repeat_tag(r), r.get("arm"), tree)) if repeat_tag(r)
+                     else None) or zeros_any.get((r.get("arm"), tree), [])
+            r0 = twins[0] if len(twins) == 1 else None
+            if r0 is not None and abs(busy - busy_of(r0["neighbour"])) <= \
+                    PAIR_BUSY * max(busy, 0.05):
+                t0 = per_op(r0)["wall"]
+                how["paired"] += 1
+            else:
+                nb = r["neighbour"]
+                v = nb["x_rate"] + lam * nb["read_rate"]
+                t0 = q0 * (1 + seek_fit.get("v", 0.0) * v + seek_fit.get("busy", 0.0) * busy
+                           + seek_fit.get("w", 0.0) * float(r.get("writer_bps", 0)))
+                how["model"] += 1
+            out.append(((wall - t0) / (qn - q0) - 1, r))
+        return out, how
+
+    def fits_at(lam):
+        fits, how = {}, {}
+        order = sorted({t for t, _ in loaded}, key=lambda t: (t == "step", t))
+        for x_type in order:
+            if x_type == "step":
+                data, how = step_rows(fits["seek"]["coef"] if "seek" in fits else {}, lam)
+            else:
+                data = plain.get(x_type, [])
+            if not data:
+                continue
+            nbs = [r["neighbour"] for _, r in data]
+            cols = {"v": np.array([n["x_rate"] + lam * n["read_rate"] for n in nbs]),
+                    "busy": np.array([busy_of(n) for n in nbs])}
+            if writer:
+                cols["w"] = np.array([float(r.get("writer_bps", 0)) for _, r in data])
+            fits[x_type] = refit(cols, np.array([y for y, _ in data]), ["v", "busy"], nuisance)
+        return fits, how
+
+    tried = [(lam, *fits_at(lam)) for lam in LAMBDA_GRID]
+    if not any(f["coef"]["v"] > 0 for _, fits, _ in tried for f in fits.values()):
+        lam, fits, how = next(t for t in tried if t[0] == 0.0)
+    else:
+        lam, fits, how = min(tried, key=lambda t: sum(f["rss"] for f in t[1].values()))
     kappa_b, kappa_j, basis = {}, {}, {}
-    for x_type, (coef, se) in fits.items():
-        b_ok = identified(float(coef[0]), float(se[0]))
-        j_ok = identified(float(coef[1]), float(se[1]))
-        kappa_b[x_type] = float(coef[0]) if b_ok else 0.0
-        kappa_j[x_type] = float(coef[1]) if j_ok else 0.0
-        basis[x_type] = ("bytes" if b_ok else "") + ("+busy" if j_ok else "") or \
-            "neither identified"
+    for x_type, f in fits.items():
+        kappa_b[x_type] = f["coef"]["v"]
+        kappa_j[x_type] = f["coef"]["busy"]
+        basis[x_type] = "+".join({"v": "bytes", "busy": "busy"}[n] for n in f["kept"]) \
+            or "neither identified"
     for x_type, stand_in in STAND_INS.items():
         if stand_in in kappa_b:
             kappa_b.setdefault(x_type, kappa_b[stand_in])
@@ -504,9 +672,17 @@ def fit_kappa(rows: list[dict]) -> dict:
     missing = [x for x in cm.STEP_TYPES if x not in kappa_b]
     if missing:
         raise ValueError("no kappa for " + ", ".join(missing))
-    return {"lambda": lam, "B": kappa_b,
-            "J": {x: {k: kappa_j[x] for k in cm.KINDS} for x in cm.STEP_TYPES},
-            "basis": "; ".join(f"{x}: {basis[x]}" for x in cm.STEP_TYPES)}
+    out = {"lambda": lam, "B": kappa_b,
+           "J": {x: {k: kappa_j[x] for k in cm.KINDS} for x in cm.STEP_TYPES},
+           "basis": "; ".join(f"{x}: {basis[x]}" for x in cm.STEP_TYPES),
+           "refitted": True,
+           "step_isolation": {"method": "subtract seek_nexts 0 (C3)", **how}}
+    if writer:
+        out["writer_nuisance"] = {
+            "per_byte_per_second": {x: f["coef"]["w"] for x, f in fits.items()},
+            "per_16_MB_s": {x: f["coef"]["w"] * 16e6 for x, f in fits.items()},
+            "note": "the neighbour's foreground writes alone (nbwriter); not charged to jobs"}
+    return out
 
 
 def foreground_command(args) -> int:

@@ -1319,7 +1319,8 @@ class LevelBillsTrainer(TurnTrainer):
         win = L0P.window_inputs(self.pricer, lo, hi)
         r_lin, r_hst = L0P.l0_read_parts(p, reads)
         self.l0_prior.update(k_now, n0, m1_c1, r_lin, r_hst, win["flush_bytes"], win["flush_files"],
-                             win["l0_jobs"], win["rho"])
+                             win["l0_jobs"], win["rho"], turn_ops=win["turn_ops"],
+                             turn_s=win["turn_s"])
         if self.l0_bill is None:
             if prev.B is None:
                 raise SystemExit(f"turn {prev.t} has no B: L0's bill starts from the tree")
@@ -1391,7 +1392,8 @@ class LevelBillsTrainer(TurnTrainer):
                    "bias": self.l0_bias, "c_0": float(lr.mu[0]), "mu_w": [float(v) for v in lr.mu[1:]],
                    "post_std_w": [math.sqrt(max(0.0, float(lr.cov[i, i]))) for i in (1, 2)],
                    "w_draw": [float(v) for v in lr.w_draw], "o_ratio": pr.o_ratio, "sat0": pr.sat0,
-                   "rx": pr.rx, "nq": pr.nq, "f_bytes": pr.f_bytes})
+                   "rx": pr.rx, "nq": pr.nq, "f_bytes": pr.f_bytes,
+                   "n_obs_ema": pr.n_obs_ema})
 
     def close_holds(self, line, decided: list) -> None:
         """At a slow level's decision line: its open hold is priced and

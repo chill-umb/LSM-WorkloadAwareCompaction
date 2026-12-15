@@ -124,6 +124,27 @@ def read_rounds(runs: Path) -> list[dict[int, dict[str, str]]]:
     return out
 
 
+def build_l0_files(runs: Path, allow_nonempty: bool = False) -> dict[int, int]:
+    """L0's file count per price tree from <runs>/build/T<T>/levels.txt
+    (C4, 2026-12-14): ValueError when one is not 0, unless allowed. No build
+    folder (runs copied without it): {} and nothing checked."""
+    build = runs / "build"
+    if not build.is_dir():
+        return {}
+    out = {}
+    for ratio in price_trees.SIZE_RATIOS:
+        path = build / f"T{ratio}" / "levels.txt"
+        if not path.is_file():
+            raise ValueError(f"missing {path}")
+        out[ratio] = int(json.loads(path.read_text()).get("0", {}).get("files", 0))
+    bad = {t: n for t, n in out.items() if n}
+    if bad and not allow_nonempty:
+        raise ValueError("price trees with L0 files before the reads: " +
+                         ", ".join(f"T{t} {n}" for t, n in sorted(bad.items())) +
+                         " (--allow-nonempty-l0 to accept)")
+    return out
+
+
 def fit_reads(rounds: list[dict[int, dict[str, str]]]) -> dict:
     """Each round's round_record and the medians over the rounds."""
     records = [calibrate.round_record(trees) for trees in rounds]
@@ -132,7 +153,8 @@ def fit_reads(rounds: list[dict[int, dict[str, str]]]) -> dict:
     return {"core_seconds": medians, "spread": spread, "rounds": records}
 
 
-def machine_base(base: dict, fit: dict, db_bench_sha256: str) -> dict:
+def machine_base(base: dict, fit: dict, db_bench_sha256: str,
+                 l0_files: dict | None = None) -> dict:
     if base.get("schema") not in (4, 5):
         raise ValueError("the base prices must be stage 18's schema 4 or 5")
     core = base.get("price_per_core_second")
@@ -164,13 +186,17 @@ def machine_base(base: dict, fit: dict, db_bench_sha256: str) -> dict:
                            "reopens a table; c_s and the core price: the "
                            "contract's money; c_w: stage 30 replaces it by "
                            "the job fit's"})
+    if l0_files:
+        record["machine_calibration"]["l0_files"] = {f"T{t}": n for t, n in
+                                                     sorted(l0_files.items())}
     return record
 
 
 def reads_command(args) -> int:
+    l0_files = build_l0_files(args.runs, args.allow_nonempty_l0)
     fit = fit_reads(read_rounds(args.runs))
     record = machine_base(json.loads(args.base.read_text()), fit,
-                          args.db_bench_sha256)
+                          args.db_bench_sha256, l0_files)
     write_json(args.out, record)
     print("[38 reads] " + ", ".join(
         f"{k} {fit['core_seconds'][k]:.4g} s" for k in READ_PRICES) +
@@ -212,6 +238,26 @@ def arm_dirs_command(args) -> int:
 
 
 # --------------------------------------------------------------- compose
+# C5 (2026-12-14): a native whose tree copy was prewarmed (prewarm.json in
+# its result folder) must have had at least this share of its tables in RAM.
+MIN_PREWARM_PCT = 99.0
+
+
+def native_prewarm(result_directory: str | None) -> float | None:
+    """The native's prewarm residency (%), None when it was not prewarmed;
+    ValueError when it was and stayed below MIN_PREWARM_PCT."""
+    if not result_directory:
+        return None
+    path = Path(result_directory) / "prewarm.json"
+    if not path.is_file():
+        return None
+    pct = float(json.loads(path.read_text())["final_pct"])
+    if not pct >= MIN_PREWARM_PCT:
+        raise ValueError(f"{path}: only {pct:.2f}% of the copy was in RAM "
+                         f"(need {MIN_PREWARM_PCT}%); refusing its q-bar")
+    return pct
+
+
 def qbar_table(natives: dict[str, Path]) -> dict:
     table = {}
     for workload, summary in sorted(natives.items()):
@@ -221,6 +267,7 @@ def qbar_table(natives: dict[str, Path]) -> dict:
             "measured_operations": float(row["measured_operations"]),
             "size_ratio": row.get("size_ratio"),
             "result_directory": row.get("result_directory"),
+            "prewarm_pct": native_prewarm(row.get("result_directory")),
             "summary": str(summary)}
     return table
 
@@ -272,10 +319,12 @@ def kappa_table(prices: dict, reference: dict) -> dict:
 def report_md(cal: dict) -> str:
     lines = [f"# Machine calibration, {cal['host']}, {cal['written_utc']}", "",
              f"Setting: {cal['setting']}", "", "## q-bar (ops/s)", "",
-             "| Workload | ops/s | measured ops |", "|---|---:|---:|"]
+             "| Workload | ops/s | measured ops | tree copy in RAM |", "|---|---:|---:|---:|"]
     for w, q in cal["qbar"].items():
+        pct = q.get("prewarm_pct")
         lines.append(f"| {w} | {q['ops_per_second']:,.0f} | "
-                     f"{q['measured_operations']:,.0f} |")
+                     f"{q['measured_operations']:,.0f} | "
+                     f"{'not prewarmed' if pct is None else f'{pct:.2f}%'} |")
     c = cal.get("c_set")
     lines += ["", "## c_set", ""]
     if c:
@@ -284,6 +333,22 @@ def report_md(cal: dict) -> str:
                      f"{c.get('options_bytes', 'none')})")
     else:
         lines.append("not measured")
+    checks = cal.get("slowdown_check") or {}
+    if "note" in checks:
+        lines += ["", "## Slowdown check", "", checks["note"]]
+    elif checks:
+        lines += ["", "## Slowdown check: extra Get time per running L0 merge (us per Get)", "",
+                  "| Workload | observed | predicted | predicted / observed | 1 s intervals |",
+                  "|---|---:|---:|---:|---:|"]
+        for w, c in checks.items():
+            if "predicted_us_per_l0_job" not in c:
+                lines.append(f"| {w} | {c.get('note', '')} | | | {c.get('intervals', '')} |")
+                continue
+            ratio = c.get("ratio")
+            flag = " **outside 0.75-1.35**" if c.get("warning") else ""
+            lines.append(f"| {w} | {c['observed_us_per_l0_job']:.3f} +- {c['observed_se']:.3f} | "
+                         f"{c['predicted_us_per_l0_job']:.3f} | "
+                         f"{'' if ratio is None else f'{ratio:.2f}'}{flag} | {c['intervals']} |")
     lines += ["", "## Prices (core-seconds per unit) vs the reference", "",
               "| Price | This machine | Reference | Ratio |", "|---|---:|---:|---:|"]
     for key, p in cal["prices"].items():
@@ -292,6 +357,26 @@ def report_md(cal: dict) -> str:
         lines.append(f"| {key} | {fmt(p['core_seconds'])} | {fmt(p['reference'])} | "
                      f"{'' if ratio is None else f'{ratio:.2f}'} |")
     return "\n".join(lines) + "\n"
+
+
+def slowdown_checks(qbar: dict, prices: dict) -> dict:
+    """C6-1's closed-loop check (lib/slowdown_check.py) on each native with a
+    host log and a RocksDB LOG; a failure is recorded, never fatal."""
+    try:
+        import slowdown_check   # numpy; loaded only for compose
+    except ImportError as error:
+        return {"note": f"not checked: {error} (run compose with the venv's python)"}
+    out = {}
+    for workload, q in sorted(qbar.items()):
+        run = Path(q.get("result_directory") or "")
+        if not ((run / "host_log.jsonl").is_file() and (run / "rocksdb_LOG.txt").is_file()):
+            out[workload] = {"note": "no host log or LOG: not checked"}
+            continue
+        try:
+            out[workload] = slowdown_check.check(run, prices)
+        except (ValueError, KeyError, OSError, json.JSONDecodeError) as error:
+            out[workload] = {"note": f"check failed: {error}"}
+    return out
 
 
 def compose_command(args) -> int:
@@ -311,6 +396,7 @@ def compose_command(args) -> int:
            "prices": price_ratios(prices, reference),
            "kappa": kappa_table(prices, reference),
            "n_win": prices.get("n_win")}
+    cal["slowdown_check"] = slowdown_checks(qbar, prices)
     if args.jobs:
         jobs = json.loads(args.jobs.read_text())
         cal["l0_merge_span_ops_percentiles"] = jobs.get("l0_merge_span_ops_percentiles")
@@ -457,6 +543,8 @@ def main() -> int:
     p.add_argument("--base", type=Path, required=True)
     p.add_argument("--db-bench-sha256", required=True)
     p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--allow-nonempty-l0", action="store_true",
+                   help="accept price trees whose L0 is not empty (C4)")
     p = sub.add_parser("arm-dirs")
     p.add_argument("--native", action="append", required=True)
     p = sub.add_parser("compose")
