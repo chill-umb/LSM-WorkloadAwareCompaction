@@ -130,7 +130,8 @@ class OnlineJobFitter:
 
     def _overlap(self, key, t0: float, t1: float) -> float:
         spans = [(max(t0, a), min(t1, b)) for a, b in self.done if b > t0 and a < t1]
-        spans += [(max(t0, a), t1) for k, a in self.running.items() if k != key and a < t1]
+        spans += [(max(t0, a), t1) for k, a in self.running.items()
+                  if k != key and k[0] != "m" and a < t1]
         span = t1 - t0
         return _union_length([s for s in spans if s[1] > s[0]]) / span if span > 0 else 0.0
 
@@ -155,6 +156,7 @@ class OnlineJobFitter:
                     self.move_w = JOB_DECAY * self.move_w + 1.0
                     self.move_s = JOB_DECAY * self.move_s + (t1 - t0) / 1e6
                     self.n["move"] += 1
+                    self.finish_moves()
                 return
             if t0 is None:
                 return
@@ -201,8 +203,8 @@ class OnlineJobFitter:
         else:
             A[3][3] += 1.0
             b[3] += SEED_CORE_SECONDS["c_w"]
-        # Scale c_w's column so the system is well conditioned.
-        s = self.x_ref or 1.0
+        # Scale c_w's column down by x_ref so the 4x4 system is well conditioned.
+        s = (1.0 / self.x_ref) if (self.x_ref and self.x_ref > 0.0) else 1.0
         for i in range(4):
             A[i][3] *= s
             A[3][i] *= s
@@ -295,27 +297,50 @@ class OnlineForegroundFitter:
                 tn[i] += n
                 tc[i] += c
                 self.seen[i] += c
+        # Decay quiet EMAs only when new quiet samples arrive in the metric's
+        # coupled group, so busy-only stretches hold the machine's learned
+        # estimate instead of decaying back toward the hardware-neutral seeds.
+        get_timed_grp = (M["get_timed"], M["get_inner_calls"], M["memtable"],
+                         M["probe_neg"], M["probe_pos"], M["probe_neg_l0"], M["get_fixed"])
+        scan_seek_grp = (M["scan_seek"], M["run_seek"])
+        decay_q = [tc[i] > 0 for i in range(len(COST_METRICS))]
+        if any(tc[i] > 0 for i in get_timed_grp):
+            for i in get_timed_grp:
+                decay_q[i] = True
+        if any(tc[i] > 0 for i in scan_seek_grp):
+            for i in scan_seek_grp:
+                decay_q[i] = True
         for i in range(len(COST_METRICS)):
-            self.n[i] = self.lam * self.n[i] + tn[i]
-            self.c[i] = self.lam * self.c[i] + tc[i]
-            self.loaded_n[i] = self.lam * self.loaded_n[i] + ln[i]
-            self.loaded_c[i] = self.lam * self.loaded_c[i] + lc[i]
-        self.set_n = self.lam * self.set_n + sn
-        self.set_c = self.lam * self.set_c + sc
+            if decay_q[i]:
+                self.n[i] = self.lam * self.n[i] + tn[i]
+                self.c[i] = self.lam * self.c[i] + tc[i]
+            if lc[i] > 0:
+                self.loaded_n[i] = self.lam * self.loaded_n[i] + ln[i]
+                self.loaded_c[i] = self.lam * self.loaded_c[i] + lc[i]
+        if sc > 0:
+            self.set_n = self.lam * self.set_n + sn
+            self.set_c = self.lam * self.set_c + sc
         if fg_delta:
-            self.open_n = self.lam * self.open_n + float(fg_delta.get("reopen_nanos", 0.0))
-            self.open_c = self.lam * self.open_c + float(fg_delta.get("reopens", 0.0))
-            self.setup_n = self.lam * self.setup_n + float(fg_delta.get("setup_nanos", 0.0))
-            self.setup_c = self.lam * self.setup_c + float(fg_delta.get("seeks", 0.0))
+            oc = float(fg_delta.get("reopens", 0.0))
+            if oc > 0:
+                self.open_n = self.lam * self.open_n + float(fg_delta.get("reopen_nanos", 0.0))
+                self.open_c = self.lam * self.open_c + oc
+            skc = float(fg_delta.get("seeks", 0.0))
+            if skc > 0:
+                self.setup_n = self.lam * self.setup_n + float(fg_delta.get("setup_nanos", 0.0))
+                self.setup_c = self.lam * self.setup_c + skc
 
     def _shrunk(self, m: str, seed_s: float, kappa: float = 0.0) -> float:
-        """Core-seconds: the quiet EMA shrunk toward the seed; with no quiet
-        sample yet, the loaded samples less the unit's slowdown."""
+        """Core-seconds: the quiet EMA shrunk toward the seed; when quiet
+        samples are scarce (< FG_N0), de-slowed loaded samples smoothly fill
+        in before falling back to the seed."""
         i = M[m]
         n, c = self.n[i], self.c[i]
-        if c <= 0 and self.loaded_c[i] > 0:
-            c = self.loaded_c[i]
-            n = self.loaded_n[i] / (1.0 + max(0.0, kappa))
+        if c < FG_N0 and self.loaded_c[i] > 0:
+            w_load = (1.0 - c / FG_N0) * self.loaded_c[i]
+            loaded_mean = (self.loaded_n[i] / self.loaded_c[i]) / (1.0 + max(0.0, kappa))
+            n = n + w_load * loaded_mean
+            c = c + w_load
         return (n * 1e-9 + FG_N0 * seed_s) / (c + FG_N0)
 
     def prices(self, kappa_any: dict) -> dict:
@@ -388,10 +413,8 @@ class OnlineKappaFitter:
                     turn[u][b][1] += float(row[2 * b + 1])
                 turn[u][NB] += float(row[-1])
         self.window.append(turn)
+        nw = float(len(self.window))
         for u in KAPPA_UNITS:
-            for side in (self.W[u], self.S[u]):
-                for k in side:
-                    side[k] *= self.lam
             win = [[sum(t[u][b][0] for t in self.window), sum(t[u][b][1] for t in self.window)]
                    for b in range(NB)]
             jobs_multi = sum(t[u][NB] for t in self.window)
@@ -401,29 +424,38 @@ class OnlineKappaFitter:
             mq = win[0][0] / nq
             if mq <= 0:
                 continue
+            any_w = any_s = 0.0
             for b in LOADED:
                 nk = win[b][1]
                 if nk < KAPPA_MIN:
                     continue
                 mk = win[b][0] / nk
                 jobs = jobs_multi / nk if b == 4 else 1.0
-                s = min(KAPPA_MAX, max(0.0, (mk / mq - 1.0) / max(jobs, 1.0)))
-                w = nq * nk / (nq + nk)
-                self.W[u]["any"] += w
-                self.S[u]["any"] += w * s
+                # Allow negative per-window noise down to -1 so zero-slowdown
+                # buckets average symmetrically instead of rectifying upward;
+                # any()/kind() clamp the shrunk estimate to [0, KAPPA_MAX].
+                s = min(KAPPA_MAX, max(-1.0, (mk / mq - 1.0) / max(jobs, 1.0)))
+                w = (nq * nk / (nq + nk)) / nw
+                any_w += w
+                any_s += w * s
                 if b != 4:
                     kind = BUCKETS[b]
-                    self.W[u][kind] += w
-                    self.S[u][kind] += w * s
+                    self.W[u][kind] = self.lam * self.W[u][kind] + w
+                    self.S[u][kind] = self.lam * self.S[u][kind] + w * s
                 self.last[(u, BUCKETS[b])] = s
+            if any_w > 0.0:
+                self.W[u]["any"] = self.lam * self.W[u]["any"] + any_w
+                self.S[u]["any"] = self.lam * self.S[u]["any"] + any_s
 
     def any(self, u: str) -> float:
-        return ((self.S[u]["any"] + KAPPA_PRIOR_ANY * SEED_KAPPA[u]) /
-                (self.W[u]["any"] + KAPPA_PRIOR_ANY))
+        raw = ((self.S[u]["any"] + KAPPA_PRIOR_ANY * SEED_KAPPA[u]) /
+               (self.W[u]["any"] + KAPPA_PRIOR_ANY))
+        return min(KAPPA_MAX, max(0.0, raw))
 
     def kind(self, u: str, k: str) -> float:
         a = self.any(u)
-        return (self.S[u][k] + KAPPA_PRIOR_KIND * a) / (self.W[u][k] + KAPPA_PRIOR_KIND)
+        raw = (self.S[u][k] + KAPPA_PRIOR_KIND * a) / (self.W[u][k] + KAPPA_PRIOR_KIND)
+        return min(KAPPA_MAX, max(0.0, raw))
 
     def kappa_j(self) -> dict:
         """Cost model 2's kappa^J: step type -> job kind -> slowdown."""

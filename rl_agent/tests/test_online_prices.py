@@ -140,9 +140,30 @@ class JobFitterTest(unittest.TestCase):
             f.add({"type": "job_begin", "job": i, "t_us": i * 1e4, "trivial": 1, "start_level": 1})
             f.add({"type": "job_end", "job": i, "t_us": i * 1e4 + 1000, "trivial": 1,
                    "start_level": 1, "ok": 1})
-        f.finish_moves()
-        self.assertLess(f.job["move"], 0.005)
+        # job["move"] updates inside add() without a separate non-trivial job.
+        self.assertLess(f.job["move"], 0.002)
         self.assertGreater(f.job["move"], 0.001)
+        # A concurrent trivial move does not mark a real compaction as overlapping.
+        f.add({"type": "job_begin", "job": 500, "t_us": 2e6, "trivial": 1, "start_level": 1})
+        for r in self.job("l0", 501, 2e6 + 100, 0.050, 40 * M):
+            f.add(r)
+        f.add({"type": "job_end", "job": 500, "t_us": 2e6 + 2000, "trivial": 1,
+               "start_level": 1, "ok": 1})
+        self.assertEqual(f.n_solo, 1)
+
+    def test_solve_scales_column_down_for_large_bytes(self):
+        # Even at multi-GB job bytes, scaling column 3 down by 1/x_ref keeps
+        # the 4x4 system well conditioned and recovers c_w accurately.
+        f = OP.OnlineJobFitter()
+        c_w = 1.2e-9
+        t = 0.0
+        for i in range(40):
+            x = (500 + (i * 97) % 1500) * M
+            span = 0.008 + c_w * x
+            for r in self.job("l0", i + 1, t, span, x):
+                f.add(r)
+            t += span * 1e6 + 1e4
+        self.assertLess(abs(f.c_w / c_w - 1.0), 0.02)
 
 
 class ForegroundTest(unittest.TestCase):
@@ -185,6 +206,29 @@ class ForegroundTest(unittest.TestCase):
         turns(est, [recs])
         self.assertAlmostEqual(est.telemetry()["c_set_us"], 300.0, delta=1e-6)
 
+    def test_busy_stretch_does_not_decay_back_to_seed(self):
+        # After 5 quiet turns at c_blk = 4.5 us (seed is 2.5 us), 120 busy-only
+        # turns with zero quiet samples keep the live estimate instead of
+        # collapsing to the hardware seed.
+        fg = OP.OnlineForegroundFitter(clk_ns=20.0)
+        q_rec = cost_record(1000, probe_neg={0: (200.0, 500), 1: (200.0, 2000)},
+                            probe_pos={0: (4700.0, 50), 1: (4800.0, 200)})
+        b_rec = cost_record(2000, probe_neg={1: (200.0, 2000)}, probe_pos={1: (4800.0, 200)})
+        for _ in range(5):
+            fg.update([q_rec])
+        for _ in range(120):
+            fg.update([b_rec])
+        self.assertGreater(fg.prices({"probe_pos": 0.04})["block"] * 1e6, 4.2)
+
+    def test_scarce_quiet_samples_blend_de_slowed_loaded_samples(self):
+        # With only 2 quiet samples (< FG_N0) and 500 loaded samples at 4.5 us,
+        # _shrunk blends loaded samples smoothly rather than snapping to seed.
+        fg = OP.OnlineForegroundFitter(clk_ns=20.0)
+        rec = cost_record(1000, probe_neg={0: (200.0, 20), 1: (200.0, 500)},
+                          probe_pos={0: (4700.0, 2), 1: (4700.0 * 1.2, 500)})
+        fg.update([rec])
+        self.assertGreater(fg.prices({"probe_pos": 0.2})["block"] * 1e6, 4.2)
+
 
 class KappaTest(unittest.TestCase):
     def test_local_window_immune_to_a_tenfold_drift(self):
@@ -216,6 +260,27 @@ class KappaTest(unittest.TestCase):
         self.assertGreater(kj["block"]["l0"], 0.0)              # the seed, shrunk
         self.assertEqual(kj["memtable"]["l0"], kj["block"]["l0"])
         self.assertEqual(kj["scan0"]["deep"], kj["seek"]["deep"])
+
+    def test_zero_slowdown_noisy_windows_do_not_bias_upward(self):
+        # Symmetric +/-12% noise around true slowdown 0.0 must average near 0,
+        # not rectify upward into a positive floor; a later quiet-free stretch
+        # must also keep the learned ~0 instead of decaying back to the seed.
+        kf = OP.OnlineKappaFitter()
+        for t in range(48):
+            mult = 1.12 if (t // 4) % 2 == 0 else 0.88
+            kf.update([cost_record(64000 * t + 1000,
+                                   probe_pos={0: (3000.0, 80), 1: (3000.0 * mult, 80)})])
+        self.assertLess(kf.any("probe_pos"), 0.025)
+        self.assertLess(kf.kind("probe_pos", "l0"), 0.025)
+        # Drain the 4-turn sliding window, then verify 120 quiet-free turns
+        # do not decay back up toward SEED_KAPPA (0.15).
+        for t in range(48, 52):
+            kf.update([cost_record(64000 * t + 1000, probe_pos={1: (3000.0, 80)})])
+        before = kf.kind("probe_pos", "l0")
+        for t in range(52, 172):
+            kf.update([cost_record(64000 * t + 1000, probe_pos={1: (3000.0, 80)})])
+        self.assertLess(kf.kind("probe_pos", "l0"), 0.025)
+        self.assertAlmostEqual(kf.kind("probe_pos", "l0"), before, delta=1e-12)
 
 
 class RateAndDutyTest(unittest.TestCase):
