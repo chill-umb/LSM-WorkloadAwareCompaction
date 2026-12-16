@@ -11,18 +11,27 @@ with its changes after gate zcgate-20261215 (
   subset c_f_l0 are telemetry only.
 - Once a metric has 30 samples, each drain's (cost record's) quiet mean is
   winsorized to [0.25, 4] x the current estimate before it enters the
-  16-turn EMA (a single 0.6 ms writeback stall cannot move a price).
+  16-turn EMA (a single 0.6 ms writeback stall cannot move a price). Put
+  and get_fixed instead clip to [0.5, 2] x the median of their last 64
+  quiet drain means once 8 are in (Tier 3 R&D fix 2: in W4 ~15% of quiet
+  Put drains hold a 1-8 ms memtable-switch pause, and clipping to 4x the
+  EMA let the clipped spikes ratchet the EMA from 0.74 to 3-4 us).
 - Slowdowns are per unit: a block read (probe_pos), a sorted-run seek
   (run_seek) and a scan step (scan_steps); the filter probe and the Put get
   0 (a Put is faster during a flush: the new memtable is empty).
 - Jobs: solo jobs (overlap <= 5% of their span) weigh 1, overlapping ones
-  0.1; the per-kind job prices shrink toward the seeds with weight 20 and
-  are clamped to [1, 25] ms.
+  0.1; the per-kind job prices shrink toward the seeds with weight 5
+  (flush, deep) or 20 (L0: its fixed part is not identifiable beside c_w
+  at 0.5-1.6 GB per merge) and are clamped to [0.5, 25] ms (Tier 3 R&D
+  fix 3).
 - c_set sums SetOptions over all five buckets.
-- c_get0 is the untimed Get less its timed parts per Get (the closure that
-  reproduces the untimed Get); kGetFixed is telemetry (it keeps the inner
-  timers' unsubtracted time, +0.19 us per Get in the gate).
+- c_get0 is kGetFixed (a timed Get less its timed parts and one clock read
+  per part, inside the same Get) less the inner timers' remaining extra
+  time per Get, inner parts x (extra_timer_ns - clk_ns), with extra_timer_ns
+  bounded (Tier 3 R&D fix 1: the closure untimed Get less a different timed
+  Get's parts swung 0.02-10 us in W4, where Gets read the SSD).
 Opt-in only (trainer setting online_prices 1); nothing here runs otherwise.
+Tier 3 R&D fixes: ~/node_ops/diag/2026-12-16-tier3-prices/rd_analysis_tier3.md §6.
 """
 
 from __future__ import annotations
@@ -63,6 +72,16 @@ FG_HALF_LIFE = 16.0          # turns
 FG_N0 = 30.0                 # pseudo-samples toward the seed
 WINSOR = (0.25, 4.0)
 WINSOR_MIN = 30.0
+# Put and get_fixed: clip each quiet drain mean to these multiples of the
+# median of the last MEDIAN_WINDOW quiet drain means, once MEDIAN_MIN are in.
+MEDIAN_METRICS = ("put", "get_fixed")
+MEDIAN_WINSOR = (0.5, 2.0)
+MEDIAN_WINDOW = 64
+MEDIAN_MIN = 8
+# c_get0: extra_timer_ns is bounded to [clk, max(clk + 50, 2.5 clk)] ns, and
+# is EXTRA_TIMER_FALLBACK_NS (at most 2.5 clk) until it can be measured.
+EXTRA_TIMER_SPAN_NS = 50.0
+EXTRA_TIMER_FALLBACK_NS = 55.0
 KAPPA_WINDOW = 4             # turns
 KAPPA_MIN = 16               # samples per bucket in the window
 KAPPA_MAX = 3.0
@@ -71,8 +90,8 @@ KAPPA_PRIOR_KIND = 200.0
 JOB_DECAY = 0.5 ** (1.0 / 200.0)
 JOB_SOLO_FRAC = 0.05
 JOB_OVERLAP_WEIGHT = 0.1
-JOB_PRIOR = 20.0
-JOB_CLAMP = (0.001, 0.025)   # seconds, flush / l0 / deep
+JOB_PRIOR = {"flush": 5.0, "l0": 20.0, "deep": 5.0}   # pseudo-jobs toward the seed
+JOB_CLAMP = (0.0005, 0.025)  # seconds, flush / l0 / deep
 MOVE_PRIOR = 5.0
 C_W_MIN = 1e-11
 RATE_HALF_LIFE = 16.0
@@ -194,8 +213,8 @@ class OnlineJobFitter:
         A = [row[:] for row in self.A]
         b = self.b[:]
         for i, k in enumerate(JOB_KINDS):
-            A[i][i] += JOB_PRIOR
-            b[i] += JOB_PRIOR * self.seed[k]
+            A[i][i] += JOB_PRIOR[k]
+            b[i] += JOB_PRIOR[k] * self.seed[k]
         if self.c_w0 is not None:
             lw = self.x_ref * self.x_ref
             A[3][3] += lw
@@ -261,6 +280,8 @@ class OnlineForegroundFitter:
         self.setup_n = self.setup_c = 0.0       # scan setup nanos per seek
         self.clipped = 0
         self.turns = 0
+        # Raw quiet drain means (ns) of put and get_fixed, newest last.
+        self.recent = {M[m]: deque(maxlen=MEDIAN_WINDOW) for m in MEDIAN_METRICS}
 
     def mean(self, m: str) -> float:
         i = M[m]
@@ -288,12 +309,23 @@ class OnlineForegroundFitter:
                     lc[i] += float(row[2 * b + 1])
                 if c <= 0:
                     continue
-                cur = self.n[i] / self.c[i] if self.c[i] > 0 else math.nan
-                if self.seen[i] >= WINSOR_MIN and cur > 0 and i != M["get_inner_calls"]:
-                    lo, hi = WINSOR[0] * cur * c, WINSOR[1] * cur * c
-                    if n < lo or n > hi:
+                recent = self.recent.get(i)
+                if recent is not None and len(recent) >= MEDIAN_MIN:
+                    med = _median(recent)
+                    recent.append(n / c)
+                    lo, hi = MEDIAN_WINSOR[0] * med * c, MEDIAN_WINSOR[1] * med * c
+                    if med > 0 and (n < lo or n > hi):
                         self.clipped += 1
                         n = min(hi, max(lo, n))
+                else:
+                    if recent is not None:
+                        recent.append(n / c)
+                    cur = self.n[i] / self.c[i] if self.c[i] > 0 else math.nan
+                    if self.seen[i] >= WINSOR_MIN and cur > 0 and i != M["get_inner_calls"]:
+                        lo, hi = WINSOR[0] * cur * c, WINSOR[1] * cur * c
+                        if n < lo or n > hi:
+                            self.clipped += 1
+                            n = min(hi, max(lo, n))
                 tn[i] += n
                 tc[i] += c
                 self.seen[i] += c
@@ -351,12 +383,14 @@ class OnlineForegroundFitter:
                            ka.get("probe_pos", 0.0))
         c_blk = max(1e-7, pos - c_f)
         c_mt = self._shrunk("memtable", SEED_CORE_SECONDS["memtable"], ka.get("probe_pos", 0.0))
-        # c_get0: the untimed Get less the parts a timed Get times, per Get.
-        i_t, i_c = M["get_timed"], M["get_clean"]
-        if self.c[i_t] > 0 and self.c[i_c] > 0:
-            parts = (self.n[M["memtable"]] + self.n[M["probe_neg"]] + self.n[M["probe_pos"]]) / self.c[i_t]
-            obs = max(10.0, self.n[i_c] / self.c[i_c] - parts) * 1e-9
-            w = self.c[i_c]
+        # c_get0: get_fixed (paired inside each timed Get) less the inner
+        # timers' extra time beyond the clock read it already takes off.
+        i_f, i_t = M["get_fixed"], M["get_timed"]
+        if self.c[i_f] > 0 and self.c[i_t] > 0:
+            inner = self.c[M["get_inner_calls"]] / self.c[i_t]
+            obs = max(10.0, self.n[i_f] / self.c[i_f] -
+                      inner * max(0.0, self.bounded_extra_timer_ns() - self.clk_ns)) * 1e-9
+            w = self.c[i_f]
             get0 = (obs * w + FG_N0 * SEED_CORE_SECONDS["get0"]) / (w + FG_N0)
         else:
             get0 = SEED_CORE_SECONDS["get0"]
@@ -386,6 +420,15 @@ class OnlineForegroundFitter:
             return math.nan
         inner = self.c[i_i] / self.c[i_t]
         return (self.n[i_t] / self.c[i_t] - self.n[i_c] / self.c[i_c]) / max(inner, 1.0)
+
+    def bounded_extra_timer_ns(self) -> float:
+        """extra_timer_ns within [clk, max(clk + 50, 2.5 clk)]: it is a
+        difference of two different Gets, so SSD reads make it noisy."""
+        clk = self.clk_ns
+        et = self.extra_timer_ns()
+        if not math.isfinite(et):
+            et = min(EXTRA_TIMER_FALLBACK_NS, 2.5 * clk)
+        return min(max(clk + EXTRA_TIMER_SPAN_NS, 2.5 * clk), max(clk, et))
 
 
 # --------------------------------------------------------------- kappa
@@ -583,6 +626,7 @@ class OnlinePriceEstimator:
             "kappa_get_l0": kj["block"]["l0"], "kappa_get_deep": kj["block"]["deep"],
             "q_active": p.q_bar, "c_set_us": fg.c_set() * 1e6,
             "extra_timer_ns": fg.extra_timer_ns(),
+            "extra_timer_bounded_ns": fg.bounded_extra_timer_ns(),
             "c_f_l0_us": fg.mean("probe_neg_l0") / 1e3,
             "get_fixed_us": fg.mean("get_fixed") / 1e3,
             "quiet_samples": {m: fg.c[M[m]] for m in ("get_clean", "probe_neg", "probe_pos",
@@ -590,6 +634,12 @@ class OnlinePriceEstimator:
             "clipped": fg.clipped,
             "jobs": dict(self.jobs.n), "solo_jobs": self.jobs.n_solo,
         }
+
+
+def _median(values) -> float:
+    v = sorted(values)
+    n = len(v)
+    return v[n // 2] if n % 2 else 0.5 * (v[n // 2 - 1] + v[n // 2])
 
 
 def _fg(record: dict, names: list):

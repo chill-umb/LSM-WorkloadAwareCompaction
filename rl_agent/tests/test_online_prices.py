@@ -35,15 +35,19 @@ def cost_record(op, **means):
     return {"type": "cost", "op": op, "t_us": op * 20, "clk_ns": 20, "m": rows}
 
 
-def quiet_cost(op, probe_neg=170.0, probe_pos=2300.0, n=40, extra=0.0, loaded=None):
-    """Quiet Gets with 1 memtable lookup and 4 probes (3 neg, 1 pos) each;
-    timed Gets carry `extra` ns more per inner part than clean ones."""
+def quiet_cost(op, probe_neg=170.0, probe_pos=2300.0, n=40, extra=0.0, loaded=None, clk=0.0,
+               put=800.0):
+    """Quiet Gets with 1 memtable lookup and 4 probes (3 neg, 1 pos) each and
+    a 150 ns fixed part; timed Gets carry `extra` ns more per inner part than
+    clean ones, and get_fixed is the timed Get less its parts and one clock
+    read (`clk`) per part, as the sampler records it."""
     parts = 350.0 + 3 * probe_neg + probe_pos
     clean = parts + 150.0
     means = {"get_clean": {0: (clean, n)}, "get_timed": {0: (clean + 5 * extra, n)},
              "get_inner_calls": {0: (0.0, 5 * n)}, "memtable": {0: (350.0, n)},
              "probe_neg": {0: (probe_neg, 3 * n)}, "probe_pos": {0: (probe_pos, n)},
-             "put": {0: (800.0, n)}}
+             "get_fixed": {0: (150.0 + 5 * max(0.0, extra - clk), n)},
+             "put": {0: (put, n)}}
     for metric, extra_buckets in (loaded or {}).items():
         means.setdefault(metric, {}).update(extra_buckets)
     return cost_record(op, **means)
@@ -92,12 +96,61 @@ class JobFitterTest(unittest.TestCase):
             jid += 1
             t += span * 1e6 + 1000.0                 # solo: nothing else runs
         self.assertLess(abs(f.c_w / c_w - 1.0), 0.03)
-        # The seeds' weight (20 jobs) keeps each job price a
-        # little toward its seed (25-50% from the truth here): within 12%.
+        # The seeds' weight keeps each job price a little toward its seed
+        # (25-50% from the truth here). L0's seed weighs 20 jobs, flush's and
+        # deep's 5 (Tier 3 R&D fix 3), so part of L0's gap goes into c_w, and
+        # at these 60-460 MB deep merges the deep price gives it back: flush
+        # within 12%, L0 and deep within 20% (real deep merges are ~10 MB,
+        # where this is under 0.1 ms: test_flush_and_deep_adapt_faster_than_l0).
         for k, v in true.items():
-            self.assertLess(abs(f.job[k] / v - 1.0), 0.12, k)
+            self.assertLess(abs(f.job[k] / v - 1.0), 0.12 if k == "flush" else 0.20, k)
             self.assertLess(abs(f.job[k] - v), abs(f.seed[k] - v), k)
         self.assertEqual(f.n_solo, 600)
+
+    def w1_mix(self, n, true):
+        """A W1-like stream of solo jobs: per 10 jobs 3 flushes (15-17 MB),
+        one L0 merge (550-1550 MB) and 6 deep merges (4-15 MB)."""
+        c_w = 1.1e-9
+        f = OP.OnlineJobFitter()
+        jid, t = 1, 0.0
+        for i in range(n):
+            kind = ("flush", "deep", "flush", "deep", "l0", "deep", "flush", "deep", "deep", "deep")[i % 10]
+            x = {"flush": (15 + i % 3) * M, "l0": (550 + (i * 97) % 1000) * M,
+                 "deep": (4 + (i * 7) % 12) * M}[kind]
+            span = true[kind] + c_w * x
+            for r in self.job(kind, jid, t, span, x):
+                f.add(r)
+            jid += 1
+            t += span * 1e6 + 1000.0
+        self.assertLess(abs(f.c_w / c_w - 1.0), 0.01)
+        return f
+
+    def test_flush_and_deep_adapt_faster_than_l0(self):
+        # Tier 3 R&D fix 3: the seeds weigh 5 jobs for flush and deep, 20 for
+        # L0. After 60 jobs of a W1-like mix, deep is within 12% of its truth
+        # and flush and deep have moved further than under 20 for all.
+        self.assertEqual(OP.JOB_PRIOR, {"flush": 5.0, "l0": 20.0, "deep": 5.0})
+        true = {"flush": 0.001, "l0": 0.008, "deep": 0.004}
+        f = self.w1_mix(60, true)
+        saved = OP.JOB_PRIOR
+        try:
+            OP.JOB_PRIOR = {"flush": 20.0, "l0": 20.0, "deep": 20.0}
+            g = self.w1_mix(60, true)
+        finally:
+            OP.JOB_PRIOR = saved
+        self.assertLess(abs(f.job["deep"] / true["deep"] - 1.0), 0.12)
+        for k in ("flush", "deep"):
+            moved = (f.seed[k] - f.job[k]) / (f.seed[k] - true[k])
+            moved_old = (g.seed[k] - g.job[k]) / (g.seed[k] - true[k])
+            self.assertGreater(moved, 0.7, k)
+            self.assertGreater(moved, moved_old + 0.1, k)
+
+    def test_calm_flushes_reach_the_half_millisecond_floor(self):
+        # Calm flushes are all bytes (no fixed part): beside deep merges that
+        # fix c_w, the flush price stops at the 0.5 ms floor, not 1 ms.
+        self.assertEqual(OP.JOB_CLAMP[0], 0.0005)
+        f = self.w1_mix(1000, {"flush": 0.0, "l0": 0.008, "deep": 0.004})
+        self.assertAlmostEqual(f.job["flush"], 0.0005, delta=1e-12)
 
     def fit_with_overlaps(self):
         f = OP.OnlineJobFitter()
@@ -176,8 +229,10 @@ class ForegroundTest(unittest.TestCase):
         self.assertAlmostEqual(tel["prices_us"]["probe"], 0.170, delta=0.004)
         self.assertAlmostEqual(tel["prices_us"]["block"], 2.13, delta=0.03)
         self.assertAlmostEqual(tel["extra_timer_ns"], 40.0, delta=0.5)
-        # c_get0: the clean Get less its parts (150 ns), not get_fixed.
+        # c_get0: get_fixed (350 ns: 150 ns + 5 parts x 40 ns of timer) less
+        # the parts' extra timer time (Tier 3 R&D fix 1): 150 ns.
         self.assertAlmostEqual(tel["prices_us"]["get0"], 0.150, delta=0.01)
+        self.assertAlmostEqual(tel["extra_timer_bounded_ns"], 40.0, delta=0.5)
 
     def test_seeds_until_samples_arrive(self):
         est = estimator()
@@ -199,6 +254,73 @@ class ForegroundTest(unittest.TestCase):
         b1 = spiked.telemetry()["prices_us"]["block"]
         self.assertGreater(spiked.fg.clipped, 0)
         self.assertLess(abs(b1 / b0 - 1.0), 0.05)
+
+    def test_get0_is_paired_so_ssd_noise_between_gets_cancels(self):
+        # Tier 3 R&D fix 1: clean and timed Gets are different Gets; when they
+        # read the SSD their means swing by tens of us from drain to drain.
+        # get_fixed is paired inside each timed Get, so c_get0 stays 150 ns,
+        # and the noisy timed-less-clean difference is bounded to clk + 50 ns.
+        est = estimator()
+        est.fg.clk_ns = 20.0
+        batches = []
+        for t in range(60):
+            r = quiet_cost(64000 * t + 1000, n=200, extra=40.0, clk=20.0)
+            swing = 30_000.0 if t % 2 else -0.5 * 2300.0
+            r["m"][OP.M["get_clean"]][0] += int(swing * 200)
+            batches.append([r])
+        turns(est, batches)
+        tel = est.telemetry()
+        self.assertTrue(20.0 <= tel["extra_timer_bounded_ns"] <= 70.0, tel["extra_timer_bounded_ns"])
+        # get_fixed 250 ns less 5 parts x (bounded extra - clk) <= 250 ns.
+        self.assertGreater(tel["prices_us"]["get0"], 0.010)
+        self.assertLess(tel["prices_us"]["get0"], 0.260)
+        # Without SSD noise (extra 40 ns measured): exactly the 150 ns.
+        calm = estimator()
+        calm.fg.clk_ns = 20.0
+        turns(calm, [[quiet_cost(64000 * t + 1000, n=200, extra=40.0, clk=20.0)] for t in range(60)])
+        self.assertAlmostEqual(calm.telemetry()["prices_us"]["get0"], 0.150, delta=0.005)
+
+    def test_extra_timer_bound_and_fallback(self):
+        fg = OP.OnlineForegroundFitter(clk_ns=20.0)
+        self.assertTrue(math.isnan(fg.extra_timer_ns()))
+        self.assertEqual(fg.bounded_extra_timer_ns(), 50.0)        # min(55, 2.5 x 20)
+        fg.update([quiet_cost(1000, n=100, extra=500.0, clk=20.0)])
+        self.assertEqual(fg.bounded_extra_timer_ns(), 70.0)        # clk + 50
+        fg2 = OP.OnlineForegroundFitter(clk_ns=20.0)
+        fg2.update([quiet_cost(1000, n=100, extra=5.0, clk=20.0)])
+        self.assertEqual(fg2.bounded_extra_timer_ns(), 20.0)       # at least clk
+
+    def put_run(self, spike_every=7, turns_n=120):
+        """Quiet Put drains at 0.75 us; every `spike_every`-th drain holds one
+        4 ms memtable-switch pause among its 250 Puts (16.75 us mean)."""
+        batches = []
+        for t in range(turns_n):
+            mean = 750.0 + (4e6 / 250 if t % spike_every == 0 else 0.0)
+            batches.append([quiet_cost(64000 * t + 1000, n=250, put=mean)])
+        est = estimator()
+        turns(est, batches)
+        return est.telemetry()["prices_us"]["put"]
+
+    def test_put_pauses_do_not_ratchet_the_price(self):
+        # Tier 3 R&D fix 2: clipped to 2x the median of the last 64 drains,
+        # 15% paused drains lift the Put price a little, not 4-5x.
+        self.assertLess(self.put_run(), 1.0)
+        saved = OP.MEDIAN_MIN
+        try:
+            OP.MEDIAN_MIN = 10 ** 9                    # the old rule: 4x the EMA
+            old = self.put_run()
+        finally:
+            OP.MEDIAN_MIN = saved
+        self.assertGreater(old, 1.5)                     # 2x the 0.75 us truth
+
+    def test_median_follows_a_real_level_shift(self):
+        # A lasting change in the Put price is followed once the window's
+        # median moves (half the window, 32 drains) and the EMA catches up.
+        batches = [[quiet_cost(64000 * t + 1000, n=250, put=750.0 if t < 40 else 2250.0)]
+                   for t in range(160)]
+        est = estimator()
+        turns(est, batches)
+        self.assertGreater(est.telemetry()["prices_us"]["put"], 2.0)
 
     def test_set_options_sum_all_buckets(self):
         est = estimator()
