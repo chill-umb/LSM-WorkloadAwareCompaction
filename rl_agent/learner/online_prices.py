@@ -43,8 +43,10 @@ from .prices import Pricing, cost_model_v2 as cm
 
 COST_METRICS = ("get_clean", "get_timed", "get_inner_calls", "memtable",
                 "probe_neg", "probe_pos", "probe_neg_l0", "get_fixed",
-                "run_seek", "scan_seek", "scan_steps", "put", "set_options")
+                "run_seek", "scan_seek", "scan_steps", "put", "set_options",
+                "probe_pos_l0", "run_seek_l0")
 M = {name: i for i, name in enumerate(COST_METRICS)}
+VALID_COST_ROWS = (13, len(COST_METRICS))
 BUCKETS = ("quiet", "l0", "deep", "flush", "multi")
 NB = len(BUCKETS)
 LOADED = (1, 2, 3, 4)
@@ -107,12 +109,12 @@ def _ok(r: dict) -> bool:
 
 
 def cost_rows(r: dict) -> list:
-    """A cost record's rows, checked: one per COST_METRICS entry, each
-    [nanos, count] per bucket and the multi bucket's job count."""
+    """A cost record's rows, checked: 13 (schema 5) or 15 (schema 6) rows,
+    each [nanos, count] per bucket and the multi bucket's job count."""
     rows = r.get("m")
-    if not isinstance(rows, list) or len(rows) != len(COST_METRICS) or \
+    if not isinstance(rows, list) or len(rows) not in VALID_COST_ROWS or \
             any(not isinstance(row, list) or len(row) != 2 * NB + 1 for row in rows):
-        raise ValueError(f"cost record at op {r.get('op')} is not schema 5's 13 x 11")
+        raise ValueError(f"cost record at op {r.get('op')} is not schema 5/6's 13 or 15 x 11")
     return rows
 
 
@@ -280,6 +282,7 @@ class OnlineForegroundFitter:
         self.setup_n = self.setup_c = 0.0       # scan setup nanos per seek
         self.clipped = 0
         self.turns = 0
+        self.has_l0_timers = False
         # Raw quiet drain means (ns) of put and get_fixed, newest last.
         self.recent = {M[m]: deque(maxlen=MEDIAN_WINDOW) for m in MEDIAN_METRICS}
 
@@ -298,6 +301,8 @@ class OnlineForegroundFitter:
         sn = sc = 0.0
         for r in records:
             rows = cost_rows(r)
+            if len(rows) == len(COST_METRICS):
+                self.has_l0_timers = True
             for i, row in enumerate(rows):
                 n, c = float(row[0]), float(row[1])
                 if i == M["set_options"]:
@@ -410,6 +415,21 @@ class OnlineForegroundFitter:
                   (self.open_c + FG_N0))
         return {"probe": c_f, "block": c_blk, "seek": c_sk, "reopen": c_open, "step": c_st,
                 "iblock": 0.0, "memtable": c_mt, "get0": get0, "scan0": sc0, "put": put}
+
+    def l0_prices(self, kappa_any: dict) -> dict[str, float] | None:
+        """L0's own quiet block-read and run-seek prices (core-seconds), from
+        schema 6's kProbePosL0 and kRunSeekL0. Returns None on schema-5 logs
+        (so Pricing.l0_price falls back to all-level pooled prices)."""
+        if not self.has_l0_timers:
+            return None
+        c_f_l0 = self._shrunk("probe_neg_l0", SEED_CORE_SECONDS["probe"])
+        pos_l0 = self._shrunk("probe_pos_l0",
+                              SEED_CORE_SECONDS["probe"] + SEED_CORE_SECONDS["block"],
+                              kappa_any.get("probe_pos", 0.0))
+        c_blk_l0 = max(1e-7, pos_l0 - c_f_l0)
+        c_sk_l0 = self._shrunk("run_seek_l0", SEED_CORE_SECONDS["seek"],
+                               kappa_any.get("run_seek", 0.0))
+        return {"block": c_blk_l0, "seek": c_sk_l0}
 
     def c_set(self) -> float:
         return self.set_n / self.set_c * 1e-9 if self.set_c > 0 else SEED_CORE_SECONDS["c_set"]
@@ -566,8 +586,10 @@ class OnlinePriceEstimator:
             kappa_b={x: 0.0 for x in cm.STEP_TYPES}, kappa_j=self.kappa.kappa_j(),
             n_win=self.n_win)
         bw, br, bs = self.betas
+        l0_s = self.fg.l0_prices(ka)
+        l0_base = {x: v * p for x, v in l0_s.items()} if l0_s is not None else None
         return Pricing(v2=v2, c_w=v2.c_w, c_s=self.c_s, q_bar=self.rate.q_active(self.q_seed),
-                       beta_w=bw, beta_r=br, beta_s=bs)
+                       beta_w=bw, beta_r=br, beta_s=bs, l0_base=l0_base)
 
     def update_turn(self, recs: list, names: list, lo: int, hi: int,
                     stall_frac: float = 0.0) -> Pricing:
@@ -628,9 +650,12 @@ class OnlinePriceEstimator:
             "extra_timer_ns": fg.extra_timer_ns(),
             "extra_timer_bounded_ns": fg.bounded_extra_timer_ns(),
             "c_f_l0_us": fg.mean("probe_neg_l0") / 1e3,
+            "c_blk_l0_us": p.l0_price("block") / self.p_dev * 1e6,
+            "c_sk_l0_us": p.l0_price("seek") / self.p_dev * 1e6,
             "get_fixed_us": fg.mean("get_fixed") / 1e3,
             "quiet_samples": {m: fg.c[M[m]] for m in ("get_clean", "probe_neg", "probe_pos",
-                                                       "run_seek", "scan_steps", "put")},
+                                                       "probe_pos_l0", "run_seek", "run_seek_l0",
+                                                       "scan_steps", "put")},
             "clipped": fg.clipped,
             "jobs": dict(self.jobs.n), "solo_jobs": self.jobs.n_solo,
         }

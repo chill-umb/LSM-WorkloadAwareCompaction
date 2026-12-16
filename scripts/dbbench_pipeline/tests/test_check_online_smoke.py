@@ -10,7 +10,7 @@ import check_online_smoke as C
 import host_log
 from tests.test_cost_model_v2 import rewrite
 from tests.test_evaluator import Run
-from tests.test_host_log_schema5 import to_schema5
+from tests.test_host_log_schema5 import to_schema5, to_schema6
 from tests.test_suite_evaluator import schema3
 
 PRICES = {"memtable": 0.35, "probe_neg": 0.17, "block": 2.1, "iblock": 0.0, "seek": 1.5, "step": 0.37}
@@ -65,6 +65,31 @@ class OnlineSmokeTest(unittest.TestCase):
     def test_a_schema_4_log_is_refused(self):
         problems, _ = C.check(self.arm(convert=lambda recs: recs))
         self.assertTrue(any("schema" in p for p in problems))
+
+    def test_schema_6_arm_checks_l0_prices(self):
+        good_lines = [
+            {"type": "online_prices", "t": 8, "prices_us": PRICES,
+             "c_blk_l0_us": 2.4, "c_sk_l0_us": 1.7},
+            {"type": "online_prices", "t": 16, "prices_us": PRICES,
+             "c_blk_l0_us": 2.5, "c_sk_l0_us": 1.6},
+            {"type": "levels", "online_prices": 1},
+        ]
+        problems, facts = C.check(self.arm(convert=to_schema6(), lines=good_lines))
+        self.assertEqual(problems, [])
+        self.assertEqual(facts["host_log"]["schema"], 6)
+        self.assertEqual(facts["trainer"]["last_l0_prices_us"], {"block": 2.5, "seek": 1.6})
+
+        # Missing or non-positive L0 prices on schema 6 fail with clear message.
+        for bad_line in (
+            {"type": "online_prices", "t": 8, "prices_us": PRICES},
+            {"type": "online_prices", "t": 8, "prices_us": PRICES, "c_blk_l0_us": 0.0, "c_sk_l0_us": 1.7},
+            {"type": "online_prices", "t": 8, "prices_us": PRICES, "c_blk_l0_us": 2.4, "c_sk_l0_us": -1.0},
+            {"type": "online_prices", "t": 8, "prices_us": PRICES, "c_blk_l0_us": float("nan"), "c_sk_l0_us": 1.7},
+        ):
+            with self.subTest(bad_line=bad_line):
+                probs, _ = C.check(self.arm(convert=to_schema6(),
+                                            lines=[bad_line, {"type": "levels", "online_prices": 1}]))
+                self.assertTrue(any("L0 prices not finite and > 0" in p for p in probs), probs)
 
 
 if __name__ == "__main__":

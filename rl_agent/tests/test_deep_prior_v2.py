@@ -60,7 +60,7 @@ class PhiMergeV2Test(unittest.TestCase):
         v = DP.phi_merge_v2(j, m, B3, Cn, 6.0, 4, [True] * 5, [0.0] * 5, w, f, 0.0, Cn[j], 3.0, k, H=H)
         b_eq = 3.0 * m * Cn[j]
         b_end = B3[j]                                      # f_net == 0: the level stays where it is
-        out_cln = b_end - Cn[j]
+        out_cln = max(0.0, b_end - 3.0 * Cn[j])
         r_cln = min(B3[j + 1] / (3.0 * Cn[j]), 12.0)
         self.assertGreater(b_eq, B3[j])
         self.assertAlmostEqual(v, out_cln * w * (1 + k * r_cln), delta=1e-12)
@@ -69,11 +69,31 @@ class PhiMergeV2Test(unittest.TestCase):
         v = DP.phi_merge_v2(j, m, B3, Cn, 6.0, 4, [True] * 5, [0.0] * 5, w, 0.0, 0.0, Cn[j], 3.0, k, H=H)
         b_eq = 3.0 * m * Cn[j]
         out_win = B3[j] - b_eq
-        out_cln = b_eq - Cn[j]
+        out_cln = max(0.0, b_eq - 3.0 * Cn[j])
         r_win = min(B3[j + 1] / b_eq, 12.0)
         r_cln = min(B3[j + 1] / (3.0 * Cn[j]), 12.0)
         self.assertAlmostEqual(v, out_win * w * (1 + k * r_win) + out_cln * w * (1 + k * r_cln),
                                delta=1e-12)
+
+    def test_saturated_shrink_gets_no_phantom_cleanup_refund(self):
+        Cn = [0.0, 100e6, 600e6, 3600e6, 21600e6]
+        j, H, w, k = 2, 128.0, 2e-14, 0.5
+        B = [0.0, 100e6, 3 * Cn[j], 3600e6, 20000e6]
+
+        def cost(m, inflow, overlap):
+            return DP.phi_merge_v2(j, m, B, Cn, 6.0, 4, [True] * 5, [0.0] * 5,
+                                   w, inflow, 0.0, Cn[j], 3.0, overlap, H=H)
+
+        r_win = B[j + 1] / (1.5 * Cn[j])
+        self.assertEqual(cost(1.0, 0, k), 0.0)
+        self.assertAlmostEqual(cost(0.5, 0, k) - cost(1.0, 0, k),
+                               1.5 * Cn[j] * w * (1 + k * r_win), delta=1e-15)
+        # With equal prices for outgoing and clean-up bytes, the total cost
+        # divided by w measures their sum directly. Include partial fills.
+        for f in (3e6, 10e6, 20e6):
+            for m in (1.0, math.sqrt(2), 2.0):
+                with self.subTest(f=f, m=m):
+                    self.assertAlmostEqual(cost(m, f, 0.0) / w, B[j] + f * H - 3 * Cn[j], delta=1e-5)
 
     def test_cleanup_is_rung_free(self):
         """For m >= 1 with tiny f_net: out_win + out_cln is the same at every

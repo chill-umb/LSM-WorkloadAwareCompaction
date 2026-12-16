@@ -144,8 +144,9 @@ def phi_merge_v2(
     - it fills at the net surviving inflow f_net (overwrites removed);
     - the incoming overlap cost per turn ov_in_pt is scaled by the level's
       average size over its own running mean size b_ema;
-    - the clean-up price uses the rung-free ratio r_cln = r_win(1.0), so bytes
-      held above Cn[j] get no clean-up discount and shrinking no penalty."""
+    - clean-up counts bytes above the native equilibrium s_sat * Cn[j] at
+      the rung-free ratio r_cln = r_win(1.0). Growing gets no clean-up
+      discount and shrinking a backlogged level gets no phantom refund."""
     if H <= 0.0:
         return 0.0
     cn_j = max(_get(Cn, j, 1.0), 1.0)
@@ -165,7 +166,7 @@ def phi_merge_v2(
         return m_in
     b_below = max(0.0, _get(B, j + 1))
     out_win = max(0.0, bj + f_net * H - b_end)
-    out_cln = max(0.0, b_end - cn_j)
+    out_cln = max(0.0, b_end - s_sat * cn_j)
     r_win = min(b_below / max(b_eq, 1.0), 2.0 * T)
     r_cln = min(b_below / max(s_sat * cn_j, 1.0), 2.0 * T)
     casc = rest(push, full, n, j + 1)

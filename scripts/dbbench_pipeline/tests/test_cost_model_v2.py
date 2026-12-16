@@ -364,9 +364,9 @@ class HostLogSchema3Test(unittest.TestCase):
                             "stride": 16, "dropped": 0,
                             "s": [[1, 9, 4, 2]]})
         self.assertEqual([], host_log.check(out))
-        # Schema 5 (2026-12-15) is known now; the next one is not.
-        out[0]["schema"] = 6
-        self.assertIn("host log schema 6 is not one of [1, 2, 3, 4, 5]",
+        # Schema 6 (2026-12-16) is known now; the next one is not.
+        out[0]["schema"] = 7
+        self.assertIn("host log schema 7 is not one of [1, 2, 3, 4, 5, 6]",
                       " | ".join(host_log.check(out)))
 
 

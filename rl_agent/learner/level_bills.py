@@ -850,13 +850,13 @@ class LevelBillsTrainer(TurnTrainer):
         rebuilt from them, so the fit sees one price vector."""
         from learner.turn_trainer import merge_prices
         p = self.pricer.p
-        base, br = p.v2.base, p.beta_r
+        br = p.beta_r
         p_l0, init = 0.0, False
         for r in self.l0_raw:
             m0 = float(merge_prices(self.pricer, r["lo"], r["hi"]).get(0, [0.0, 0.0])[0])
             c = r["l0c"]
-            r_lin = br * sum(base[x] * c[x] for x in ("probe", "block", "seek", "reopen"))
-            r_hst = br * base["step"] * c["step"]
+            r_lin = br * sum(p.l0_price(x) * c[x] for x in ("probe", "block", "seek", "reopen"))
+            r_hst = br * p.l0_price("step") * c["step"]
             snap = r["snap"]
             snap.p = p
             if r["s0"] > 0:

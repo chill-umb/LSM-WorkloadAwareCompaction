@@ -51,6 +51,7 @@ def check(arm: Path) -> tuple[list[str], dict]:
     if not meta.get("rl_cost_sample_stride", "0").isdigit() or int(meta.get("rl_cost_sample_stride", "0")) <= 0:
         problems.append(f"metadata rl_cost_sample_stride is {meta.get('rl_cost_sample_stride')!r}, not > 0")
     log = arm / "host_log.jsonl"
+    head = {}
     if not log.exists():
         problems.append("no host_log.jsonl")
     else:
@@ -75,14 +76,27 @@ def check(arm: Path) -> tuple[list[str], dict]:
     facts["trainer"] = {"online_prices_lines": len(online), "levels": len(levels)}
     if not online:
         problems.append("no online_prices lines in turn_trainer.jsonl")
+    schema = head.get("schema") if isinstance(head.get("schema"), int) else 0
     for r in online:
         bad = {k: v for k, v in (r.get("prices_us") or {}).items()
                if k != "iblock" and not (isinstance(v, (int, float)) and math.isfinite(v) and v > 0)}
         if bad or not r.get("prices_us"):
             problems.append(f"online_prices line at turn {r.get('t')}: prices not finite and > 0: {bad or 'none'}")
             break
+        if schema >= 6 or "c_blk_l0_us" in r or "c_sk_l0_us" in r:
+            bad_l0 = {k: r.get(k) for k in ("c_blk_l0_us", "c_sk_l0_us")
+                      if not (isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool)
+                              and math.isfinite(r.get(k)) and r.get(k) > 0)}
+            if bad_l0:
+                problems.append(f"online_prices line at turn {r.get('t')}: L0 prices not finite and > 0: {bad_l0}")
+                break
     if online:
         facts["trainer"]["last_prices_us"] = online[-1].get("prices_us")
+        if "c_blk_l0_us" in online[-1] or "c_sk_l0_us" in online[-1]:
+            facts["trainer"]["last_l0_prices_us"] = {
+                "block": online[-1].get("c_blk_l0_us"),
+                "seek": online[-1].get("c_sk_l0_us"),
+            }
     if not levels or levels[-1].get("online_prices") != 1:
         problems.append("the trainer's levels record does not say online_prices 1")
     return problems, facts

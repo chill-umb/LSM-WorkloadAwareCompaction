@@ -5,6 +5,7 @@ turns, and the refusals."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import tempfile
@@ -313,6 +314,90 @@ class ForegroundTest(unittest.TestCase):
             OP.MEDIAN_MIN = saved
         self.assertGreater(old, 1.5)                     # 2x the 0.75 us truth
 
+    def test_schema_6_l0_timers_decouple_ram_l0_from_ssd_deep_reads(self):
+        # Fix 3 (2026-12-16): schema 6's 15-row records keep L0 at RAM prices
+        # (~2.4 us block, ~1.7 us seek) while all-level pooled prices track SSD
+        # (~150 us block, ~60 us seek).
+        est = estimator()
+        batches = []
+        for t in range(40):
+            r = cost_record(
+                64000 * t + 1000,
+                probe_neg={0: (200.0, 200)},
+                probe_neg_l0={0: (100.0, 100)},
+                probe_pos={0: (150_200.0, 100)},
+                probe_pos_l0={0: (2_500.0, 100)},
+                run_seek={0: (60_000.0, 100)},
+                run_seek_l0={0: (1_700.0, 100)},
+            )
+            batches.append([r])
+        turns(est, batches)
+        tel = est.telemetry()
+        p = est.current_pricing()
+        self.assertTrue(est.fg.has_l0_timers)
+        self.assertIsNotNone(p.l0_base)
+        # Effective EMA count over 40 turns at 100/turn is ~1942 vs FG_N0=30
+        # pseudo-samples toward the 2.5 us seed -> ~147.8 us (within 2% of 150).
+        self.assertAlmostEqual(tel["prices_us"]["block"], 150.0, delta=3.0)
+        self.assertAlmostEqual(tel["c_blk_l0_us"], 2.4, delta=0.15)
+        self.assertAlmostEqual(tel["prices_us"]["seek"], 60.0, delta=1.5)
+        self.assertAlmostEqual(tel["c_sk_l0_us"], 1.7, delta=0.15)
+        self.assertAlmostEqual(p.l0_price("block") * 1e6, tel["c_blk_l0_us"], delta=1e-9)
+        self.assertAlmostEqual(p.l0_price("seek") * 1e6, tel["c_sk_l0_us"], delta=1e-9)
+        self.assertIn("probe_pos_l0", tel["quiet_samples"])
+        self.assertIn("run_seek_l0", tel["quiet_samples"])
+
+    def test_l0_timers_do_not_decay_during_empty_l0_turns(self):
+        # Empty-L0 turns still produce all-level get_timed/probe_pos and
+        # scan_seek/run_seek on deeper levels; probe_pos_l0 and run_seek_l0
+        # must stay uncoupled from decay_q so L0 holds its learned RAM prices.
+        est = estimator()
+        warm = [[cost_record(
+            64000 * t + 1000,
+            probe_neg={0: (200.0, 100)},
+            probe_neg_l0={0: (100.0, 100)},
+            probe_pos={0: (150_200.0, 100)},
+            probe_pos_l0={0: (4_100.0, 100)},
+            run_seek={0: (60_000.0, 100)},
+            run_seek_l0={0: (3_500.0, 100)},
+        )] for t in range(10)]
+        empty_l0 = [[cost_record(
+            64000 * (10 + t) + 1000,
+            get_timed={0: (160_000.0, 100)},
+            probe_neg={0: (200.0, 100)},
+            probe_pos={0: (150_200.0, 100)},
+            scan_seek={0: (70_000.0, 100)},
+            run_seek={0: (60_000.0, 100)},
+        )] for t in range(120)]
+        turns(est, warm + empty_l0)
+        tel = est.telemetry()
+        self.assertGreater(tel["c_blk_l0_us"], 3.5)
+        self.assertGreater(tel["c_sk_l0_us"], 3.2)
+
+    def test_schema_5_13_row_logs_fall_back_to_pooled_prices(self):
+        # Schema 5 (13 rows) has no kProbePosL0 / kRunSeekL0: OnlineForegroundFitter
+        # must NOT snap L0 to the 2.5 us seed, but fall back cleanly to pooled prices.
+        est = estimator()
+        batches = []
+        for t in range(40):
+            r = cost_record(
+                64000 * t + 1000,
+                probe_neg={0: (200.0, 100)},
+                probe_pos={0: (40_200.0, 100)},
+                run_seek={0: (15_000.0, 100)},
+            )
+            r["m"] = r["m"][:13]
+            batches.append([r])
+        turns(est, batches)
+        p = est.current_pricing()
+        tel = est.telemetry()
+        self.assertFalse(est.fg.has_l0_timers)
+        self.assertIsNone(p.l0_base)
+        self.assertEqual(p.l0_price("block"), p.v2.base["block"])
+        self.assertEqual(p.l0_price("seek"), p.v2.base["seek"])
+        self.assertAlmostEqual(tel["c_blk_l0_us"], 40.0, delta=1.0)
+        self.assertAlmostEqual(tel["c_sk_l0_us"], 15.0, delta=0.5)
+
     def test_median_follows_a_real_level_shift(self):
         # A lasting change in the Put price is followed once the window's
         # median moves (half the window, 32 drains) and the EMA catches up.
@@ -550,6 +635,41 @@ class TrainerOnlineTest(unittest.TestCase):
             self.assertNotEqual(a1, b1)
             for u, v in zip(a1, a2):
                 self.assertLess(abs(u - v), 1e-12 * max(1.0, abs(u)))
+            tr.finish("test")
+
+    def test_l0_reprice_reprices_l0_base_cleanly(self):
+        # Changing only Pricing.l0_base (keeping v2.base identical) must move
+        # l0_reprice's bills and predictions, and restore exact a1 when switched back.
+        with tempfile.TemporaryDirectory() as tmp:
+            tr = make_trainer(tmp, online_prices=1)
+            # Ensure filter_passes > filter_hits so L0 false-positive block reads > 0.
+            dec = T0.decisions(1)
+            for r in dec:
+                if r.get("type") == "turn":
+                    r["level_reads"]["filter_passes"] = [500] * T0.LEVELS
+                    r["level_reads"]["filter_hits"] = [100] * T0.LEVELS
+            T0.write(tr.args.decisions, dec)
+            tr.step()
+            p_a = tr.pricer.p
+            l0_a = dict(p_a.l0_base or {"block": p_a.v2.base["block"], "seek": p_a.v2.base["seek"]})
+            p_a = dataclasses.replace(p_a, l0_base=l0_a)
+            p_b = dataclasses.replace(p_a, l0_base=dict(l0_a, block=5.0 * l0_a["block"]))
+            tr.pricer.set_pricing(p_a)
+            tr.l0_reprice()
+            a1 = [(r["bill"], r["pred"]) for r in tr.l0_raw]
+            tr.pricer.set_pricing(p_b)
+            tr.l0_reprice()
+            b1 = [(r["bill"], r["pred"]) for r in tr.l0_raw]
+            tr.pricer.set_pricing(p_a)
+            tr.l0_reprice()
+            a2 = [(r["bill"], r["pred"]) for r in tr.l0_raw]
+            self.assertNotEqual(a1, b1)
+            for (ba, pa), (bb, pb) in zip(a1, b1):
+                self.assertGreater(bb, ba)
+                self.assertGreater(pb, pa)
+            for (b0, p0), (b2, p2) in zip(a1, a2):
+                self.assertLess(abs(b0 - b2), 1e-12 * max(1.0, abs(b0)))
+                self.assertLess(abs(p0 - p2), 1e-12 * max(1.0, abs(p0)))
             tr.finish("test")
 
     def test_refusals(self):

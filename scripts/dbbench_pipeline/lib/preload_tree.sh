@@ -178,7 +178,10 @@ grep -q '^RL_SETTLED ok=1' "$TREE/load.out" || failed "the load did not settle"
   failed "db_bench reported an error"
 # The archive carries no info log: each open starts its own.
 mv "$TREE/db/LOG" "$TREE/LOG.load" 2>/dev/null || true
-rm -f "$TREE"/db/LOG.old.*
+for old_log in "$TREE"/db/LOG.old.*; do
+  [[ -f "$old_log" ]] || continue
+  mv -- "$old_log" "$TREE/"
+done
 seconds="$(awk -v a="$start_ns" -v b="$end_ns" 'BEGIN { printf "%.3f", (b - a) / 1e9 }')"
 "$PYTHON" "$LIB/tree_identity.py" record "$TREE" \
   --keys "$PRELOAD_KEYS" --seed "$PRELOAD_SEED" \
@@ -199,5 +202,9 @@ seconds="$(awk -v a="$start_ns" -v b="$end_ns" 'BEGIN { printf "%.3f", (b - a) /
   --option memory_max="${RUN_MEMORY_MAX:-none}" > "$TREE/identity.txt" ||
   failed "the tree's record could not be written"
 touch "$TREE/COMPLETED"
+if (( ISOLATE_TREE_COPY )); then
+  "$PYTHON" "$LIB/prewarm_db.py" --evict --allow-no-tables "$TREE/db" "$TREE" ||
+    echo "[tree] warning: could not evict cache in $TREE" >&2
+fi
 echo "[tree] identity $(<"$TREE/identity.txt"), ${seconds} s"
 echo "TREE_DIR=$TREE"

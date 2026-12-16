@@ -42,12 +42,14 @@ REOPEN_TICKERS = ("rocksdb.read.table.reopen", "rocksdb.read.table.reopen.nanos"
 # Schema 3: kind 7, the hidden steps per level. A memtable's and a reverse
 # step's are not counted per level, so the levels sum to at most the ticker.
 HIDDEN, HIDDEN_TICKER = 7, "rocksdb.number.iter.skip"
-ROW_WIDTH = {1: 4, 2: 7, 3: 8, 4: 8, 5: 8}
-# Schema 5: a cost record's rows (RLCostMetric order) and buckets
-# (RLCostBucket order).
+ROW_WIDTH = {1: 4, 2: 7, 3: 8, 4: 8, 5: 8, 6: 8}
+# Schema 5 (13 rows): indices 0..12. Schema 6 (15 rows, 2026-12-16): appends
+# probe_pos_l0 (13) and run_seek_l0 (14) so schema-5 indices never shift.
 COST_METRICS = ("get_clean", "get_timed", "get_inner_calls", "memtable",
                 "probe_neg", "probe_pos", "probe_neg_l0", "get_fixed",
-                "run_seek", "scan_seek", "scan_steps", "put", "set_options")
+                "run_seek", "scan_seek", "scan_steps", "put", "set_options",
+                "probe_pos_l0", "run_seek_l0")
+COST_METRIC_COUNT = {5: 13, 6: 15}
 COST_BUCKETS = ("quiet", "l0", "deep", "flush", "multi")
 COST_ROW_WIDTH = 2 * len(COST_BUCKETS) + 1
 # Records that carry the fg counters (schema 3).
@@ -286,14 +288,15 @@ def _check_schema5(records: list[dict]) -> list[str]:
     costs = [r for r in records if r.get("type") == "cost"]
     if stride == 0 and costs:
         return [f"{len(costs)} cost records with cost_stride 0"]
+    expected = COST_METRIC_COUNT.get(header.get("schema"), len(COST_METRICS))
     for r in costs:
         rows = r.get("m")
         if (r.get("clk_ns") != clk or not isinstance(rows, list) or
-                len(rows) != len(COST_METRICS) or
+                len(rows) != expected or
                 any(not isinstance(row, list) or len(row) != COST_ROW_WIDTH or
                     any(not isinstance(v, int) or isinstance(v, bool) or v < 0
                         for v in row) for row in rows)):
-            return [f"cost record at op {r.get('op')} is not {len(COST_METRICS)}"
+            return [f"cost record at op {r.get('op')} is not {expected}"
                     f" rows of {COST_ROW_WIDTH} non-negative integers with the "
                     "header's clk_ns"]
     return []

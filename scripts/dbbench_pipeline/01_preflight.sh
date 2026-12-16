@@ -83,6 +83,14 @@ fi
 [[ -x "$PYTHON" ]] || { echo "Missing $PYTHON; run step 00 first." >&2; exit 1; }
 DB_BENCH="$DBBENCH_BUILD_DIR/db_bench"
 
+# A retry must not reuse or clear the previous attempt's retained data.
+if [[ "$KEEP_DATABASES" == 1 ]]; then
+  mkdir -p "$PREFLIGHT_WORK_DIR" "$DB_ROOT"
+  PREFLIGHT_WORK_DIR="$(mktemp -d "$PREFLIGHT_WORK_DIR/attempt-XXXXXXXX")"
+  DB_ROOT="$(mktemp -d "$DB_ROOT/attempt-XXXXXXXX")"
+  echo "[preflight] keeping results in $PREFLIGHT_WORK_DIR and databases in $DB_ROOT"
+fi
+
 passed=()
 skipped=()
 pass() { echo "[step $1] PASS"; passed+=("$1"); }
@@ -206,7 +214,7 @@ PY
     --result "$turn_arm" --prices "$LEARNER_PRICES" \
     ${options_bytes:+--options-bytes "$options_bytes"} --min-pushes 3 --strict \
     --output "$PREFLIGHT_WORK_DIR/turn_smoke_turn_vdn_report.json"
-  rm -rf "$DB_ROOT/preflight-turn-smoke"
+  if [[ "$KEEP_DATABASES" != 1 ]]; then rm -rf "$DB_ROOT/preflight-turn-smoke"; fi
   "$PYTHON" "$LIB/summarize_runs.py" \
     --results "$TURN_RESULTS/results" --summary-only
   "$PYTHON" - "$TURN_RESULTS/results/graphs/summary.csv" <<'PY'
@@ -252,7 +260,7 @@ PY
       --decisions "$fallback_arm/decisions.jsonl" \
       --transitions "$fallback_arm/transitions.jsonl" --mode turn \
       --expect-fallback --output "$PREFLIGHT_WORK_DIR/fallback_${case}_report.json"
-    rm -rf "$DB_ROOT/preflight-fallback-$case"
+    if [[ "$KEEP_DATABASES" != 1 ]]; then rm -rf "$DB_ROOT/preflight-fallback-$case"; fi
   done
   # Online prices (zero calibration; opt-in): an L0-only
   # turn_vdn arm at 2M, T=2, that prices every turn from its own host log
@@ -279,7 +287,7 @@ PY
     RESULTS_ROOT="$ONLINE/results" \
     DB_ROOT="$DB_ROOT/preflight-online-smoke" \
     "$LIB/run_experiment.sh"
-  rm -rf "$DB_ROOT/preflight-online-smoke"
+  if [[ "$KEEP_DATABASES" != 1 ]]; then rm -rf "$DB_ROOT/preflight-online-smoke"; fi
   "$PYTHON" "$LIB/check_online_smoke.py" "$ONLINE/results/2M/T2/turn_vdn" \
     --output "$PREFLIGHT_WORK_DIR/online_smoke_report.json"
   pass 5
@@ -353,8 +361,18 @@ for workload in ("W1", "W2", "W3", "W4", "W5"):
           f"throughput {float(native['throughput_ops_per_second']):.0f} ops/s, "
           f"inserts {inserts:.0f}{note}")
 PY
-rm -rf "$DB_ROOT/preflight-suite" "$SUITE_WORK/trees"
+if [[ "$KEEP_DATABASES" != 1 ]]; then rm -rf "$DB_ROOT/preflight-suite" "$SUITE_WORK/trees"; fi
 pass 6
+
+if (( ISOLATE_TREE_COPY )) && [[ "$KEEP_DATABASES" == 1 ]]; then
+  sweep_dirs=()
+  [[ -d "$DB_ROOT" ]] && sweep_dirs+=("$DB_ROOT")
+  [[ -d "$PREFLIGHT_WORK_DIR" ]] && sweep_dirs+=("$PREFLIGHT_WORK_DIR")
+  if (( ${#sweep_dirs[@]} )); then
+    "$PYTHON" "$LIB/prewarm_db.py" --sweep "${sweep_dirs[@]}" ||
+      echo "[preflight] warning: could not sweep preflight cache" >&2
+  fi
+fi
 
 echo "=== step 7: write the marker ==="
 # The plugin built in step 1 is bound into the marker (plan §6.4's last step);

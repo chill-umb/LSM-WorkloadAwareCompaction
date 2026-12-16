@@ -14,6 +14,7 @@ from pathlib import Path
 
 import fingerprint as select
 import preflight_marker
+import prewarm_db
 import tree_identity
 from tests.test_run_experiments import run03, run04, summary
 
@@ -230,7 +231,7 @@ class TreeRunTest(unittest.TestCase):
 
 
 class MemoryCapTest(unittest.TestCase):
-    def test_copy_run_and_compaction_run_under_the_cap(self):
+    def check_scope(self, **overrides):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tree = make_tree(root)
@@ -241,25 +242,51 @@ class MemoryCapTest(unittest.TestCase):
             log = root / "scope.log"
             ran = run03(root, SUITE_WORKLOAD="W2", TREE_DIR=str(tree),
                         RUN_MEMORY_MAX="4G", STUB_SCOPE_LOG=str(log),
-                        PATH=f"{bin_dir}:{os.environ['PATH']}")
+                        PATH=f"{bin_dir}:{os.environ['PATH']}", **overrides)
             self.assertEqual(ran.returncode, 0, ran.stderr)
-            command = (root / CELL / "command.txt").read_text()
-            self.assertTrue(command.startswith(
-                "systemd-run --user --scope -q -p MemoryMax=4G -- bash -c"))
+            result = root / CELL
+            command = (result / "command.txt").read_text()
             scopes = log.read_text().splitlines()
-            # The start-up check, the run (copy, check, db_bench) and the
-            # space measurement's compaction.
             self.assertEqual(len(scopes), 3, scopes)
             self.assertTrue(scopes[0].endswith("-- true"))
-            self.assertIn("copy-and-check", scopes[1])
+            self.assertIn("--benchmarks=rlsuspend", scopes[1])
             self.assertIn("--benchmarks=compact", scopes[2])
+            cap = "systemd-run --user --scope -q -p MemoryMax=4G --"
+            if metadata(result)["isolate_tree_copy"] == "0":
+                self.assertTrue(command.startswith(cap + " bash -c"))
+                self.assertIn("copy-and-check", scopes[1])
+                self.assertNotIn("--evict", command)
+                self.assertFalse((result / "evict.json").exists())
+                return
+            self.assertTrue(command.startswith("bash -c"))
+            self.assertLess(command.index("--evict"), command.index(cap))
+            self.assertNotIn("copy-and-check", scopes[1])
+            self.assertNotIn("--evict", scopes[1])
+            record = json.loads((result / "evict.json").read_text())
+            self.assertTrue(record["ok"])
+            self.assertEqual(len(record["targets"]), 2)
+            if overrides.get("PREWARM_TREE_COPY") == "1":
+                self.assertIn("prewarm-in-scope", scopes[1])
+                warm = json.loads((result / "prewarm.json").read_text())
+                self.assertTrue(warm["ok"])
+                self.assertLessEqual(warm["before"]["pct"], 1.0)
+                self.assertGreaterEqual(warm["final_pct"], 99.9)
+            else:
+                self.assertNotIn("prewarm-in-scope", command)
+                self.assertFalse((result / "prewarm.json").exists())
+
+    def test_copy_run_and_compaction_run_under_the_cap(self):
+        self.check_scope(ISOLATE_TREE_COPY="0")
+
+    def test_eviction_precedes_the_memory_cap(self):
+        self.check_scope()
+
+    def test_only_the_working_copy_is_prewarmed_inside_the_cap(self):
+        self.check_scope(PREWARM_TREE_COPY="1")
 
 
 class CopyFlushAndSamplerTest(unittest.TestCase):
-    """2026-12-16: a tree
-    run's checked copy is flushed to disk before anything reads it, and the
-    machine is sampled beside the run; SYNC_TREE_COPY=0 keeps the copy step
-    byte-identical to earlier batches', so their natives stay reusable."""
+    """Verify cache isolation, the machine sampler and both legacy copy commands."""
     OLD = 'cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5" && shift 5 && exec "$@"'
 
     def run_tree(self, root: Path, **overrides):
@@ -269,15 +296,33 @@ class CopyFlushAndSamplerTest(unittest.TestCase):
         argv = shlex.split((root / CELL / "command.txt").read_text())
         return argv[argv.index("-c") + 1], metadata(root / CELL)
 
-    def test_the_copy_is_flushed_unless_switched_off(self):
+    def test_isolated_copy_is_flushed_and_recorded_by_default(self):
         with tempfile.TemporaryDirectory() as tmp:
             script, values = self.run_tree(Path(tmp), SYS_SAMPLER="0")
+            self.assertIn('&& sync -f -- "$2" && "$3" "$6" --evict', script)
+            self.assertEqual((values["isolate_tree_copy"], values["sync_tree_copy"]), ("1", "1"))
+            self.assertTrue(json.loads((Path(tmp) / CELL / "evict.json").read_text())["ok"])
+            config = (Path(tmp) / "results" / "effective_config.env").read_text()
+            self.assertIn("ISOLATE_TREE_COPY=1", config.splitlines())
+
+    def test_kept_database_is_evicted_from_page_cache_when_isolated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.run_tree(root, SYS_SAMPLER="0", KEEP_DATABASES="1")
+            db_dir = root / "db" / "1M" / "T2" / "native"
+            self.assertTrue(db_dir.is_dir())
+            self.assertTrue(list(db_dir.glob("*.sst")))
+            self.assertLessEqual(prewarm_db.residency(db_dir)["pct"], 1.0)
+
+    def test_the_copy_is_flushed_unless_switched_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script, values = self.run_tree(Path(tmp), SYS_SAMPLER="0", ISOLATE_TREE_COPY="0")
             self.assertEqual(script, 'cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5" '
                                      '&& sync -f -- "$2" && shift 5 && exec "$@"')
             self.assertEqual((values["sync_tree_copy"], values["sys_sampler"]), ("1", "0"))
             self.assertFalse((Path(tmp) / CELL / "sys_samples.jsonl").exists())
         with tempfile.TemporaryDirectory() as tmp:
-            script, values = self.run_tree(Path(tmp), SYS_SAMPLER="0", SYNC_TREE_COPY="0")
+            script, values = self.run_tree(Path(tmp), SYS_SAMPLER="0", ISOLATE_TREE_COPY="0", SYNC_TREE_COPY="0")
             self.assertEqual(script, self.OLD)
             self.assertEqual(values["sync_tree_copy"], "0")
 
@@ -322,6 +367,7 @@ class RefusalTest(unittest.TestCase):
             ({"MIXGRAPH_DECOUPLE_QUERY": "2"}, "0 or 1"),
             ({"TREE_DIR": "/nonexistent"}, "SUITE_WORKLOAD"),
             ({"SYNC_TREE_COPY": "2"}, "SYNC_TREE_COPY must be 0 or 1"),
+            ({"ISOLATE_TREE_COPY": "2"}, "ISOLATE_TREE_COPY must be 0 or 1"),
             ({"SYS_SAMPLER": "yes"}, "SYS_SAMPLER must be 0 or 1"),
             ({"SYS_SAMPLE_INTERVAL_SECONDS": "0"}, "must be above 0"),
             ({"SYS_SAMPLE_AFTER_MEASURE_SECONDS": "2m"}, "numbers of seconds"),

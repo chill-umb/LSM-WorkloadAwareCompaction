@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import prewarm_db
 import tree_identity
 
 PIPELINE = Path(__file__).resolve().parents[1]
@@ -35,6 +36,7 @@ printf 'manifest-of-%s' "$num" > "$db/MANIFEST-000003"
 head -c 4096 /dev/zero > "$db/000009.sst"
 echo '[Version]' > "$db/OPTIONS-000005"
 echo 'info log' > "$db/LOG"
+echo 'older info log' > "$db/LOG.old.123"
 : > "$db/LOCK"
 cat > "$log" <<JSON
 {"type":"header","schema":3,"num_levels":4,"fg":[],"stride":0}
@@ -137,6 +139,8 @@ class PreloadTest(unittest.TestCase):
         # The archive carries no info log; the load's is kept beside it.
         self.assertFalse((self.tree / "db" / "LOG").exists())
         self.assertTrue((self.tree / "LOG.load").exists())
+        self.assertEqual((self.tree / "LOG.old.123").read_text(), "older info log\n")
+        self.assertFalse((self.tree / "db" / "LOG.old.123").exists())
         record = json.loads((self.tree / "tree.json").read_text())
         self.assertEqual(record["identity"],
                          tree_identity.identity(self.tree / "db"))
@@ -151,6 +155,8 @@ class PreloadTest(unittest.TestCase):
         self.assertEqual(load["largest_flush_full_buffer"], 0)
         self.assertEqual(load["levels_files_mb"], [[0, 0, 0], [1, 1, 3]])
         self.assertGreater(load["seconds"], 0)
+        # Fix 1B: preload_tree evicts the fresh master tree when ISOLATE_TREE_COPY=1.
+        self.assertLessEqual(prewarm_db.residency(self.tree / "db")["pct"], 1.0)
 
     def test_the_load_command(self):
         command = (self.tree / "command.txt").read_text()

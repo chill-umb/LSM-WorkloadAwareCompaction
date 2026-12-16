@@ -7,6 +7,7 @@ with no PyTorch loaded."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import os
@@ -159,6 +160,63 @@ class PriorTest(unittest.TestCase):
         pr.update(4.0, 2.0, 256 * M, 0, 0, f, 1, [l0_job(4 * f, 128 * M, 4 * f + 128 * M)], rho())
         self.assertAlmostEqual(pr.o_ratio, 0.85 * first + 0.15 * 2 * first)
         self.assertTrue(pr.has_l0_merge)
+
+    def test_l0_read_counts_charges_false_positives_only_and_uses_l0_price(self):
+        # Fix 3 (2026-12-16): L0 block reads count false positives only
+        # (filter_passes - filter_hits, clamped at 0), and L0's own quiet reads
+        # use Pricing.l0_price while compaction interference keeps pooled v2.base.
+        block = {"probes": [10000], "filter_passes": [1000], "filter_hits": [850],
+                 "seeks": [200], "get_reopens": [1], "iter_reopens": [2],
+                 "hidden_steps": [50]}
+        counts = L0P.l0_read_counts(block)
+        self.assertEqual(counts["block"], 150.0)
+        self.assertEqual(counts["probe"], 10000.0)
+        self.assertEqual(counts["seek"], 200.0)
+        self.assertEqual(counts["reopen"], 3.0)
+        self.assertEqual(counts["step"], 50.0)
+
+        # Synthetic filter_hits > filter_passes clamps to 0.
+        clamped = dict(block, filter_hits=[1200])
+        self.assertEqual(L0P.l0_read_counts(clamped)["block"], 0.0)
+
+        base_p = pricing()
+        p_dev = base_p.v2.p_dev
+        ssd_base = dict(base_p.v2.base, block=150e-6 * p_dev, seek=60e-6 * p_dev)
+        v2_ssd = dataclasses.replace(base_p.v2, base=ssd_base)
+        l0_base = {"block": 2.5e-6 * p_dev, "seek": 1.7e-6 * p_dev}
+        p_split = dataclasses.replace(base_p, v2=v2_ssd, l0_base=l0_base)
+
+        r_lin, r_hst = L0P.l0_read_parts(p_split, block)
+        want_lin = p_split.beta_r * (
+            ssd_base["probe"] * 10000.0 + l0_base["block"] * 150.0 +
+            l0_base["seek"] * 200.0 + ssd_base["reopen"] * 3.0
+        )
+        want_hst = p_split.beta_r * ssd_base["step"] * 50.0
+        self.assertAlmostEqual(r_lin, want_lin, delta=1e-12 * max(1.0, abs(want_lin)))
+        self.assertAlmostEqual(r_hst, want_hst, delta=1e-12 * max(1.0, abs(want_hst)))
+
+        # In L0PriorV2(raw_counts=True): r0 uses l0_price (RAM), interference uses v2.base (SSD).
+        f = 16 * M
+        m1_c1 = 256 * M
+        job = l0_job(4 * f, 64 * M, 4 * f + 64 * M)
+        rho_c = {x: 0.0 for x in cm.STEP_TYPES}
+        rho_c["block"] = 0.02
+        rho_c["seek"] = 0.01
+        pr_split = L0P.L0PriorV2(p_split, half_life=16.0, raw_counts=True, duty_cap=False)
+        pr_split.update(4.0, 2.0, m1_c1, r_lin, r_hst, 4 * f, 4, [job], {},
+                        l0_counts=counts, rho_counts=rho_c)
+        p_pooled = dataclasses.replace(p_split, l0_base=None)
+        pr_pooled = L0P.L0PriorV2(p_pooled, half_life=16.0, raw_counts=True, duty_cap=False)
+        pr_pooled.update(4.0, 2.0, m1_c1, r_lin, r_hst, 4 * f, 4, [job], {},
+                         l0_counts=counts, rho_counts=rho_c)
+        _, r0_split, dir_split, inf_split = pr_split.predict_turn_cost(4.0)
+        _, r0_pool, dir_pool, inf_pool = pr_pooled.predict_turn_cost(4.0)
+        # r0 matches RAM l0_base (much smaller than SSD pooled); direct & interference match SSD pooled!
+        self.assertAlmostEqual(r0_split, want_lin + want_hst, delta=1e-12 * max(1.0, abs(r0_split)))
+        self.assertLess(r0_split, 0.1 * r0_pool)
+        self.assertAlmostEqual(dir_split, dir_pool, delta=1e-12 * max(1.0, abs(dir_pool)))
+        self.assertAlmostEqual(inf_split, inf_pool, delta=1e-12 * max(1.0, abs(inf_pool)))
+        self.assertGreater(inf_split, 0.0)
 
 
 class BillTest(unittest.TestCase):
@@ -411,6 +469,7 @@ def write(path, records):
 
 
 DRIVER = """
+import dataclasses
 import json, sys
 sys.path.insert(0, {root!r})
 from learner import turn_trainer as T

@@ -28,8 +28,17 @@ class Pricing:
     beta_w: float
     beta_r: float
     beta_s: float
+    l0_base: dict[str, float] | None = None
 
     def base(self, step_type: str) -> float:
+        return self.v2.base[step_type]
+
+    def l0_price(self, step_type: str) -> float:
+        """L0's own quiet read price for step_type (money): uses L0-specific
+        online timers (block, seek) on schema 6 when available, else falls back
+        to all-level v2.base[step_type]."""
+        if self.l0_base is not None and step_type in self.l0_base:
+            return self.l0_base[step_type]
         return self.v2.base[step_type]
 
 

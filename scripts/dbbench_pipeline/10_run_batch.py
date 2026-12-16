@@ -206,6 +206,7 @@ def norm(text: str, root: Path) -> str:
     # C5 prewarm (PREWARM_TREE_COPY=1): the reader script and its record, which lives in the run's own folder
     text = re.sub(r"[^\s=]*/prewarm_db\.py", "PREWARMCHECK", text)
     text = re.sub(r"[^\s=]*/prewarm\.json", "PREWARMREC", text)
+    text = re.sub(r"[^\s=]*/evict\.json", "EVICTREC", text)
     for pat, rep in ((r"--rl_host_log=\S*", "--rl_host_log=HOSTLOG"), (r"--reads=[0-9]+", "--reads=N"),
                      (r"--mix_phases=\S*", "--mix_phases=P"), (r" --rl_plugin(_config)?=\S*", ""),
                      (r" --ttl_seconds=[0-9]*", ""), (r" --rl_scan_sample_stride=[0-9]*", ""),
@@ -455,6 +456,26 @@ def summaries(spec: dict, machine: dict, log: Log) -> int:
     return bad
 
 
+def sweep_db_cache(spec: dict, log: Log) -> None:
+    """Release stale page cache under <repo>/db before a batch starts (Fix 1B,
+    2026-12-16) so earlier batches' master trees or kept DBs do not shrink
+    MemFree for block 1's native arm. Non-destructive and skipped if
+    ISOLATE_TREE_COPY=0."""
+    iso = str((spec.get("env") or {}).get("ISOLATE_TREE_COPY", os.environ.get("ISOLATE_TREE_COPY", "1")))
+    if iso == "0":
+        return
+    db_root = batch_spec.REPO / "db"
+    if not db_root.is_dir():
+        return
+    done = subprocess.run([str(PY), str(LIB / "prewarm_db.py"), "--sweep", "--min-bytes", str(1 << 20),
+                           str(db_root)], capture_output=True, text=True)
+    msg = (done.stdout or done.stderr).strip()
+    if done.returncode == 0:
+        log.say(msg or f"swept db cache under {db_root}")
+    else:
+        log.say(f"warning: db cache sweep failed (rc {done.returncode}): {msg}")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("spec", type=Path)
@@ -501,6 +522,8 @@ def main(argv=None) -> int:
         return 1
     batch = Batch(spec, machine, log, a.stub)
     batch.files = files
+    if not a.stub:
+        sweep_db_cache(spec, log)
     skipped = batch.blocks()
     if not a.stub:
         summaries(spec, machine, log)

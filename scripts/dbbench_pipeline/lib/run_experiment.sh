@@ -709,6 +709,10 @@ case "$PREWARM_TREE_COPY" in
      exit 1 ;;
 esac
 # 2026-12-16: the copy flushed before the run; the machine sampled beside it.
+[[ "$ISOLATE_TREE_COPY" == 0 || "$ISOLATE_TREE_COPY" == 1 ]] || {
+  echo "ISOLATE_TREE_COPY must be 0 or 1." >&2
+  exit 1
+}
 [[ "$SYNC_TREE_COPY" == 0 || "$SYNC_TREE_COPY" == 1 ]] || {
   echo "SYNC_TREE_COPY must be 0 or 1, not $SYNC_TREE_COPY." >&2
   exit 1
@@ -1069,6 +1073,7 @@ cp "$LIB/config.sh" "$RESULTS_ROOT/config.sh"
   printf 'TREE_SHA256=%q\n' "$TREE_SHA256"
   printf 'PREWARM_TREE_COPY=%q\n' "$PREWARM_TREE_COPY"
   printf 'SYNC_TREE_COPY=%q\n' "$SYNC_TREE_COPY"
+  printf 'ISOLATE_TREE_COPY=%q\n' "$ISOLATE_TREE_COPY"
   printf 'SYS_SAMPLER=%q\n' "$SYS_SAMPLER"
   printf 'SYS_SAMPLE_INTERVAL_SECONDS=%q\n' "$SYS_SAMPLE_INTERVAL_SECONDS"
   printf 'SYS_SAMPLE_AFTER_MEASURE_SECONDS=%q\n' "$SYS_SAMPLE_AFTER_MEASURE_SECONDS"
@@ -1181,6 +1186,21 @@ stop_trainer() {  # result dir; waits by PID, never by name
   TRAINER_PID=""
   (( status == 0 )) && [[ -f "$dir/${TRAINER_SUMMARY:-turn_trainer_summary.json}" ]] || return 1
 }
+
+evict_run_logs() {
+  if (( ISOLATE_TREE_COPY )); then
+    "$PYTHON" "$LIB/prewarm_db.py" --evict --allow-no-tables "$1" ||
+      echo "[evict] warning: could not evict log cache in $1" >&2
+  fi
+}
+
+evict_kept_db() {
+  if (( ISOLATE_TREE_COPY )) && [[ -d "$1" ]]; then
+    "$PYTHON" "$LIB/prewarm_db.py" --evict --allow-no-tables "$1" ||
+      echo "[evict] warning: could not evict db cache in $1" >&2
+  fi
+}
+
 run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
   local size_m="$1" ratio="$2" arm="$3" repeat="$4"
   local size_label="${size_m}M"
@@ -1293,10 +1313,10 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
   # settle (Programme 1 arms): WaitForCompact, then the h_w hold; the host
   # log's stamps then carry the measured phase, whatever resetstats clears.
   local benchmarks="rlsuspend,filluniquerandom,${settle_step}resetstats,rlresume,mixgraph,waitforcompaction,levelstats,stats"
-  local keys="$load_ops" existing_db=0 copy_and_check=() phases_flag=()
+  local keys="$load_ops" existing_db=0 copy_and_check=() in_scope=() phases_flag=()
   if (( TREE_MODE )); then
-    # D-27 §4: the tree's copy is made inside the run's memory cap and checked
-    # against the tree's identity before db_bench opens it. It settles again
+    # D-27 §4: check the copy against the tree's identity and clear both
+    # caches if the copy is made outside the cap. The tree settles again
     # (a settled tree passes at once, then holds h_w), so the measured phase
     # is the one every Programme 1 arm has; no key is loaded.
     benchmarks="rlsuspend,settle,resetstats,rlresume,mixgraph,waitforcompaction,levelstats,stats"
@@ -1307,22 +1327,29 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
     if (( SYNC_TREE_COPY )); then
       sync_step=' && sync -f -- "$2"'
     fi
-    local script='cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5"'"$sync_step"' && shift 5 && exec "$@"'
-    copy_and_check=(bash -c "$script" copy-and-check "$TREE_DIR/db" "$db_dir"
-                    "$PYTHON" "$LIB/tree_identity.py" "$TREE_SHA256")
-    if (( PREWARM_TREE_COPY )); then
-      # C5: the checked copy is read into RAM in the same memory scope, and
-      # the run fails unless >= 99.9% of its tables are resident.
-      script='cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5"'"$sync_step"' && "$3" "$6" "$2" --out "$7" && shift 7 && exec "$@"'
-      copy_and_check=(bash -c "$script" copy-and-check "$TREE_DIR/db" "$db_dir"
-                      "$PYTHON" "$LIB/tree_identity.py" "$TREE_SHA256"
-                      "$LIB/prewarm_db.py" "$result_dir/prewarm.json")
+    local script='cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5"'"$sync_step"
+    local copy_args=(copy-and-check "$TREE_DIR/db" "$db_dir" "$PYTHON" "$LIB/tree_identity.py" "$TREE_SHA256")
+    if (( ISOLATE_TREE_COPY )); then
+      script+=' && "$3" "$6" --evict --out "$7" "$1" "$2" && shift 7 && exec "$@"'
+      copy_and_check=(bash -c "$script" "${copy_args[@]}" "$LIB/prewarm_db.py" "$result_dir/evict.json")
+      if (( PREWARM_TREE_COPY )); then
+        in_scope=(bash -c '"$1" "$2" "$3" --out "$4" && shift 4 && exec "$@"'
+                  prewarm-in-scope "$PYTHON" "$LIB/prewarm_db.py" "$db_dir" "$result_dir/prewarm.json")
+      fi
+    elif (( PREWARM_TREE_COPY )); then
+      # Preserve the legacy command text for comparisons with earlier runs.
+      script+=' && "$3" "$6" "$2" --out "$7" && shift 7 && exec "$@"'
+      in_scope=(bash -c "$script" "${copy_args[@]}" "$LIB/prewarm_db.py" "$result_dir/prewarm.json")
+    else
+      script+=' && shift 5 && exec "$@"'
+      in_scope=(bash -c "$script" "${copy_args[@]}")
     fi
   fi
   [[ -z "$mix_phases" ]] || phases_flag=(--mix_phases="$mix_phases")
   command=(
-    ${MEMORY_SCOPE[@]+"${MEMORY_SCOPE[@]}"}
     ${copy_and_check[@]+"${copy_and_check[@]}"}
+    ${MEMORY_SCOPE[@]+"${MEMORY_SCOPE[@]}"}
+    ${in_scope[@]+"${in_scope[@]}"}
     ${DBBENCH_LAUNCHER[@]+"${DBBENCH_LAUNCHER[@]}"}
     "$DB_BENCH"
     --benchmarks="$benchmarks"
@@ -1432,6 +1459,7 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
     printf 'tree_dir=%s\n' "${TREE_DIR:-none}"
     printf 'tree_sha256=%s\n' "${TREE_SHA256:-none}"
     printf 'sync_tree_copy=%s\n' "$SYNC_TREE_COPY"
+    printf 'isolate_tree_copy=%s\n' "$ISOLATE_TREE_COPY"
     printf 'sys_sampler=%s\n' "$SYS_SAMPLER"
     printf 'preload_keys=%s\n' "${TREE_KEYS:-$load_ops}"
     printf 'preload_seed=%s\n' "${TREE_SEED:-$run_seed}"
@@ -1505,7 +1533,12 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
     touch "$result_dir/UNSETTLED"
     printf '%s\t%s\t%s\t%s\tunsettled\t%s\n' \
       "$size_label" "$ratio" "$repeat" "$arm" "$result_dir" >> "$INDEX"
-    [[ "$KEEP_DATABASES" == "1" ]] || rm -rf "$db_dir"
+    if [[ "$KEEP_DATABASES" == "1" ]]; then
+      evict_kept_db "$db_dir"
+    else
+      rm -rf "$db_dir"
+    fi
+    evict_run_logs "$result_dir"
     return
   fi
   check_log "$status" "$result_dir/run.log" || exit 4
@@ -1570,7 +1603,10 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
     "$size_label" "$ratio" "$repeat" "$arm" "$result_dir" >> "$INDEX"
   if [[ "$KEEP_DATABASES" != "1" ]]; then
     rm -rf "$db_dir"
+  else
+    evict_kept_db "$db_dir"
   fi
+  evict_run_logs "$result_dir"
 }
 
 echo "[matrix] sizes=$WORKLOAD_SIZES_M T=$SIZE_RATIOS arms=$EXPERIMENT_ARMS repeats=$REPEATS"

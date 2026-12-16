@@ -188,13 +188,13 @@ TREE_DIR="${TREE_DIR:-}"
 # :prewarm1. 0 (default) leaves the copy as cp left it.
 PREWARM_TREE_COPY="${PREWARM_TREE_COPY:-0}"
 RUN_MEMORY_MAX="${RUN_MEMORY_MAX:-}"
-# 2026-12-16: 1 (default) flushes a
-# tree run's checked copy to disk (sync -f) inside the run's memory cap, before
-# any prewarm and db_bench, so no copy write-back runs into the measured phase.
-# 0 keeps the copy step byte-identical to earlier batches': a kit reusing a
-# native from before 2026-12-16 (reuse_runs) sets 0, or the twin check reports
-# DIFFERS.
+# Flush the checked copy to disk (sync -f) before any prewarm and db_bench.
 SYNC_TREE_COPY="${SYNC_TREE_COPY:-1}"
+# Copy, verify and evict both trees outside the memory cap. Prewarm only
+# the working copy inside the cap. Release cached logs when the run ends.
+# For older native twins set ISOLATE_TREE_COPY=0, and also SYNC_TREE_COPY=0
+# for runs from before 40b4683.
+ISOLATE_TREE_COPY="${ISOLATE_TREE_COPY:-1}"
 # 2026-12-16: 1 (default) runs lib/sys_sampler.py beside each run:
 # /proc/meminfo, /proc/vmstat, the run's memory cgroup, the database device's
 # /sys/dev/block stat and the CPU clock, every SYS_SAMPLE_INTERVAL_SECONDS from

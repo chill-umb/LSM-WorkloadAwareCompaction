@@ -36,32 +36,38 @@ from learner import learned2 as L2
 cm = L2.cm
 
 # level_reads counters priced linearly in the mean L0 file count; the hidden
-# steps (H_KEY) are priced with its square.
-LINEAR_READS = {"probes": "probe", "filter_passes": "block", "seeks": "seek",
+# steps (H_KEY) are priced with its square. Block reads use false positives
+# only — max(0, filter_passes[0] - filter_hits[0]) — because true-positive
+# hits are conserved across levels when K changes (shrinking K moves hits
+# from L0 to L1 rather than eliminating them).
+LINEAR_READS = {"probes": "probe", "seeks": "seek",
                 "get_reopens": "reopen", "iter_reopens": "reopen"}
 H_KEY = "hidden_steps"
 MIN_SPREAD = 1e-12
 RNG_SALT = 0x4C305453     # "L0TS": the L0 draws' own stream
 
 
-def l0_read_parts(pricing, block: dict) -> tuple[float, float]:
-    """(linear, hidden-step) parts of L0's quiet read cost of one turn, in
-    money with beta_r applied, from a level_reads block's entry 0."""
-    base = pricing.v2.base
-    lin = sum(base[x] * float(block[name][0]) for name, x in LINEAR_READS.items())
-    hst = base["step"] * float(block[H_KEY][0])
-    return pricing.beta_r * lin, pricing.beta_r * hst
-
-
 def l0_read_counts(block: dict) -> dict:
     """L0's raw read counts of one turn by step type (online prices: the
     prior keeps counts and prices them with the current prices): probe,
-    block, seek, reopen, and hidden steps as step."""
+    block (false-positive block reads only: filter_passes - filter_hits),
+    seek, reopen, and hidden steps as step."""
     out = {"probe": 0.0, "block": 0.0, "seek": 0.0, "reopen": 0.0}
     for name, x in LINEAR_READS.items():
         out[x] += float(block[name][0])
+    out["block"] = max(0.0, float(block["filter_passes"][0]) - float(block["filter_hits"][0]))
     out["step"] = float(block[H_KEY][0])
     return out
+
+
+def l0_read_parts(pricing, block: dict) -> tuple[float, float]:
+    """(linear, hidden-step) parts of L0's quiet read cost of one turn, in
+    money with beta_r applied, from a level_reads block's entry 0, priced at
+    L0's own prices (pricing.l0_price)."""
+    c = l0_read_counts(block)
+    lin = sum(pricing.l0_price(x) * c[x] for x in ("probe", "block", "seek", "reopen"))
+    hst = pricing.l0_price("step") * c["step"]
+    return pricing.beta_r * lin, pricing.beta_r * hst
 
 
 def window_inputs(pricer, lo: int, hi: int) -> dict:
@@ -238,10 +244,14 @@ class L0PriorV2:
         n_k = max(0.5, nq + self._n_cycle(K))
         rho_k = n_k / n_ref
         if self.raw_counts and self.has_raw_counts:
-            base, br = self.p.v2.base, self.p.beta_r
+            p = self.p
+            base, br = p.v2.base, p.beta_r
             c = self.l0_cnt_ema
-            r0_lin = br * sum(base[x] * c[x] for x in ("probe", "block", "seek", "reopen"))
-            r0_hst = br * base["step"] * c["step"]
+            # L0's own quiet reads use L0's prices (RAM L0 on bigger-than-RAM).
+            r0_lin = br * sum(p.l0_price(x) * c[x] for x in ("probe", "block", "seek", "reopen"))
+            r0_hst = br * p.l0_price("step") * c["step"]
+            # Foreground read density for compaction interference MUST keep
+            # all-level pooled base[x]: L0 merges slow down deep SSD reads too.
             rho = {x: base[x] * self.rho_cnt_ema[x] for x in cm.STEP_TYPES}
         else:
             r0_lin, r0_hst, rho = self.r0_lin, self.r0_hst, self.rho

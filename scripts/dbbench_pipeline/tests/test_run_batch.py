@@ -170,6 +170,24 @@ class ChecksTest(unittest.TestCase):
                                "T5-l1512-k8/2M/T5/turn_vdn/prewarm.json ", "")
         self.assertNotEqual(RB.norm(native, root), RB.norm(unwarmed, root))
 
+    def test_isolated_twins_may_differ_only_in_eviction_record_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nat, fon = root / "native", root / "online"
+            nat.mkdir()
+            fon.mkdir()
+            copy = "bash -c 'check && evict --evict' copy-and-check tree/db DBDIR py tree_identity.py abc"
+            for run in (nat, fon):
+                cmd = f"{copy} /lib/prewarm_db.py {run}/evict.json systemd-run -- db_bench"
+                (run / "command.txt").write_text(cmd)
+                self.assertIn("EVICTREC", RB.norm(cmd, root))
+            self.assertTrue(RB.same_command(fon, nat, root))
+            (fon / "command.txt").write_text(cmd.replace("abc", "def"))
+            self.assertFalse(RB.same_command(fon, nat, root))
+            (fon / "command.txt").write_text("systemd-run -- bash -c check copy-and-check tree/db "
+                                            "DBDIR py tree_identity.py abc db_bench")
+            self.assertFalse(RB.same_command(fon, nat, root))
+
     def test_ttl_config_and_lag(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
@@ -241,6 +259,16 @@ class ReuseTest(unittest.TestCase):
         self.batch().reuse(self.block)
         self.assertEqual((run / "host_log.jsonl").read_text(), "kept")
         self.assertEqual(list((new / "n-read-W1" / "T2-l1128-k4" / "40M" / "T2").iterdir()), [run])
+
+    def test_sweep_db_cache_respects_isolate_flag(self):
+        big = self.repo / "db" / "old" / "suite-trees" / "T2-l1128-k4-n20000000-s1000" / "db" / "big.sst"
+        big.write_bytes(os.urandom(1 << 20))
+        log = RB.Log(self.repo / "sweep_log.txt")
+        RB.sweep_db_cache({"env": {"ISOLATE_TREE_COPY": 0}}, log)
+        self.assertFalse((self.repo / "sweep_log.txt").exists())
+        RB.sweep_db_cache({"env": {"ISOLATE_TREE_COPY": 1}}, log)
+        text = (self.repo / "sweep_log.txt").read_text()
+        self.assertIn("released cache for", text)
 
     def test_a_removed_tree_is_not_reused_nor_its_natives(self):
         """11-29 trees whose database was deleted to free disk: hd1 linked them and the tree step failed."""
