@@ -29,6 +29,10 @@
 # Last line: SETUP_EXIT=<0 ready | 1 not ready>.
 #
 # Items, in order:
+#   machine env   which per-machine values config.sh's MACHINE_ENV_FILE
+#                 (default ~/node_ops/machine.env) set: build target and
+#                 pinning on a machine type other than the NCAR nodes (report
+#                 only; the record keeps it).
 #   submodules    lib/rocksdb checked out before 01 builds. Only a missing
 #                 submodule is initialised; a fork checked out at another
 #                 commit than the recorded one is reported and left alone.
@@ -420,6 +424,16 @@ check_pinning() {
   echo "db_bench $DBBENCH_CPUS, controller $CONTROLLER_CPUS; L3 domains ${domains:-none exported}"
 }
 
+# config.sh's per-machine file: what it set, so a node's record and its check
+# show where its build target and pinning came from.
+check_machine_env() {
+  if [[ -z "$MACHINE_ENV_FILE" || ! -e "$MACHINE_ENV_FILE" ]]; then
+    echo "none (${MACHINE_ENV_FILE:-MACHINE_ENV_FILE empty}): the defaults"
+  else
+    echo "$MACHINE_ENV_FILE sets ${MACHINE_ENV_APPLIED:-nothing the environment does not}"
+  fi
+}
+
 os_cpus() {  # the online CPUs neither db_bench nor the controller use
   local taken cpu
   taken=" $(expand_cpus "$DBBENCH_CPUS,$CONTROLLER_CPUS" | paste -sd' ') "
@@ -515,6 +529,9 @@ write_record() {
     echo "l3_domains=$(l3_domains)"
     echo "memory_kib=$(awk '/^MemTotal/ { print $2 }' /proc/meminfo)"
     echo "tuning=$(check_tuning || true)"
+    echo "machine_env=$(check_machine_env)"
+    echo "rocksdb_portable=$ROCKSDB_PORTABLE"
+    echo "pinning=db_bench ${DBBENCH_CPUS:-none}, controller ${CONTROLLER_CPUS:-none}"
     echo "c++=$(c++ --version 2>/dev/null | head -1 || echo absent)"
     for package in libc6 python3.12 "gcc-$GCC_MAJOR" "g++-$GCC_MAJOR" cmake libgflags-dev \
                    libzstd-dev liblz4-dev libsnappy-dev zlib1g-dev libbz2-dev; do
@@ -535,6 +552,7 @@ write_record() {
 # --- the run -------------------------------------------------------------------
 
 echo "[00] $MODE on $(hostname), $(date -u '+%F %T') UTC"
+item "machine env" machine_env 0
 item submodules  submodules  1
 item packages    packages    1
 item toolchain   toolchain   1

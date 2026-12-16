@@ -253,6 +253,33 @@ class SetupNodeTest(unittest.TestCase):
                              capture_output=True, text=True)
         self.assertIn("SETUP_EXIT=", ran.stdout)
 
+    def test_the_machine_env_file_sets_the_target_and_pinning_and_is_recorded(self):
+        ran = self.setup_node("check")
+        self.assertIn("[machine env] ok: none (MACHINE_ENV_FILE empty): the defaults", ran.stdout)
+        machine_env = self.root / "machine.env"
+        machine_env.write_text("# another machine type\nROCKSDB_PORTABLE=cascadelake\n"
+                               "DBBENCH_CPUS=0-1\nCONTROLLER_CPUS=3\n")
+        env = {k: v for k, v in self.env.items()
+               if k not in ("ROCKSDB_PORTABLE", "DBBENCH_CPUS", "CONTROLLER_CPUS")}
+        env["MACHINE_ENV_FILE"] = str(machine_env)
+        ran = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+        self.assertIn(f"[machine env] ok: {machine_env} sets ROCKSDB_PORTABLE=cascadelake "
+                      "DBBENCH_CPUS=0-1 CONTROLLER_CPUS=3", ran.stdout)
+        self.assertIn("[pinning] ok: db_bench 0-1, controller 3", ran.stdout)
+        self.assertIn("-march=cascadelake", (self.root / "calls.txt").read_text())
+        record = next((self.home / "node_ops" / "node-setup").glob("*.txt")).read_text()
+        for line in (f"machine_env={machine_env} sets ROCKSDB_PORTABLE=cascadelake",
+                     "rocksdb_portable=cascadelake", "pinning=db_bench 0-1, controller 3"):
+            self.assertIn(line, record)
+        # A bad file stops 00 before it touches anything.
+        machine_env.write_text("DBBENCH_CPUS=0-1\nNVME=/data\n")
+        before = len(self.sudo_calls())
+        ran = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+        self.assertNotEqual(ran.returncode, 0)
+        self.assertIn("line 2: NVME is not one of", ran.stderr)
+        self.assertEqual(len(self.sudo_calls()), before)
+
     def test_pinning_on_one_l3_domain_is_not_ready(self):
         ran = self.setup_node("check", DBBENCH_CPUS="0", CONTROLLER_CPUS="1")
         self.assertIn("[pinning] NOT READY: db_bench CPU 0 and controller CPU 1 share an L3",

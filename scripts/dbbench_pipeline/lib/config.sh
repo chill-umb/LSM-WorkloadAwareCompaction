@@ -2,6 +2,58 @@
 # One configuration file for the complete db_bench experiment pipeline.
 # All sizes are bytes unless the variable name says otherwise.
 
+# Per-machine settings. MACHINE_ENV_FILE (default ~/node_ops/machine.env,
+# outside the repository, so copying the repository never carries it to
+# another machine) holds this machine's values of MACHINE_ENV_KEYS, one
+# KEY=VALUE per line; blank lines and # comments are skipped. A file value
+# replaces the default below; a variable given in the environment wins over
+# both. An unknown key, a key given twice, a value with characters other than
+# letters, digits and . , - _ or a line that is not KEY=VALUE is refused:
+# sourcing config.sh then returns 1 and names the line. No file (or an empty
+# MACHINE_ENV_FILE, which the tests use): the defaults, as before.
+# MACHINE_ENV_APPLIED lists the values the file set.
+MACHINE_ENV_KEYS="ROCKSDB_PORTABLE DBBENCH_CPUS CONTROLLER_CPUS"
+MACHINE_ENV_FILE="${MACHINE_ENV_FILE-${NODE_OPS_DIR:-$HOME/node_ops}/machine.env}"
+load_machine_env() {
+  local line key value n=0 seen=" " where
+  MACHINE_ENV_APPLIED=""
+  [[ -n "$MACHINE_ENV_FILE" && -e "$MACHINE_ENV_FILE" ]] || return 0
+  [[ -f "$MACHINE_ENV_FILE" && -r "$MACHINE_ENV_FILE" ]] ||
+    { echo "config.sh: cannot read MACHINE_ENV_FILE $MACHINE_ENV_FILE" >&2; return 1; }
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$(( n + 1 ))
+    where="config.sh: $MACHINE_ENV_FILE line $n"
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -n "$line" ]] || continue
+    [[ "$line" =~ ^([A-Z_][A-Z0-9_]*)=(.*)$ ]] ||
+      { echo "$where is not KEY=VALUE: $line" >&2; return 1; }
+    key="${BASH_REMATCH[1]}"
+    value="${BASH_REMATCH[2]}"
+    [[ " $MACHINE_ENV_KEYS " == *" $key "* ]] ||
+      { echo "$where: $key is not one of $MACHINE_ENV_KEYS" >&2; return 1; }
+    [[ "$seen" != *" $key "* ]] || { echo "$where: $key is given twice" >&2; return 1; }
+    seen+="$key "
+    if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then
+      value="${BASH_REMATCH[1]}"
+    fi
+    [[ "$value" =~ ^[A-Za-z0-9_.,-]*$ ]] ||
+      { echo "$where: $key's value '$value' has characters other than letters, digits and . , - _" >&2
+        return 1; }
+    [[ -z "${!key+x}" ]] || continue
+    printf -v "$key" '%s' "$value"
+    MACHINE_ENV_APPLIED+="${MACHINE_ENV_APPLIED:+ }$key=$value"
+  done < "$MACHINE_ENV_FILE"
+}
+# Sourced again in the same shell, the file's values look like the
+# environment's; keep the first load's record instead of loading again.
+MACHINE_ENV_APPLIED="${MACHINE_ENV_APPLIED-}"
+if [[ -z "${MACHINE_ENV_LOADED+x}" || "$MACHINE_ENV_LOADED" != "$MACHINE_ENV_FILE" ]]; then
+  load_machine_env || return 1
+  MACHINE_ENV_LOADED="$MACHINE_ENV_FILE"
+fi
+
 # A suite workload (SUITE_WORKLOAD, below) sets these itself. Any of them
 # given from the environment beside it would be overridden, so 03 refuses
 # them; this records which were given, before the defaults below fill them.
@@ -264,6 +316,7 @@ STATS_DUMP_PERIOD_SECONDS="${STATS_DUMP_PERIOD_SECONDS:-20}"
 # does not recognise the host CPU; naming the target turns that into a
 # configure-time failure instead. The measurement nodes are Chameleon
 # CHI@NCAR Zen 5, so znver5 is the default. Needs GCC 14.1+ or Clang 19+.
+# Another machine type names its own in MACHINE_ENV_FILE (top of this file).
 ROCKSDB_PORTABLE="${ROCKSDB_PORTABLE:-znver5}"
 # CPU pinning for the measured processes, as taskset -c lists. db_bench and the
 # Python controller must not share a last-level cache: a controller sharing L3
@@ -274,6 +327,7 @@ ROCKSDB_PORTABLE="${ROCKSDB_PORTABLE:-znver5}"
 # `native`, which starts no controller: an arm that had the controller's cores
 # to itself would not be comparable with one that did not. Empty disables
 # pinning. run_experiment.sh validates the sets and records them per arm.
+# Another machine type gives its own sets in MACHINE_ENV_FILE.
 DBBENCH_CPUS="${DBBENCH_CPUS-0-7}"
 CONTROLLER_CPUS="${CONTROLLER_CPUS-8}"
 DBBENCH_BUILD_DIR="${DBBENCH_BUILD_DIR:-build-dbbench}"
