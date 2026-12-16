@@ -5,6 +5,7 @@ segments; a run on a tree opens a checked copy, loads nothing and is scored by
 04; and 03 refuses, before any run, what D-27 and D-29 refuse."""
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -254,6 +255,51 @@ class MemoryCapTest(unittest.TestCase):
             self.assertIn("--benchmarks=compact", scopes[2])
 
 
+class CopyFlushAndSamplerTest(unittest.TestCase):
+    """2026-12-16: a tree
+    run's checked copy is flushed to disk before anything reads it, and the
+    machine is sampled beside the run; SYNC_TREE_COPY=0 keeps the copy step
+    byte-identical to earlier batches', so their natives stay reusable."""
+    OLD = 'cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5" && shift 5 && exec "$@"'
+
+    def run_tree(self, root: Path, **overrides):
+        tree = make_tree(root)
+        ran = run03(root, SUITE_WORKLOAD="W1", TREE_DIR=str(tree), **overrides)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        argv = shlex.split((root / CELL / "command.txt").read_text())
+        return argv[argv.index("-c") + 1], metadata(root / CELL)
+
+    def test_the_copy_is_flushed_unless_switched_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script, values = self.run_tree(Path(tmp), SYS_SAMPLER="0")
+            self.assertEqual(script, 'cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5" '
+                                     '&& sync -f -- "$2" && shift 5 && exec "$@"')
+            self.assertEqual((values["sync_tree_copy"], values["sys_sampler"]), ("1", "0"))
+            self.assertFalse((Path(tmp) / CELL / "sys_samples.jsonl").exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            script, values = self.run_tree(Path(tmp), SYS_SAMPLER="0", SYNC_TREE_COPY="0")
+            self.assertEqual(script, self.OLD)
+            self.assertEqual(values["sync_tree_copy"], "0")
+
+    def test_the_machine_is_sampled_beside_the_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, values = self.run_tree(Path(tmp), STUB_SLEEP="1.5", SYS_SAMPLE_INTERVAL_SECONDS="0.2")
+            self.assertEqual(values["sys_sampler"], "1")
+            lines = [json.loads(x) for x in
+                     (Path(tmp) / CELL / "sys_samples.jsonl").read_text().splitlines()]
+            self.assertEqual(lines[0]["type"], "header")
+            self.assertEqual(lines[-1]["type"], "end")
+            samples = [r for r in lines if r["type"] == "sample"]
+            self.assertGreaterEqual(len(samples), 2)
+            # The run's process, found by its --db= argument, and the stub's
+            # host log's measure_start stamp (an old one: the window is over).
+            self.assertTrue(any(r["pid"] for r in samples), samples[:2])
+            self.assertEqual(lines[-1]["measure_start_wall_us"], 5000000000)
+            self.assertEqual(lines[-1]["reason"], "window done")
+            for key in ("meminfo", "vmstat"):
+                self.assertTrue(samples[0][key], key)
+
+
 class RefusalTest(unittest.TestCase):
     """Each refused before any run."""
 
@@ -275,6 +321,10 @@ class RefusalTest(unittest.TestCase):
               "MIX_PUT_RATIO": "0", "MIX_SEEK_RATIO": "0"}, "not one"),
             ({"MIXGRAPH_DECOUPLE_QUERY": "2"}, "0 or 1"),
             ({"TREE_DIR": "/nonexistent"}, "SUITE_WORKLOAD"),
+            ({"SYNC_TREE_COPY": "2"}, "SYNC_TREE_COPY must be 0 or 1"),
+            ({"SYS_SAMPLER": "yes"}, "SYS_SAMPLER must be 0 or 1"),
+            ({"SYS_SAMPLE_INTERVAL_SECONDS": "0"}, "must be above 0"),
+            ({"SYS_SAMPLE_AFTER_MEASURE_SECONDS": "2m"}, "numbers of seconds"),
         )
         for overrides, message in cases:
             with self.subTest(overrides=overrides):

@@ -136,6 +136,22 @@ TREE_DIR="${TREE_DIR:-}"
 # :prewarm1. 0 (default) leaves the copy as cp left it.
 PREWARM_TREE_COPY="${PREWARM_TREE_COPY:-0}"
 RUN_MEMORY_MAX="${RUN_MEMORY_MAX:-}"
+# 2026-12-16: 1 (default) flushes a
+# tree run's checked copy to disk (sync -f) inside the run's memory cap, before
+# any prewarm and db_bench, so no copy write-back runs into the measured phase.
+# 0 keeps the copy step byte-identical to earlier batches': a kit reusing a
+# native from before 2026-12-16 (reuse_runs) sets 0, or the twin check reports
+# DIFFERS.
+SYNC_TREE_COPY="${SYNC_TREE_COPY:-1}"
+# 2026-12-16: 1 (default) runs lib/sys_sampler.py beside each run:
+# /proc/meminfo, /proc/vmstat, the run's memory cgroup, the database device's
+# /sys/dev/block stat and the CPU clock, every SYS_SAMPLE_INTERVAL_SECONDS from
+# before the tree's copy until SYS_SAMPLE_AFTER_MEASURE_SECONDS into the
+# measured phase, into the run's sys_samples.jsonl; on CPUs outside
+# DBBENCH_CPUS and CONTROLLER_CPUS when they are pinned.
+SYS_SAMPLER="${SYS_SAMPLER:-1}"
+SYS_SAMPLE_INTERVAL_SECONDS="${SYS_SAMPLE_INTERVAL_SECONDS:-5}"
+SYS_SAMPLE_AFTER_MEASURE_SECONDS="${SYS_SAMPLE_AFTER_MEASURE_SECONDS:-120}"
 
 # D-29 §2: "<profile> <family> <WORKLOAD_SKEW> <get> <put> <seek> <insert>
 # <phase mixes or ->". The family names the contract's workloads entry and

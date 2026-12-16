@@ -20,7 +20,8 @@ PIPELINE = Path(__file__).resolve().parents[1]
 FIXTURE = PIPELINE / "tests" / "fixtures" / "evaluator" / "1M" / "T2" / "native"
 CONTRACT, _ = research_objective.load_contract()
 
-# STUB_UNSETTLED=1 makes the stub fail its settle hold, as db_bench does.
+# STUB_UNSETTLED=1 makes the stub fail its settle hold, as db_bench does;
+# STUB_SLEEP=<s> keeps it running that long (the machine sampler's test).
 STUB = f"""#!/usr/bin/env bash
 for a in "$@"; do
   case "$a" in
@@ -54,6 +55,7 @@ if [[ "${{STUB_UNSETTLED:-0}}" == 1 ]]; then
   echo "RL_SETTLED ok=0 wait_micros=1 hold_micros=0 reason=${{STUB_REASON:-compaction pending}}"
   exit 1
 fi
+sleep "${{STUB_SLEEP:-0}}"
 cat {shlex.quote(str(FIXTURE / "run.log"))}
 """
 

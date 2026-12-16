@@ -296,6 +296,7 @@ cpu_governors() {
 
 DBBENCH_LAUNCHER=()
 CONTROLLER_LAUNCHER=()
+SAMPLER_LAUNCHER=()
 if [[ -n "$DBBENCH_CPUS" || -n "$CONTROLLER_CPUS" ]]; then
   command -v taskset >/dev/null || {
     echo "CPU pinning was requested but taskset is not installed." >&2
@@ -359,6 +360,11 @@ if [[ -n "$DBBENCH_CPUS" || -n "$CONTROLLER_CPUS" ]]; then
   DBBENCH_LAUNCHER=(taskset -c "$DBBENCH_CPUS")
   CONTROLLER_LAUNCHER=(taskset -c "$CONTROLLER_CPUS")
   echo "[pinning] db_bench CPUs $DBBENCH_CPUS, controller CPUs $CONTROLLER_CPUS"
+  # The machine sampler (SYS_SAMPLER) runs on the CPUs neither set holds.
+  sampler_cpus="$(for cpu in $online_expanded; do
+                    [[ " ${dbbench_cpu_set[*]} ${controller_cpu_set[*]} " == *" $cpu "* ]] || echo "$cpu"
+                  done | paste -sd,)"
+  [[ -z "$sampler_cpus" ]] || SAMPLER_LAUNCHER=(taskset -c "$sampler_cpus")
 fi
 
 # Pathway B1. mixgraph builds hot key ranges only when at least one
@@ -702,6 +708,26 @@ case "$PREWARM_TREE_COPY" in
   *) echo "PREWARM_TREE_COPY must be 0 or 1, not $PREWARM_TREE_COPY." >&2
      exit 1 ;;
 esac
+# 2026-12-16: the copy flushed before the run; the machine sampled beside it.
+[[ "$SYNC_TREE_COPY" == 0 || "$SYNC_TREE_COPY" == 1 ]] || {
+  echo "SYNC_TREE_COPY must be 0 or 1, not $SYNC_TREE_COPY." >&2
+  exit 1
+}
+[[ "$SYS_SAMPLER" == 0 || "$SYS_SAMPLER" == 1 ]] || {
+  echo "SYS_SAMPLER must be 0 or 1, not $SYS_SAMPLER." >&2
+  exit 1
+}
+for sample_seconds in "$SYS_SAMPLE_INTERVAL_SECONDS" "$SYS_SAMPLE_AFTER_MEASURE_SECONDS"; do
+  [[ "$sample_seconds" =~ ^[0-9]+([.][0-9]+)?$ ]] || {
+    echo "SYS_SAMPLE_INTERVAL_SECONDS and SYS_SAMPLE_AFTER_MEASURE_SECONDS must be" \
+         "numbers of seconds; got: $sample_seconds" >&2
+    exit 1
+  }
+done
+[[ "$SYS_SAMPLE_INTERVAL_SECONDS" =~ [1-9] ]] || {
+  echo "SYS_SAMPLE_INTERVAL_SECONDS must be above 0." >&2
+  exit 1
+}
 if (( ! TREE_MODE )); then
 (( LOAD_PERCENT > 0 && LOAD_PERCENT < 100 )) || {
   echo "LOAD_PERCENT must be between 1 and 99." >&2
@@ -1042,6 +1068,10 @@ cp "$LIB/config.sh" "$RESULTS_ROOT/config.sh"
   printf 'TREE_DIR=%q\n' "$TREE_DIR"
   printf 'TREE_SHA256=%q\n' "$TREE_SHA256"
   printf 'PREWARM_TREE_COPY=%q\n' "$PREWARM_TREE_COPY"
+  printf 'SYNC_TREE_COPY=%q\n' "$SYNC_TREE_COPY"
+  printf 'SYS_SAMPLER=%q\n' "$SYS_SAMPLER"
+  printf 'SYS_SAMPLE_INTERVAL_SECONDS=%q\n' "$SYS_SAMPLE_INTERVAL_SECONDS"
+  printf 'SYS_SAMPLE_AFTER_MEASURE_SECONDS=%q\n' "$SYS_SAMPLE_AFTER_MEASURE_SECONDS"
   printf 'RUN_MEMORY_MAX=%q\n' "$RUN_MEMORY_MAX"
   printf 'OPEN_FILES=%q\n' "$OPEN_FILES"
 } > "$RESULTS_ROOT/effective_config.env"
@@ -1097,6 +1127,26 @@ TRAINER_PID=""
 # The turn trainer (rl_agent/learner/turn_trainer.py, controller/turn.h) on
 # CONTROLLER_CPUS: cold every run; it prices each turn line on the host log
 # while db_bench runs and stops after the plugin's stop line.
+# SYS_SAMPLER (2026-12-16): lib/sys_sampler.py beside the run, from before the
+# tree's copy until SYS_SAMPLE_AFTER_MEASURE_SECONDS into the measured phase;
+# it stops on its own (window done, run ended, 30 min) and is stopped by PID.
+start_sys_sampler() {  # result dir, db dir
+  SYS_SAMPLER_PID=""
+  (( SYS_SAMPLER )) || return 0
+  ${SAMPLER_LAUNCHER[@]+"${SAMPLER_LAUNCHER[@]}"} "$PYTHON" "$LIB/sys_sampler.py" \
+    --out "$1/sys_samples.jsonl" --db-dir "$2" --host-log "$1/host_log.jsonl" \
+    --interval "$SYS_SAMPLE_INTERVAL_SECONDS" \
+    --after-measure "$SYS_SAMPLE_AFTER_MEASURE_SECONDS" \
+    --cpus "$DBBENCH_CPUS" --controller-cpus "$CONTROLLER_CPUS" \
+    > "$1/sys_sampler.out" 2>&1 &
+  SYS_SAMPLER_PID=$!
+}
+stop_sys_sampler() {  # by PID, never by name; a sampler failure fails no run
+  [[ -n "$SYS_SAMPLER_PID" ]] || return 0
+  kill -TERM "$SYS_SAMPLER_PID" 2>/dev/null || true
+  wait "$SYS_SAMPLER_PID" 2>/dev/null || true
+  SYS_SAMPLER_PID=""
+}
 start_turn_trainer() {  # result dir
   local dir settings="$TURN_SETTINGS_FILE"
   dir="$(cd "$1" && pwd)"
@@ -1251,13 +1301,19 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
     # is the one every Programme 1 arm has; no key is loaded.
     benchmarks="rlsuspend,settle,resetstats,rlresume,mixgraph,waitforcompaction,levelstats,stats"
     keys="$TREE_KEYS" existing_db=1
-    local script='cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5" && shift 5 && exec "$@"'
+    # SYNC_TREE_COPY=1 (2026-12-16): the checked copy is flushed to disk before
+    # anything reads it, so none of its write-back runs into the measured phase.
+    local sync_step=""
+    if (( SYNC_TREE_COPY )); then
+      sync_step=' && sync -f -- "$2"'
+    fi
+    local script='cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5"'"$sync_step"' && shift 5 && exec "$@"'
     copy_and_check=(bash -c "$script" copy-and-check "$TREE_DIR/db" "$db_dir"
                     "$PYTHON" "$LIB/tree_identity.py" "$TREE_SHA256")
     if (( PREWARM_TREE_COPY )); then
       # C5: the checked copy is read into RAM in the same memory scope, and
       # the run fails unless >= 99.9% of its tables are resident.
-      script='cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5" && "$3" "$6" "$2" --out "$7" && shift 7 && exec "$@"'
+      script='cp -a -- "$1" "$2" && "$3" "$4" check "$2" "$5"'"$sync_step"' && "$3" "$6" "$2" --out "$7" && shift 7 && exec "$@"'
       copy_and_check=(bash -c "$script" copy-and-check "$TREE_DIR/db" "$db_dir"
                       "$PYTHON" "$LIB/tree_identity.py" "$TREE_SHA256"
                       "$LIB/prewarm_db.py" "$result_dir/prewarm.json")
@@ -1375,6 +1431,8 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
     # D-27 §4: the tree the run started from (none: it loaded its own).
     printf 'tree_dir=%s\n' "${TREE_DIR:-none}"
     printf 'tree_sha256=%s\n' "${TREE_SHA256:-none}"
+    printf 'sync_tree_copy=%s\n' "$SYNC_TREE_COPY"
+    printf 'sys_sampler=%s\n' "$SYS_SAMPLER"
     printf 'preload_keys=%s\n' "${TREE_KEYS:-$load_ops}"
     printf 'preload_seed=%s\n' "${TREE_SEED:-$run_seed}"
     printf 'run_memory_max=%s\n' "${RUN_MEMORY_MAX:-none}"
@@ -1418,6 +1476,7 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
 
   echo "[run] $size_label T=$ratio $arm"
   local start_ns end_ns status
+  start_sys_sampler "$result_dir" "$db_dir"
   start_ns="$(date +%s%N)"
   set +e
   env RL_PRESSURE_EPISODE_LOG="$result_dir/pressure_episodes.jsonl" \
@@ -1425,6 +1484,7 @@ run_arm() {  # $1=size in millions, $2=T, $3=arm, $4=repeat
   status=$?
   set -e
   end_ns="$(date +%s%N)"
+  stop_sys_sampler
   if is_turn_arm "$arm"; then
     stop_trainer "$result_dir" || {
       touch "$result_dir/FAILED_TRAINER"
