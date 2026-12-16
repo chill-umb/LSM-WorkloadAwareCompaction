@@ -107,6 +107,50 @@ class BoundsTest(unittest.TestCase):
         self.assertIsNone(pr.bounds(2000, 2400))   # no snap after op1 yet
 
 
+class SnapViewTest(unittest.TestCase):
+    """_SnapView (2026-12-16): a window of the snapshot
+    lists without the copy gives every job the window a copied _SnapList
+    gives it, and the linear scan's, in every corner case."""
+
+    def test_view_windows_match_the_copied_list_and_the_scan(self):
+        cm = L2.cm
+        rng = random.Random(7)
+        counts = lambda v: {x: float(v) for x in cm.STEP_TYPES}
+        ops = sorted(rng.choice(range(0, 4000, 25)) for _ in range(300))  # repeats included
+        snaps = [(op, counts(op * 3 + i)) for i, op in enumerate(ops)]
+        cases = 0
+        for _ in range(400):
+            s0 = rng.randrange(0, len(ops) + 1)
+            s1 = rng.choice([s0, min(len(ops), s0 + rng.randrange(0, 80)), len(ops)])
+            floor_op = ops[s0] if s0 < len(ops) else 5000
+            floor = (floor_op, counts(-1))
+            view = L2._SnapView(snaps, ops, s0, s1)
+            copied = L2._SnapList(snaps[s0:s1])
+            copied.ops = ops[s0:s1]
+            self.assertEqual(len(view), len(copied))
+            self.assertEqual(bool(view), bool(copied))
+            self.assertEqual(list(view), list(copied))
+            for n_win in (1, 100, 1000):
+                end = rng.randrange(0, 4200)
+                begin = rng.choice([None, end - rng.randrange(0, 2000)])
+                job = cm.Job(kind="deep", level=2, n_begin=begin, n_end=end,
+                             fg_begin=counts(0) if begin is not None else None, fg_end=counts(end))
+                want = L2._fast_window(job, copied, floor, n_win)
+                self.assertEqual(L2._fast_window(job, view, floor, n_win), want)
+                self.assertEqual(L2._orig_window(job, list(copied), floor, n_win), want)
+                # cost_model_v2.evaluate passes `snaps or []`
+                self.assertEqual(cm.window(job, view or [], floor, n_win), want)
+                cases += 1
+        self.assertEqual(cases, 1200)
+
+    def test_view_copies_nothing(self):
+        snaps, ops = [(1, {}), (2, {})], [1, 2]
+        view = L2._SnapView(snaps, ops, 0, 2)
+        self.assertIs(view.snaps, snaps)
+        self.assertIs(view.ops, ops)
+        self.assertEqual(len(L2._SnapView(snaps, ops, 2, 1)), 0)   # never negative
+
+
 class EnsembleTest(unittest.TestCase):
     def test_export_computes_what_torch_computes(self):
         ens = small()

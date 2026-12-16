@@ -15,6 +15,7 @@ Pure functions and small classes; trainer2.py wires them together."""
 from __future__ import annotations
 
 import bisect
+import itertools
 import math
 import random
 from dataclasses import dataclass, field
@@ -70,22 +71,46 @@ class _SnapList(list):
     ops = ()
 
 
+class _SnapView:
+    """snaps[lo:hi] with its ops[lo:hi], without the copy: a window of the
+    host log's snapshot lists, which only grow, so the view stays valid.
+    Copying the measured phase's snaps on every window made deep_reprice
+    O(t^2) per call."""
+    __slots__ = ("snaps", "ops", "lo", "hi")
+
+    def __init__(self, snaps: list, ops: list, lo: int, hi: int):
+        self.snaps, self.ops, self.lo, self.hi = snaps, ops, lo, max(lo, hi)
+
+    def __len__(self) -> int:
+        return self.hi - self.lo
+
+    def __iter__(self):
+        return itertools.islice(self.snaps, self.lo, self.hi)
+
+
 _orig_window = cm.window
 
 
 def _fast_window(job, snaps, floor, n_win):
-    """cost_model_v2.window by bisection over a _SnapList; any other list
-    takes the original linear scan (VB checked the two agree exactly)."""
-    if not isinstance(snaps, _SnapList):
+    """cost_model_v2.window by bisection over a _SnapList or a _SnapView; any
+    other list takes the original linear scan (VB checked the two agree
+    exactly)."""
+    view = isinstance(snaps, _SnapView)
+    if not view and not isinstance(snaps, _SnapList):
         return _orig_window(job, snaps, floor, n_win)
     if (job.n_begin is not None and job.fg_begin is not None and
             job.n_end - job.n_begin >= n_win):
         return cm.difference(job.fg_begin, job.fg_end), job.n_end - job.n_begin
     target = job.n_end - n_win
     start = floor
-    i = bisect.bisect_right(snaps.ops, target) - 1
-    if i >= 0 and snaps.ops[i] >= start[0]:
-        start = snaps[i]
+    if view:
+        i = bisect.bisect_right(snaps.ops, target, snaps.lo, snaps.hi) - 1
+        if i >= snaps.lo and snaps.ops[i] >= start[0]:
+            start = snaps.snaps[i]
+    else:
+        i = bisect.bisect_right(snaps.ops, target) - 1
+        if i >= 0 and snaps.ops[i] >= start[0]:
+            start = snaps[i]
     return cm.difference(start[1], job.fg_end), job.n_end - start[0]
 
 
@@ -209,8 +234,7 @@ class HostLogPricer:
         held = sum(h * (e - op) for (op, h), e in zip(samples, ends))
         s0 = bisect.bisect_left(self.snap_ops, fl["op"])
         s1 = bisect.bisect_right(self.snap_ops, b["op"])
-        sl = _SnapList(self.snaps[s0:s1])
-        sl.ops = self.snap_ops[s0:s1]
+        sl = _SnapView(self.snaps, self.snap_ops, s0, s1)
         res = cm.evaluate(self.p.v2, self.p.q_bar, self.p.c_s, jobs, counts, ops,
                           held, True, snaps=sl, floor=(fl["op"], cf))
         p = self.p

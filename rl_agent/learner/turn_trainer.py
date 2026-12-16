@@ -175,11 +175,12 @@ def merge_prices(pricer: "L2.HostLogPricer", lo: int, hi: int) -> dict:
     floor = (fl["op"], cm._counts(fl, pricer.names))
     i0 = bisect.bisect_right(pricer.job_idx, lo)
     i1 = bisect.bisect_left(pricer.job_idx, hi)
+    out = {}
+    if i0 >= i1:
+        return out
     s0 = bisect.bisect_left(pricer.snap_ops, fl["op"])
     s1 = bisect.bisect_right(pricer.snap_ops, recs[hi]["op"])
-    snaps = L2._SnapList(pricer.snaps[s0:s1])
-    snaps.ops = pricer.snap_ops[s0:s1]
-    out = {}
+    snaps = L2._SnapView(pricer.snaps, pricer.snap_ops, s0, s1)
     for job in pricer.jobs[i0:i1]:
         if job.kind not in ("l0", "deep"):
             continue

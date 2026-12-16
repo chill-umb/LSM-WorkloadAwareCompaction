@@ -86,8 +86,7 @@ def _job_windows(pricer: "L2.HostLogPricer", lo: int, hi: int):
     i1 = bisect.bisect_left(pricer.job_idx, hi)
     s0 = bisect.bisect_left(pricer.snap_ops, fl["op"])
     s1 = bisect.bisect_right(pricer.snap_ops, recs[hi]["op"])
-    snaps = L2._SnapList(pricer.snaps[s0:s1])
-    snaps.ops = pricer.snap_ops[s0:s1]
+    snaps = L2._SnapView(pricer.snaps, pricer.snap_ops, s0, s1)
     return pricer.jobs[i0:i1], snaps, floor
 
 
